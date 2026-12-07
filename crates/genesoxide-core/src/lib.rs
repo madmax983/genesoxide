@@ -16,6 +16,7 @@ pub mod timing;
 pub mod vdp;
 pub mod ym2612;
 pub mod z80;
+pub mod z80_arbiter;
 
 pub use api::{
     AudioEqKind, AudioEqStage, AudioOutputConfig, AudioOutputProfile, Button, Command, CoreQuery,

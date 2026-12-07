@@ -20,6 +20,7 @@ use crate::timing::{
 use crate::vdp::Vdp;
 use crate::ym2612;
 use crate::z80;
+use crate::z80_arbiter::{self, Z80Arbiter};
 use serde::{Deserialize, Serialize};
 
 /// Genesis visible frame width in pixels — the H40 maximum/default.
@@ -1395,8 +1396,17 @@ pub struct GenesisCoreSnapshot {
     pub z80_reset: bool,
     /// Z80 reset transition pending.
     pub z80_reset_pending: bool,
-    /// Z80 bus released at some point during the current scanline.
-    pub z80_bus_released_this_scanline: bool,
+    /// Master ticks still to wait, from the snapshot point, before an
+    /// outstanding bus request is acknowledged.
+    #[serde(default)]
+    pub z80_busack_remaining: u64,
+    /// Master ticks the Z80 has already run past the snapshot point (the tail
+    /// of its last instruction).
+    #[serde(default)]
+    pub z80_tick_lead: u64,
+    /// 68000 cycles owed to Z80 banked-window accesses.
+    #[serde(default)]
+    pub m68k_bus_stall: u64,
     /// SN76489 PSG state.
     pub psg: psg::Psg,
     /// YM2612 FM synthesis state.
@@ -1719,16 +1729,15 @@ pub struct GenesisCore {
     z80_ram: Box<[u8; 0x2000]>,
     /// 68K ROM bank register (9 bits, shifted left 15).
     z80_bank: u32,
-    /// 68K has requested Z80 bus.
-    z80_bus_requested: bool,
-    /// Z80 in reset state.
-    z80_reset: bool,
-    /// Set when Z80 reset transitions true→false, cleared after Z80.reset() is called.
-    z80_reset_pending: bool,
-    /// True if the 68K released the Z80 bus at any point during this scanline.
-    /// Used to give the Z80 cycles even when the bus is re-requested by scanline end
-    /// (common during tight bus polling loops in the SMPS sound driver handshake).
-    z80_bus_released_this_scanline: bool,
+    /// 68000 ⇄ Z80 bus arbitration (BUSREQ/BUSACK and the Z80 /RESET line).
+    z80_arbiter: Z80Arbiter,
+    /// Master tick (on the `audio_master_tick` timeline) the Z80 has been run
+    /// up to: its next instruction boundary. The Z80 is kept in lockstep with
+    /// the 68000 by [`GenesisCore::sync_z80_to`].
+    z80_tick: u64,
+    /// 68000 cycles still owed to Z80 accesses of the 68000 bus through the
+    /// banked window; charged before the 68000's next instruction.
+    m68k_bus_stall: u64,
     /// SN76489 PSG sound chip.
     psg: psg::Psg,
     /// YM2612 FM synthesis chip.
@@ -1928,6 +1937,12 @@ impl GenesisCore {
     }
 
     fn reset_audio_resampler_state(&mut self) {
+        // The master timeline restarts at 0 below; carry the Z80's position
+        // and any pending BUSACK across so arbitration timing is unaffected.
+        let z80_lead = self.z80_tick.saturating_sub(self.audio_master_tick);
+        let busack_remaining = self.z80_arbiter.busack_remaining(self.audio_master_tick);
+        self.z80_tick = z80_lead;
+        self.z80_arbiter.rebase_busack(0, busack_remaining);
         self.audio_buffer.clear();
         self.audio_sample_phase = 0.0;
         self.ym_sample_phase = 0.0;
@@ -1993,10 +2008,9 @@ impl GenesisCore {
             z80: z80::Z80::new(),
             z80_ram: Box::new([0; 0x2000]),
             z80_bank: 0,
-            z80_bus_requested: false,
-            z80_reset: true, // Z80 starts in reset
-            z80_reset_pending: false,
-            z80_bus_released_this_scanline: false,
+            z80_arbiter: Z80Arbiter::power_on(), // Z80 starts in reset
+            z80_tick: 0,
+            m68k_bus_stall: 0,
             z80_cmd_trace: Vec::new(),
             z80_driver_write_count: 0,
             z80_driver_last_write_frame: 0,
@@ -2328,11 +2342,17 @@ impl GenesisCore {
     }
     #[must_use]
     pub fn z80_bus_requested(&self) -> bool {
-        self.z80_bus_requested
+        self.z80_arbiter.bus_requested()
     }
     #[must_use]
     pub fn z80_in_reset(&self) -> bool {
-        self.z80_reset
+        self.z80_arbiter.in_reset()
+    }
+    /// The 68000 currently holds the Z80 bus (BUSACK asserted at the Z80's
+    /// current position).
+    #[must_use]
+    pub fn z80_bus_granted(&self) -> bool {
+        self.z80_arbiter.bus_granted(self.z80_tick)
     }
 
     /// Returns a YM2612 diagnostic snapshot for debugging.
@@ -2399,10 +2419,12 @@ impl GenesisCore {
             sram: self.sram.clone(),
             eeprom: self.eeprom.clone(),
             z80_bank: self.z80_bank,
-            z80_bus_requested: self.z80_bus_requested,
-            z80_reset: self.z80_reset,
-            z80_reset_pending: self.z80_reset_pending,
-            z80_bus_released_this_scanline: self.z80_bus_released_this_scanline,
+            z80_bus_requested: self.z80_arbiter.bus_requested(),
+            z80_reset: self.z80_arbiter.in_reset(),
+            z80_reset_pending: self.z80_arbiter.reset_release_pending(),
+            z80_busack_remaining: self.z80_arbiter.busack_remaining(self.audio_master_tick),
+            z80_tick_lead: self.z80_tick.saturating_sub(self.audio_master_tick),
+            m68k_bus_stall: self.m68k_bus_stall,
             psg: self.psg.clone(),
             ym2612: self.ym2612.clone(),
             port1: self.port1.clone(),
@@ -2432,10 +2454,13 @@ impl GenesisCore {
         self.sram = snap.sram.clone();
         self.eeprom = snap.eeprom.clone();
         self.z80_bank = snap.z80_bank;
-        self.z80_bus_requested = snap.z80_bus_requested;
-        self.z80_reset = snap.z80_reset;
-        self.z80_reset_pending = snap.z80_reset_pending;
-        self.z80_bus_released_this_scanline = snap.z80_bus_released_this_scanline;
+        self.z80_arbiter = Z80Arbiter::from_parts(
+            snap.z80_bus_requested,
+            snap.z80_reset,
+            0,
+            snap.z80_reset_pending,
+        );
+        self.m68k_bus_stall = snap.m68k_bus_stall;
         self.psg = snap.psg.clone();
         self.ym2612 = snap.ym2612.clone();
         self.port1 = snap.port1.clone();
@@ -2453,6 +2478,11 @@ impl GenesisCore {
         // Rebuild the audio resampler/filter pipeline so the (excluded) DSP
         // scratch state is consistent with the restored chip state.
         self.reset_audio_resampler_state();
+        // Re-anchor the Z80's position and any in-flight BUSACK latency on the
+        // (now restarted) master timeline.
+        self.z80_tick = self.audio_master_tick + snap.z80_tick_lead;
+        self.z80_arbiter
+            .rebase_busack(self.audio_master_tick, snap.z80_busack_remaining);
     }
 
     /// Returns the current rewind buffer status.
@@ -2609,10 +2639,9 @@ impl GenesisCore {
         self.z80_ram.fill(0);
         self.mapper.reset();
         self.z80_bank = 0;
-        self.z80_bus_requested = false;
-        self.z80_reset = true;
-        self.z80_reset_pending = false;
-        self.z80_bus_released_this_scanline = false;
+        self.z80_arbiter = Z80Arbiter::power_on();
+        self.z80_tick = 0;
+        self.m68k_bus_stall = 0;
         self.z80_cmd_trace.clear();
         self.z80_driver_write_count = 0;
         self.z80_driver_last_write_frame = 0;
@@ -2673,10 +2702,9 @@ impl GenesisCore {
             port2: &mut self.port2,
             z80_ram: &mut self.z80_ram,
             z80_bank: &mut self.z80_bank,
-            z80_bus_requested: &mut self.z80_bus_requested,
-            z80_reset: &mut self.z80_reset,
-            z80_reset_pending: &mut self.z80_reset_pending,
-            z80_bus_released_this_scanline: &mut self.z80_bus_released_this_scanline,
+            z80_arbiter: &mut self.z80_arbiter,
+            z80_tick: self.z80_tick,
+            arbitration_waits: 0,
             ym2612: &mut self.ym2612,
             psg: &mut self.psg,
             z80_cmd_trace: &mut self.z80_cmd_trace,
@@ -2692,6 +2720,9 @@ impl GenesisCore {
         };
 
         let cycles = cpu::execute_instruction(&mut self.cpu, opcode, &mut bus);
+        // Each 68000 access to the Z80 address space costs a wait state.
+        let z80_area_waits = bus.arbitration_waits;
+        let cycles = cycles + z80_area_waits * z80_arbiter::M68K_Z80_AREA_WAIT as u32;
         let cycles_u64 = u64::from(cycles);
         self.cpu.cycles += cycles_u64;
         self.scheduler.advance_cpu(cycles_u64);
@@ -2715,7 +2746,13 @@ impl GenesisCore {
     }
 
     fn step_cpu(&mut self) {
-        self.step_cpu_at(self.vdp.scanline(), self.scheduler.master_ticks());
+        let tick = self.scheduler.master_ticks();
+        self.step_cpu_at(self.vdp.scanline(), tick);
+        // Debug stepping does not run the Z80, and the scheduler's timeline can
+        // differ from the Z80's: re-express any in-flight BUSACK latency
+        // relative to the Z80's position so a later frame step sees it.
+        let remaining = self.z80_arbiter.busack_remaining(tick);
+        self.z80_arbiter.rebase_busack(self.z80_tick, remaining);
     }
 
     fn step_scanline(&mut self) {
@@ -2805,6 +2842,22 @@ impl GenesisCore {
             }
             let instruction_tick =
                 scanline_start_tick + (self.cpu.cycles - cpu_cycle_base) * MASTER_PER_CPU;
+            // Catch the Z80 up to this instruction so any arbitration or
+            // shared-bus access the instruction makes sees the Z80 where it is.
+            self.sync_z80_to(instruction_tick, scanline);
+            // The Z80 may have taken the 68000 bus through its banked window:
+            // the 68000 waits those cycles out before its next instruction.
+            if self.m68k_bus_stall > 0 {
+                let remaining_cpu =
+                    (line_boundary - self.scheduler.master_ticks()).div_ceil(MASTER_PER_CPU);
+                let stall = self.m68k_bus_stall.min(remaining_cpu);
+                self.m68k_bus_stall -= stall;
+                self.cpu.cycles += stall;
+                self.scheduler.advance_cpu(stall);
+                let blanking = self.vdp.in_blanking();
+                self.vdp.advance_fifo(stall as u32, blanking);
+                continue;
+            }
             self.step_cpu_at(scanline, instruction_tick);
             if self.vdp.dma_pending() {
                 self.execute_vdp_dma();
@@ -2850,18 +2903,6 @@ impl GenesisCore {
             // Begin scanline timing
             self.vdp.begin_scanline(scanline);
 
-            // Reset per-scanline bus tracking before the 68K runs.
-            self.z80_bus_released_this_scanline = false;
-
-            // Run CPU for this scanline
-            let cpu_cycle_base = self.step_scanline_with_timing(scanline, scanline_start_tick);
-
-            // Handle Z80 reset: when reset is de-asserted, restart Z80 from PC=0
-            if self.z80_reset_pending {
-                self.z80.reset();
-                self.z80_reset_pending = false;
-            }
-
             // Lower the Z80 /INT after one scanline of assertion.
             //
             // The VDP holds the Z80 interrupt line asserted for only ~one
@@ -2873,57 +2914,25 @@ impl GenesisCore {
             // frame and the tempo runs wildly too fast.
             //
             // `int_line` is raised at the *end* of the VBlank scanline
-            // (ACTIVE_SCANLINES) body — i.e. after that scanline's Z80 step —
-            // so the Z80's single opportunity to take it is its step on the
-            // following scanline (ACTIVE_SCANLINES + 1). We therefore de-assert
-            // it here, just before the Z80 is stepped one scanline later, giving
-            // the Z80 exactly one asserted-line window. The frame-start clear
-            // above remains as a safety net.
+            // (ACTIVE_SCANLINES), once the Z80 has been synchronised to that
+            // line's end, so the Z80 sees it asserted for exactly the whole of
+            // the following scanline (ACTIVE_SCANLINES + 1). It is lowered here,
+            // before any Z80 time of the line after that elapses. The
+            // frame-start clear above remains as a safety net.
             if scanline == active_scanlines + 2 {
                 self.z80.int_line = false;
             }
 
-            // Step Z80 for this scanline if it's not in reset and got bus access.
-            // The Z80 runs when the bus is currently free, OR when the 68K released
-            // the bus at any point during this scanline (even if re-requested by now).
-            // This handles tight bus polling loops where the 68K requests/releases
-            // the bus multiple times per scanline — the Z80 must get cycles in the
-            // brief release windows or the SMPS sound driver handshake deadlocks.
-            //
-            // KNOWN LIMITATION (BUSREQ granularity — deferred, see below).
-            // Arbitration is sampled once per scanline: the 68000 runs the whole
-            // scanline first, then the Z80 runs a full 228 T-states in one shot if
-            // it got the bus at any point. The sticky `z80_bus_released_this_scanline`
-            // flag therefore over-grants Z80 time when the 68000 held BUSREQ for
-            // most of the scanline and released it only briefly — the Z80 still gets
-            // all 228 cycles, feeding the FM/PSG write timeline slightly too much
-            // Z80 time (flagged by PR #3). Finer, sub-scanline arbitration was
-            // assessed and intentionally deferred rather than implemented, because:
-            //
-            //   1. No available test exercises the real 68000<->Z80 SMPS handshake
-            //      this flag protects: the Sonic ROM (the designated end-to-end
-            //      guard) is absent here, so `sonic_boot` and `audio_golden` skip,
-            //      and `vgm_playback` feeds the sound chips directly, bypassing Z80
-            //      bus arbitration entirely. Changing this delicate code blind to
-            //      its guard risks silently reintroducing the documented deadlock.
-            //   2. Interleaving 68000/Z80 stepping per sub-scanline slice would
-            //      multiply the existing per-stream master_tick ordering violation
-            //      in the audio write trace. `synthesize_audio_interval` merges the
-            //      YM and PSG streams assuming each is monotonic in master_tick
-            //      within a scanline; finer interleaving of the CPU- and Z80-timed
-            //      writes would mis-order register writes and could DEGRADE audio —
-            //      the opposite of the intended payoff — and fixing it properly
-            //      reaches into the separately-owned audio-synthesis timeline.
-            //   3. The payoff is modest: more accurate sub-scanline FM/PSG write
-            //      timestamps, not game-logic correctness. The cost/risk (an
-            //      unvalidatable change to deadlock-sensitive, audio-timeline code)
-            //      outweighs it. Revisit once a real-driver regression guard (a
-            //      bootable Sonic/SMPS ROM through the Z80 path) is available.
-            let z80_gets_cycles =
-                !self.z80_reset && (!self.z80_bus_requested || self.z80_bus_released_this_scanline);
-            if z80_gets_cycles {
-                self.step_z80_scanline_with_timing(scanline, scanline_start_tick);
-            }
+            // Run the 68000 for this scanline. The Z80 runs in lockstep with it:
+            // before every 68000 instruction the Z80 is caught up to that
+            // instruction's master tick (see `sync_z80_to`), so BUSREQ/BUSACK,
+            // the reset line and shared Z80-RAM/YM2612 accesses are ordered at
+            // 68000-instruction granularity rather than once per scanline.
+            let cpu_cycle_base = self.step_scanline_with_timing(scanline, scanline_start_tick);
+
+            // Finish the Z80's share of this scanline. It only executes while
+            // it owns its bus (not in reset, BUSACK not asserted).
+            self.sync_z80_to(scanline_start_tick + MASTER_TICKS_PER_LINE_H40, scanline);
 
             // Check for H-interrupt (level 4).
             //
@@ -2940,10 +2949,9 @@ impl GenesisCore {
             // per-instruction loop the moment the beam reaches the H40 hblank
             // dot) was intentionally NOT threaded into
             // `step_scanline_with_timing`: doing so would reorder HINT delivery
-            // relative to the Z80 step and the FM/PSG audio write trace within
-            // the scanline, and the same rationale that defers sub-scanline
-            // 68000<->Z80 arbitration (see the long comment below, and the
-            // absence of a bootable Sonic/SMPS regression guard) applies here.
+            // relative to the FM/PSG audio write trace within the scanline,
+            // and there is no bootable Sonic/SMPS regression guard in CI to
+            // validate that reordering against.
             // The per-line hblank delivery preserves frame length exactly and
             // is sufficient for the raster-split cases that change registers per
             // HINT.
@@ -2963,10 +2971,9 @@ impl GenesisCore {
                     port2: &mut self.port2,
                     z80_ram: &mut self.z80_ram,
                     z80_bank: &mut self.z80_bank,
-                    z80_bus_requested: &mut self.z80_bus_requested,
-                    z80_reset: &mut self.z80_reset,
-                    z80_reset_pending: &mut self.z80_reset_pending,
-                    z80_bus_released_this_scanline: &mut self.z80_bus_released_this_scanline,
+                    z80_arbiter: &mut self.z80_arbiter,
+                    z80_tick: self.z80_tick,
+                    arbitration_waits: 0,
                     ym2612: &mut self.ym2612,
                     psg: &mut self.psg,
                     z80_cmd_trace: &mut self.z80_cmd_trace,
@@ -2998,7 +3005,8 @@ impl GenesisCore {
             if scanline == active_scanlines {
                 self.vdp.set_vblank(true);
                 // Assert Z80 INT — the Genesis directly connects this to V-blank.
-                // The Z80 will service it on its next stepping opportunity when
+                // The Z80 has already been synchronised to the end of this line,
+                // so it services it during the next line when
                 // IFF1 is enabled (the SMPS driver relies on this for music updates).
                 self.z80.int_line = true;
 
@@ -3038,10 +3046,9 @@ impl GenesisCore {
                     port2: &mut self.port2,
                     z80_ram: &mut self.z80_ram,
                     z80_bank: &mut self.z80_bank,
-                    z80_bus_requested: &mut self.z80_bus_requested,
-                    z80_reset: &mut self.z80_reset,
-                    z80_reset_pending: &mut self.z80_reset_pending,
-                    z80_bus_released_this_scanline: &mut self.z80_bus_released_this_scanline,
+                    z80_arbiter: &mut self.z80_arbiter,
+                    z80_tick: self.z80_tick,
+                    arbitration_waits: 0,
                     ym2612: &mut self.ym2612,
                     psg: &mut self.psg,
                     z80_cmd_trace: &mut self.z80_cmd_trace,
@@ -3102,52 +3109,30 @@ impl GenesisCore {
         self.audio_buffer.clear();
     }
 
-    fn step_z80_scanline_with_timing(&mut self, scanline: u16, scanline_start_tick: u64) {
-        let target = self.z80.cycles + 228;
-        let z80_cycle_base = self.z80.cycles;
+    /// Runs the Z80 from its current position up to master tick `target`.
+    ///
+    /// This is the catch-up half of the 68000 ⇄ Z80 lockstep: it is called
+    /// before every 68000 instruction (with that instruction's start tick) and
+    /// at the end of each scanline. The Z80 executes whole instructions while
+    /// [`Z80Arbiter::z80_may_run`] allows it, so it stops at the instruction
+    /// boundary after BUSACK asserts and does nothing while held in reset; the
+    /// time it spends off the bus simply elapses. A latched reset release is
+    /// applied (PC = 0) before the Z80 next runs. Z80 accesses to the 68000 bus
+    /// through the banked window cost the Z80
+    /// [`z80_arbiter::Z80_BANK_ACCESS_Z80_PENALTY`] T-states and the 68000
+    /// [`z80_arbiter::Z80_BANK_ACCESS_68K_PENALTY`] cycles each.
+    fn sync_z80_to(&mut self, target: u64, scanline: u16) {
+        if self.z80_arbiter.take_reset_release() {
+            self.z80.reset();
+        }
         let version_reg = self.version_register_byte();
-        while self.z80.cycles < target {
-            {
-                let mut bus = Z80Bus {
-                    z80_ram: &mut self.z80_ram,
-                    rom: &self.rom,
-                    mapper: &mut self.mapper,
-                    sram: &mut self.sram,
-                    eeprom: &mut self.eeprom,
-                    work_ram: &mut self.work_ram,
-                    vdp: &mut self.vdp,
-                    port1: &mut self.port1,
-                    port2: &mut self.port2,
-                    z80_bank: &mut self.z80_bank,
-                    z80_bus_requested: &mut self.z80_bus_requested,
-                    z80_reset: &mut self.z80_reset,
-                    z80_reset_pending: &mut self.z80_reset_pending,
-                    z80_bus_released_this_scanline: &mut self.z80_bus_released_this_scanline,
-                    ym2612: &mut self.ym2612,
-                    psg: &mut self.psg,
-                    z80_cmd_trace: &mut self.z80_cmd_trace,
-                    z80_driver_write_count: &mut self.z80_driver_write_count,
-                    z80_driver_last_write_frame: &mut self.z80_driver_last_write_frame,
-                    ym2612_timed_write_trace: &mut self.ym2612_timed_write_trace,
-                    psg_timed_write_trace: &mut self.psg_timed_write_trace,
-                    frame_count: self.frame_count,
-                    scanline,
-                    master_tick: scanline_start_tick
-                        + (self.z80.cycles - z80_cycle_base) * MASTER_PER_Z80,
-                    version_reg,
-                };
-                let int_cycles = z80::execute::accept_interrupt(&mut self.z80, &mut bus);
-                if int_cycles > 0 {
-                    self.z80.cycles += u64::from(int_cycles);
-                    continue;
-                }
-            }
-
-            if self.z80.halted {
-                self.z80.cycles = target;
+        while self.z80_tick < target {
+            if !self.z80_arbiter.z80_may_run(self.z80_tick) {
+                // Off the bus (BUSACK asserted) or in reset: Z80 time passes
+                // without execution.
+                self.z80_tick = target;
                 break;
             }
-
             let mut bus = Z80Bus {
                 z80_ram: &mut self.z80_ram,
                 rom: &self.rom,
@@ -3159,10 +3144,8 @@ impl GenesisCore {
                 port1: &mut self.port1,
                 port2: &mut self.port2,
                 z80_bank: &mut self.z80_bank,
-                z80_bus_requested: &mut self.z80_bus_requested,
-                z80_reset: &mut self.z80_reset,
-                z80_reset_pending: &mut self.z80_reset_pending,
-                z80_bus_released_this_scanline: &mut self.z80_bus_released_this_scanline,
+                z80_arbiter: &mut self.z80_arbiter,
+                arbitration_waits: 0,
                 ym2612: &mut self.ym2612,
                 psg: &mut self.psg,
                 z80_cmd_trace: &mut self.z80_cmd_trace,
@@ -3172,12 +3155,27 @@ impl GenesisCore {
                 psg_timed_write_trace: &mut self.psg_timed_write_trace,
                 frame_count: self.frame_count,
                 scanline,
-                master_tick: scanline_start_tick
-                    + (self.z80.cycles - z80_cycle_base) * MASTER_PER_Z80,
+                master_tick: self.z80_tick,
                 version_reg,
             };
-            let cycles = z80::execute_instruction(&mut self.z80, &mut bus);
-            self.z80.cycles += u64::from(cycles);
+            let mut cycles = u64::from(z80::execute::accept_interrupt(&mut self.z80, &mut bus));
+            if cycles == 0 {
+                if self.z80.halted {
+                    // HALT keeps the Z80 on its bus executing NOPs; only an
+                    // interrupt can wake it, and that is re-checked on the next
+                    // sync, so skip straight to the target.
+                    let idle = (target - self.z80_tick).div_ceil(MASTER_PER_Z80);
+                    self.z80.cycles += idle;
+                    self.z80_tick += idle * MASTER_PER_Z80;
+                    break;
+                }
+                cycles = u64::from(z80::execute_instruction(&mut self.z80, &mut bus));
+            }
+            let waits = u64::from(bus.arbitration_waits);
+            cycles += waits * z80_arbiter::Z80_BANK_ACCESS_Z80_PENALTY;
+            self.m68k_bus_stall += waits * z80_arbiter::Z80_BANK_ACCESS_68K_PENALTY;
+            self.z80.cycles += cycles;
+            self.z80_tick += cycles * MASTER_PER_Z80;
         }
     }
 
@@ -3478,16 +3476,10 @@ impl GenesisCore {
                 // has been granted to the 68000, bit 0 = 1 means the Z80 still owns
                 // it. Mirror the live CoreBus read path (mask `& 0xFFFF`, register
                 // 0x1100..=0x1101) so this debug bus reports the real arbitration
-                // state instead of a fixed value.
+                // state instead of a fixed value, sampled at the Z80's position.
                 let reg = addr & 0xFFFF;
                 match reg {
-                    0x1100..=0x1101 => {
-                        if self.z80_bus_requested {
-                            0x00
-                        } else {
-                            0x01
-                        }
-                    }
+                    0x1100..=0x1101 => self.z80_arbiter.busreq_status_bit(self.z80_tick),
                     _ => 0x00,
                 }
             }
@@ -3540,9 +3532,16 @@ impl GenesisCore {
                     _ => {}
                 }
             }
-            bus::BusRegion::ControlRegisters => {
-                // Z80 bus request/reset — absorbed (Z80 not emulated)
-            }
+            bus::BusRegion::ControlRegisters => match addr & 0xFFFF {
+                // Debug bus writes happen outside the lockstep loop: treat "now"
+                // as the Z80's position, so a request is acknowledged at once.
+                0x1100..=0x1101 => {
+                    self.z80_arbiter
+                        .write_busreq(val & 0x01 != 0, self.z80_tick, self.z80_tick);
+                }
+                0x1200..=0x1201 => self.z80_arbiter.write_reset(val & 0x01 == 0),
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -3582,9 +3581,16 @@ impl GenesisCore {
                     _ => {}
                 }
             }
-            bus::BusRegion::ControlRegisters => {
-                // Z80 bus request/reset — absorbed (Z80 not emulated)
-            }
+            bus::BusRegion::ControlRegisters => match addr & 0xFFFF {
+                // Word writes carry the control bit in the high byte (bit 8).
+                0x1100..=0x1101 => self.z80_arbiter.write_busreq(
+                    (val >> 8) & 0x01 != 0,
+                    self.z80_tick,
+                    self.z80_tick,
+                ),
+                0x1200..=0x1201 => self.z80_arbiter.write_reset((val >> 8) & 0x01 == 0),
+                _ => {}
+            },
             bus::BusRegion::Vdp => {
                 let vdp_addr = addr & 0x1F;
                 // Debug/untimed bus: apply globally, never record a mid-line event.
@@ -3717,7 +3723,7 @@ fn read_68k_byte(
     port2: &ControllerPort,
     z80_ram: &[u8; 0x2000],
     ym2612: &ym2612::Ym2612,
-    z80_bus_requested: bool,
+    z80_busreq_status: u8,
     version_reg: u8,
 ) -> u8 {
     match bus::map_region(addr) {
@@ -3767,14 +3773,8 @@ fn read_68k_byte(
             let reg = addr & 0xFFFF;
             match reg {
                 // BUSREQ status (bit 0): 0 = bus granted to the 68000, 1 = Z80
-                // still owns the bus.
-                0x1100..=0x1101 => {
-                    if z80_bus_requested {
-                        0x00
-                    } else {
-                        0x01
-                    }
-                }
+                // still owns the bus (including the BUSACK latency window).
+                0x1100..=0x1101 => z80_busreq_status,
                 _ => 0x00,
             }
         }
@@ -3830,10 +3830,9 @@ fn write_68k_byte(
     ym2612: &mut ym2612::Ym2612,
     psg: &mut psg::Psg,
     z80_bank: &mut u32,
-    z80_bus_requested: &mut bool,
-    z80_reset: &mut bool,
-    z80_reset_pending: &mut bool,
-    z80_bus_released_this_scanline: &mut bool,
+    z80_arbiter: &mut Z80Arbiter,
+    arb_tick: u64,
+    z80_tick: u64,
     z80_cmd_trace: &mut Vec<(u64, u8)>,
     z80_driver_write_count: &mut u32,
     z80_driver_last_write_frame: &mut u64,
@@ -3906,20 +3905,8 @@ fn write_68k_byte(
         bus::BusRegion::ControlRegisters => {
             let reg = addr & 0xFFFF;
             match reg {
-                0x1100..=0x1101 => {
-                    let new_req = val & 0x01 != 0;
-                    if *z80_bus_requested && !new_req {
-                        *z80_bus_released_this_scanline = true;
-                    }
-                    *z80_bus_requested = new_req;
-                }
-                0x1200..=0x1201 => {
-                    let new_reset = val & 0x01 == 0;
-                    if *z80_reset && !new_reset {
-                        *z80_reset_pending = true;
-                    }
-                    *z80_reset = new_reset;
-                }
+                0x1100..=0x1101 => z80_arbiter.write_busreq(val & 0x01 != 0, arb_tick, z80_tick),
+                0x1200..=0x1201 => z80_arbiter.write_reset(val & 0x01 == 0),
                 _ => {}
             }
         }
@@ -3948,10 +3935,14 @@ struct CoreBus<'a> {
     port2: &'a mut ControllerPort,
     z80_ram: &'a mut Box<[u8; 0x2000]>,
     z80_bank: &'a mut u32,
-    z80_bus_requested: &'a mut bool,
-    z80_reset: &'a mut bool,
-    z80_reset_pending: &'a mut bool,
-    z80_bus_released_this_scanline: &'a mut bool,
+    /// 68000 ⇄ Z80 bus arbitration state.
+    z80_arbiter: &'a mut Z80Arbiter,
+    /// Master tick the Z80 has been synchronised to (its next instruction
+    /// boundary); sets the BUSACK latency of a BUSREQ written by this access.
+    z80_tick: u64,
+    /// 68000 accesses to the Z80 address space during this instruction; each
+    /// costs a [`z80_arbiter::M68K_Z80_AREA_WAIT`] wait state.
+    arbitration_waits: u32,
     ym2612: &'a mut ym2612::Ym2612,
     psg: &'a mut psg::Psg,
     z80_cmd_trace: &'a mut Vec<(u64, u8)>,
@@ -3979,6 +3970,14 @@ struct CoreBus<'a> {
 }
 
 impl CoreBus<'_> {
+    /// Counts a 68000 access to the Z80 address space (`0xA00000..=0xA0FFFF`),
+    /// which costs a [`z80_arbiter::M68K_Z80_AREA_WAIT`] wait state.
+    fn note_z80_area_access(&mut self, addr: u32) {
+        if bus::map_region(addr) == bus::BusRegion::Z80Area {
+            self.arbitration_waits += 1;
+        }
+    }
+
     fn write_ym2612_data(&mut self, port: u8, value: u8) {
         let addr = self.ym2612.latched_address(port);
         self.ym2612_timed_write_trace.push(TimedYm2612Write {
@@ -3995,6 +3994,7 @@ impl CoreBus<'_> {
 
 impl Bus for CoreBus<'_> {
     fn read_byte(&mut self, addr: u32) -> u8 {
+        self.note_z80_area_access(addr);
         read_68k_byte(
             addr,
             self.rom,
@@ -4007,12 +4007,13 @@ impl Bus for CoreBus<'_> {
             self.port2,
             self.z80_ram,
             self.ym2612,
-            *self.z80_bus_requested,
+            self.z80_arbiter.busreq_status_bit(self.master_tick),
             self.version_reg,
         )
     }
 
     fn read_word(&mut self, addr: u32) -> u16 {
+        self.note_z80_area_access(addr);
         match bus::map_region(addr) {
             bus::BusRegion::CartridgeRom => {
                 // Each byte lane may be backed by the EEPROM SDA-out line, SRAM
@@ -4076,11 +4077,7 @@ impl Bus for CoreBus<'_> {
                 let reg = addr & 0xFFFF;
                 match reg {
                     0x1100..=0x1101 => {
-                        if *self.z80_bus_requested {
-                            0x0000
-                        } else {
-                            0x0100
-                        }
+                        u16::from(self.z80_arbiter.busreq_status_bit(self.master_tick)) << 8
                     }
                     _ => 0x0000,
                 }
@@ -4114,6 +4111,7 @@ impl Bus for CoreBus<'_> {
     }
 
     fn write_byte(&mut self, addr: u32, val: u8) {
+        self.note_z80_area_access(addr);
         let mut trace = AudioTraceCtx {
             ym2612_timed_write_trace: &mut *self.ym2612_timed_write_trace,
             psg_timed_write_trace: &mut *self.psg_timed_write_trace,
@@ -4134,10 +4132,9 @@ impl Bus for CoreBus<'_> {
             self.ym2612,
             self.psg,
             self.z80_bank,
-            self.z80_bus_requested,
-            self.z80_reset,
-            self.z80_reset_pending,
-            self.z80_bus_released_this_scanline,
+            self.z80_arbiter,
+            self.master_tick,
+            self.z80_tick,
             self.z80_cmd_trace,
             self.z80_driver_write_count,
             self.z80_driver_last_write_frame,
@@ -4146,6 +4143,7 @@ impl Bus for CoreBus<'_> {
     }
 
     fn write_word(&mut self, addr: u32, val: u16) {
+        self.note_z80_area_access(addr);
         // SSF SRAM-enable register: a word write to 0xA130F0 delivers the
         // control bit in its low byte (0xA130F1). Handle before the region match.
         if addr == SSF_SRAM_ENABLE_ADDR & !1 || addr == SSF_SRAM_ENABLE_ADDR {
@@ -4251,20 +4249,12 @@ impl Bus for CoreBus<'_> {
                 // 0xA11100 = Z80 bus request, 0xA11200 = Z80 reset
                 let reg = addr & 0xFFFF;
                 match reg {
-                    0x1100..=0x1101 => {
-                        let new_req = (val >> 8) & 0x01 != 0;
-                        if *self.z80_bus_requested && !new_req {
-                            *self.z80_bus_released_this_scanline = true;
-                        }
-                        *self.z80_bus_requested = new_req;
-                    }
-                    0x1200..=0x1201 => {
-                        let new_reset = (val >> 8) & 0x01 == 0;
-                        if *self.z80_reset && !new_reset {
-                            *self.z80_reset_pending = true;
-                        }
-                        *self.z80_reset = new_reset;
-                    }
+                    0x1100..=0x1101 => self.z80_arbiter.write_busreq(
+                        (val >> 8) & 0x01 != 0,
+                        self.master_tick,
+                        self.z80_tick,
+                    ),
+                    0x1200..=0x1201 => self.z80_arbiter.write_reset((val >> 8) & 0x01 == 0),
                     _ => {}
                 }
             }
@@ -4275,7 +4265,7 @@ impl Bus for CoreBus<'_> {
 
 /// Bus wrapper for Z80 access to the Genesis sound subsystem.
 ///
-/// Used in [`GenesisCore::step_z80_scanline`] to give the Z80 access
+/// Used in [`GenesisCore::sync_z80_to`] to give the Z80 access
 /// to its RAM, banked 68K ROM, YM2612, and PSG.
 struct Z80Bus<'a> {
     z80_ram: &'a mut Box<[u8; 0x2000]>,
@@ -4291,10 +4281,11 @@ struct Z80Bus<'a> {
     port1: &'a mut ControllerPort,
     port2: &'a mut ControllerPort,
     z80_bank: &'a mut u32,
-    z80_bus_requested: &'a mut bool,
-    z80_reset: &'a mut bool,
-    z80_reset_pending: &'a mut bool,
-    z80_bus_released_this_scanline: &'a mut bool,
+    /// 68000 ⇄ Z80 bus arbitration state.
+    z80_arbiter: &'a mut Z80Arbiter,
+    /// Z80 accesses to the 68000 bus through the banked window during this
+    /// instruction; each stalls both CPUs (see [`z80_arbiter`] penalties).
+    arbitration_waits: u32,
     ym2612: &'a mut ym2612::Ym2612,
     psg: &'a mut psg::Psg,
     z80_cmd_trace: &'a mut Vec<(u64, u8)>,
@@ -4341,6 +4332,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
             0x2000..=0x3FFF => self.z80_ram[(addr & 0x1FFF) as usize],
             0x4000..=0x4003 => self.ym2612.read_status(),
             0x8000..=0xFFFF => {
+                self.arbitration_waits += 1;
                 // Banked window into the full 68000 24-bit address space.
                 // The bank register supplies bits 15-23; addr supplies bits 0-14.
                 // Real hardware routes this through the 68000 bus (ROM, work RAM,
@@ -4358,7 +4350,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.port2,
                     self.z80_ram,
                     self.ym2612,
-                    *self.z80_bus_requested,
+                    self.z80_arbiter.busreq_status_bit(self.master_tick),
                     self.version_reg,
                 )
             }
@@ -4381,6 +4373,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
             }
             0x7F00..=0x7FFF => self.write_psg(val),
             0x8000..=0xFFFF => {
+                self.arbitration_waits += 1;
                 // Banked window into the full 68000 24-bit address space. Writes
                 // reach work RAM, VDP/PSG, I/O and Z80 control regs just like a
                 // 68000 access (drivers that bank to work RAM were previously
@@ -4407,10 +4400,9 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.ym2612,
                     self.psg,
                     self.z80_bank,
-                    self.z80_bus_requested,
-                    self.z80_reset,
-                    self.z80_reset_pending,
-                    self.z80_bus_released_this_scanline,
+                    self.z80_arbiter,
+                    self.master_tick,
+                    self.master_tick,
                     self.z80_cmd_trace,
                     self.z80_driver_write_count,
                     self.z80_driver_last_write_frame,
@@ -4436,6 +4428,7 @@ impl Default for GenesisCore {
 
 #[cfg(test)]
 mod tests {
+    mod arbitration;
     use super::*;
     use crate::z80::execute::Bus as _;
 
@@ -4453,10 +4446,9 @@ mod tests {
             port2: &mut core.port2,
             z80_ram: &mut core.z80_ram,
             z80_bank: &mut core.z80_bank,
-            z80_bus_requested: &mut core.z80_bus_requested,
-            z80_reset: &mut core.z80_reset,
-            z80_reset_pending: &mut core.z80_reset_pending,
-            z80_bus_released_this_scanline: &mut core.z80_bus_released_this_scanline,
+            z80_arbiter: &mut core.z80_arbiter,
+            z80_tick: core.z80_tick,
+            arbitration_waits: 0,
             ym2612: &mut core.ym2612,
             psg: &mut core.psg,
             z80_cmd_trace: &mut core.z80_cmd_trace,
@@ -4486,10 +4478,8 @@ mod tests {
             port1: &mut core.port1,
             port2: &mut core.port2,
             z80_bank: &mut core.z80_bank,
-            z80_bus_requested: &mut core.z80_bus_requested,
-            z80_reset: &mut core.z80_reset,
-            z80_reset_pending: &mut core.z80_reset_pending,
-            z80_bus_released_this_scanline: &mut core.z80_bus_released_this_scanline,
+            z80_arbiter: &mut core.z80_arbiter,
+            arbitration_waits: 0,
             ym2612: &mut core.ym2612,
             psg: &mut core.psg,
             z80_cmd_trace: &mut core.z80_cmd_trace,
@@ -6008,8 +5998,9 @@ mod tests {
             "at power-on the Z80 owns the bus (bit 0 = 1)"
         );
 
-        // After the 68000 requests the bus, the read reports "granted" (bit 0 = 0).
-        core.z80_bus_requested = true;
+        // After the 68000 requests the bus (Z80 in reset, so no BUSACK
+        // latency), the read reports "granted" (bit 0 = 0).
+        core.z80_arbiter.write_busreq(true, 0, 0);
         assert_eq!(
             core.read_byte(0xA11100) & 0x01,
             0x00,
@@ -6017,7 +6008,7 @@ mod tests {
         );
 
         // After release, the status returns to Z80-owned (bit 0 = 1).
-        core.z80_bus_requested = false;
+        core.z80_arbiter.write_busreq(false, 0, 0);
         assert_eq!(
             core.read_byte(0xA11100) & 0x01,
             0x01,
@@ -6129,8 +6120,7 @@ mod tests {
 
         // Bring the Z80 out of reset with the bus granted to it.
         core.z80 = z80::Z80::new();
-        core.z80_reset = false;
-        core.z80_bus_requested = false;
+        core.z80_arbiter = Z80Arbiter::from_parts(false, false, 0, false);
 
         core.execute(Command::StepFrame);
 
