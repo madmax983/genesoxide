@@ -143,39 +143,75 @@ fn ea_calc_cycles(mode: AddressingMode, size: InstructionSize) -> u32 {
         AddressingMode::DataDirect(_) | AddressingMode::AddrDirect(_) => 0,
         // (An) and (An)+: 4 (byte/word) / 8 (long).
         AddressingMode::AddrIndirect(_) | AddressingMode::AddrPostInc(_) => {
-            if long { 8 } else { 4 }
+            if long {
+                8
+            } else {
+                4
+            }
         }
         // -(An): 6 / 10.
         AddressingMode::AddrPreDec(_) => {
-            if long { 10 } else { 6 }
+            if long {
+                10
+            } else {
+                6
+            }
         }
         // (d16,An): 8 / 12.
         AddressingMode::AddrDisp(_) => {
-            if long { 12 } else { 8 }
+            if long {
+                12
+            } else {
+                8
+            }
         }
         // (d8,An,Xn): 10 / 14.
         AddressingMode::AddrIndex(_) => {
-            if long { 14 } else { 10 }
+            if long {
+                14
+            } else {
+                10
+            }
         }
         // (xxx).W: 8 / 12.
         AddressingMode::AbsShort => {
-            if long { 12 } else { 8 }
+            if long {
+                12
+            } else {
+                8
+            }
         }
         // (xxx).L: 12 / 16.
         AddressingMode::AbsLong => {
-            if long { 16 } else { 12 }
+            if long {
+                16
+            } else {
+                12
+            }
         }
         // (d16,PC): 8 / 12.
         AddressingMode::PcDisp => {
-            if long { 12 } else { 8 }
+            if long {
+                12
+            } else {
+                8
+            }
         }
         // (d8,PC,Xn): 10 / 14.
         AddressingMode::PcIndex => {
-            if long { 14 } else { 10 }
+            if long {
+                14
+            } else {
+                10
+            }
         }
         // #imm: 4 / 8.
         AddressingMode::Immediate => {
-            if long { 8 } else { 4 }
+            if long {
+                8
+            } else {
+                4
+            }
         }
     }
 }
@@ -186,9 +222,7 @@ fn ea_calc_cycles(mode: AddressingMode, size: InstructionSize) -> u32 {
 fn is_reg_or_imm(mode: AddressingMode) -> bool {
     matches!(
         mode,
-        AddressingMode::DataDirect(_)
-            | AddressingMode::AddrDirect(_)
-            | AddressingMode::Immediate
+        AddressingMode::DataDirect(_) | AddressingMode::AddrDirect(_) | AddressingMode::Immediate
     )
 }
 
@@ -251,7 +285,11 @@ fn immediate_alu_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     let long = size == InstructionSize::Long;
     match ea {
         AddressingMode::DataDirect(_) => {
-            if long { 16 } else { 8 }
+            if long {
+                16
+            } else {
+                8
+            }
         }
         _ => {
             let e = ea_calc_cycles(ea, size);
@@ -267,7 +305,11 @@ fn cmpi_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     let long = size == InstructionSize::Long;
     match ea {
         AddressingMode::DataDirect(_) => {
-            if long { 14 } else { 8 }
+            if long {
+                14
+            } else {
+                8
+            }
         }
         _ => {
             let e = ea_calc_cycles(ea, size);
@@ -284,7 +326,11 @@ fn unary_rmw_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     let long = size == InstructionSize::Long;
     match ea {
         AddressingMode::DataDirect(_) | AddressingMode::AddrDirect(_) => {
-            if long { 6 } else { 4 }
+            if long {
+                6
+            } else {
+                4
+            }
         }
         _ => {
             let e = ea_calc_cycles(ea, size);
@@ -321,7 +367,11 @@ fn addq_subq_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     match ea {
         AddressingMode::AddrDirect(_) => 8,
         AddressingMode::DataDirect(_) => {
-            if long { 8 } else { 4 }
+            if long {
+                8
+            } else {
+                4
+            }
         }
         _ => {
             let e = ea_calc_cycles(ea, size);
@@ -935,7 +985,11 @@ fn exec_move(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     // (MC68000UM MOVE table.) e.g. MOVE.W Dn,-(An) = 8; MOVE.L (An)+,-(An) = 20.
     let dst_ea = match dst {
         AddressingMode::AddrPreDec(_) => {
-            if size == InstructionSize::Long { 8 } else { 4 }
+            if size == InstructionSize::Long {
+                8
+            } else {
+                4
+            }
         }
         _ => ea_calc_cycles(dst, size),
     };
@@ -1302,7 +1356,11 @@ fn exec_addx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         write_to_addr(bus, addr, size, result);
         // ADDX -(Ay),-(Ax) memory form (MC68000UM): 18 (b/w) / 30 (long).
-        if size == InstructionSize::Long { 30 } else { 18 }
+        if size == InstructionSize::Long {
+            30
+        } else {
+            18
+        }
     }
 }
 
@@ -1464,7 +1522,11 @@ fn exec_subx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         write_to_addr(bus, addr, size, result);
         // SUBX -(Ay),-(Ax) memory form (MC68000UM): 18 (b/w) / 30 (long).
-        if size == InstructionSize::Long { 30 } else { 18 }
+        if size == InstructionSize::Long {
+            30
+        } else {
+            18
+        }
     }
 }
 
@@ -1823,7 +1885,11 @@ fn exec_eor(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     // EOR Dn,Dn = 4 (byte/word) / 8 (long); EOR Dn,<mem> = 8+ea / 12+ea.
     match ea {
         AddressingMode::DataDirect(_) => {
-            if size == InstructionSize::Long { 8 } else { 4 }
+            if size == InstructionSize::Long {
+                8
+            } else {
+                4
+            }
         }
         _ => alu_dn_to_ea_cycles(ea, size),
     }
@@ -2466,11 +2532,7 @@ fn exec_scc(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     match ea {
         AddressingMode::DataDirect(_) => {
             // Scc Dn: 6 when true (set), 4 when false.
-            if val == 0xFF {
-                6
-            } else {
-                4
-            }
+            if val == 0xFF { 6 } else { 4 }
         }
         // Scc <mem>: 8 + EA calculation time.
         _ => 8 + ea_calc_cycles(ea, InstructionSize::Byte),

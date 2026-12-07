@@ -50,7 +50,7 @@ pub fn run_rom_frames_region(rom_data: Vec<u8>, frames: u64, region: Option<Regi
 pub fn compare_framebuffers(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len(), "framebuffer lengths differ");
     assert!(
-        !a.is_empty() && a.len() % 4 == 0,
+        !a.is_empty() && a.len().is_multiple_of(4),
         "framebuffer must be a non-empty multiple of 4"
     );
 

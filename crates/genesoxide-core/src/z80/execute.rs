@@ -177,9 +177,15 @@ fn block_io_repeat(cpu: &mut Z80, val: u8) {
     let base_pv = cpu.flag(FLAG_PV);
     let (hf, pv) = if cpu.flag(FLAG_C) {
         if val & 0x80 != 0 {
-            (b & 0x0F == 0x00, base_pv ^ parity(b.wrapping_sub(1) & 7) ^ true)
+            (
+                b & 0x0F == 0x00,
+                base_pv ^ parity(b.wrapping_sub(1) & 7) ^ true,
+            )
         } else {
-            (b & 0x0F == 0x0F, base_pv ^ parity(b.wrapping_add(1) & 7) ^ true)
+            (
+                b & 0x0F == 0x0F,
+                base_pv ^ parity(b.wrapping_add(1) & 7) ^ true,
+            )
         }
     } else {
         (false, base_pv ^ parity(b & 7) ^ true)

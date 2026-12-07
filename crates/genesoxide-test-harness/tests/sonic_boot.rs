@@ -293,7 +293,7 @@ fn sonic_live_ym_trace_replays_against_ymfm() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
     core.execute(Command::SetAudioSampleRate(44_100));
-    core.execute(Command::SetAudioOutputConfig(AudioOutputConfig::default()));
+    core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
     core.clear_ym2612_timed_write_trace();
@@ -410,7 +410,7 @@ fn sonic_green_hill_live_replay_matches_captured_audio() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
     core.execute(Command::SetAudioSampleRate(44_100));
-    core.execute(Command::SetAudioOutputConfig(AudioOutputConfig::default()));
+    core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
     core.clear_ym2612_timed_write_trace();
@@ -498,7 +498,7 @@ fn sonic_green_hill_long_live_replay_matches_captured_audio() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
     core.execute(Command::SetAudioSampleRate(44_100));
-    core.execute(Command::SetAudioOutputConfig(AudioOutputConfig::default()));
+    core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
     core.clear_ym2612_timed_write_trace();
@@ -630,7 +630,7 @@ fn sonic_hang_diagnostic() {
             || stuck_count == 40
             || stopped
             || halted
-            || (frame >= 530 && frame <= 560);
+            || (530..=560).contains(&frame);
 
         if should_log {
             eprintln!(
@@ -750,11 +750,11 @@ fn sonic_ym2612_diagnostic() {
                 for chunk_start in (0x0000..0x00D8).step_by(0x40) {
                     let chunk_end = (chunk_start + 0x40).min(0x00D8);
                     eprint!("Z80 RAM[0x{:04X}..0x{:04X}]:", chunk_start, chunk_end);
-                    for i in chunk_start..chunk_end {
-                        if (i - chunk_start) % 16 == 0 {
-                            eprint!("\n  {:04X}:", i);
+                    for (off, byte) in ram[chunk_start..chunk_end].iter().enumerate() {
+                        if off % 16 == 0 {
+                            eprint!("\n  {:04X}:", chunk_start + off);
                         }
-                        eprint!(" {:02X}", ram[i]);
+                        eprint!(" {:02X}", byte);
                     }
                     eprintln!();
                 }
@@ -770,9 +770,8 @@ fn sonic_ym2612_diagnostic() {
             for (ch_idx, ch) in diag.channels.iter().enumerate() {
                 // Compute approximate frequency
                 let freq = if ch.fnum > 0 {
-                    let f = ch.fnum as f64 * (1u64 << ch.block) as f64 * (7_670_454.0 / 144.0)
-                        / (1u64 << 20) as f64;
-                    f
+                    ch.fnum as f64 * (1u64 << ch.block) as f64 * (7_670_454.0 / 144.0)
+                        / (1u64 << 20) as f64
                 } else {
                     0.0
                 };
@@ -880,7 +879,7 @@ fn sonic_ym2612_diagnostic() {
             0xB4..=0xB7 => format!("LR/AMS/PMS ch={}", addr & 0x03),
             _ => format!("reg=0x{:02X}", addr),
         };
-        if i < 100 || (addr >= 0x28 && addr <= 0x28) || (addr >= 0xA0 && addr <= 0xA7) {
+        if i < 100 || addr == 0x28 || (0xA0..=0xA7).contains(&addr) {
             eprintln!(
                 "  [{:3}] bank={} addr=0x{:02X} val=0x{:02X}  {}",
                 i, bank, addr, val, desc
@@ -931,11 +930,11 @@ fn sonic_ym2612_diagnostic() {
     // Also dump Z80 RAM $1FF0-$1FFF to see command state
     let ram = core.z80_ram();
     eprint!("Z80 RAM[$1FF0..$2000]:");
-    for i in 0x1FF0..0x2000 {
-        if (i - 0x1FF0) % 16 == 0 {
-            eprint!("\n  {:04X}:", i);
+    for (off, byte) in ram[0x1FF0..0x2000].iter().enumerate() {
+        if off % 16 == 0 {
+            eprint!("\n  {:04X}:", 0x1FF0 + off);
         }
-        eprint!(" {:02X}", ram[i]);
+        eprint!(" {:02X}", byte);
     }
     eprintln!();
 
@@ -1207,7 +1206,7 @@ fn sonic_title_card_debug() {
             idx = link as u8;
         }
 
-        if frame < 5 || frame % 10 == 0 || (frame >= 30 && frame <= 50) {
+        if frame < 5 || frame % 10 == 0 || (30..=50).contains(&frame) {
             eprintln!(
                 "F{frame:3}: win_h=0x{win_h:02X} win_v=0x{win_v:02X} scrollA_pri(hi={hi}/lo={lo}) sprites=[{}]",
                 sprite_info.join(", ")

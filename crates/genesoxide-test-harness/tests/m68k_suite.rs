@@ -32,7 +32,7 @@ fn full_data_dir() -> PathBuf {
 /// known core discrepancies are now FIXED in the 68000 core and vendored/covered
 /// here at 100%:
 ///   * BSET / BTST — bit-op cycle counts corrected (BTST Dn,#imm = 10; BSET
-///                   register-dest is bit-dependent 6/8·10/12).
+///     register-dest is bit-dependent 6/8·10/12).
 ///   * LINK        — the `LINK A7` quirk now pushes the decremented SP (SP-4).
 ///   * DIVU        — overflow now PRESERVES the incoming N/Z flags.
 const VENDORED: &[&str] = &[

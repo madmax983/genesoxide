@@ -60,10 +60,7 @@ impl EepromType {
     pub fn address_bits(self) -> u8 {
         match self {
             EepromType::X24C01 => 7,
-            EepromType::X24C02
-            | EepromType::X24C04
-            | EepromType::X24C08
-            | EepromType::X24C16 => 8,
+            EepromType::X24C02 | EepromType::X24C04 | EepromType::X24C08 | EepromType::X24C16 => 8,
             EepromType::X24C64 => 16,
         }
     }
@@ -184,36 +181,140 @@ struct DbEntry {
 /// titles differs slightly from silicon.
 const GAME_DB: &[DbEntry] = &[
     // --- EA mapper (X24C01) ---
-    DbEntry { serial: "T-50176", chip: EepromType::X24C01, mapper: EepromMapper::Ea }, // Rings of Power
-    DbEntry { serial: "T-50396", chip: EepromType::X24C01, mapper: EepromMapper::Ea }, // NHLPA Hockey 93
-    DbEntry { serial: "T-50446", chip: EepromType::X24C01, mapper: EepromMapper::Ea }, // John Madden Football 93
-    DbEntry { serial: "T-50516", chip: EepromType::X24C01, mapper: EepromMapper::Ea }, // Madden 93 Championship
-    DbEntry { serial: "T-50606", chip: EepromType::X24C01, mapper: EepromMapper::Ea }, // Bill Walsh College Football
+    DbEntry {
+        serial: "T-50176",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Ea,
+    }, // Rings of Power
+    DbEntry {
+        serial: "T-50396",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Ea,
+    }, // NHLPA Hockey 93
+    DbEntry {
+        serial: "T-50446",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Ea,
+    }, // John Madden Football 93
+    DbEntry {
+        serial: "T-50516",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Ea,
+    }, // Madden 93 Championship
+    DbEntry {
+        serial: "T-50606",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Ea,
+    }, // Bill Walsh College Football
     // --- SEGA mapper (X24C01) ---
-    DbEntry { serial: "T-12046", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Megaman - The Wily Wars
-    DbEntry { serial: "T-12053", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Rockman Mega World
-    DbEntry { serial: "MK-1215", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Evander Holyfield's Boxing
-    DbEntry { serial: "MK-1228", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Greatest Heavyweights (U/E)
-    DbEntry { serial: "G-5538", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Greatest Heavyweights (J)
-    DbEntry { serial: "PR-1993", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Greatest Heavyweights (Proto)
-    DbEntry { serial: "G-4060", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Wonder Boy in Monster World
-    DbEntry { serial: "00001211", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Sports Talk Baseball
-    DbEntry { serial: "00004076", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Honoo no Toukyuuji Dodge Danpei
-    DbEntry { serial: "G-4524", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Ninja Burai Densetsu
-    DbEntry { serial: "00054503", chip: EepromType::X24C01, mapper: EepromMapper::Sega }, // Game Toshokan
+    DbEntry {
+        serial: "T-12046",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Megaman - The Wily Wars
+    DbEntry {
+        serial: "T-12053",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Rockman Mega World
+    DbEntry {
+        serial: "MK-1215",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Evander Holyfield's Boxing
+    DbEntry {
+        serial: "MK-1228",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Greatest Heavyweights (U/E)
+    DbEntry {
+        serial: "G-5538",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Greatest Heavyweights (J)
+    DbEntry {
+        serial: "PR-1993",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Greatest Heavyweights (Proto)
+    DbEntry {
+        serial: "G-4060",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Wonder Boy in Monster World
+    DbEntry {
+        serial: "00001211",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Sports Talk Baseball
+    DbEntry {
+        serial: "00004076",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Honoo no Toukyuuji Dodge Danpei
+    DbEntry {
+        serial: "G-4524",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Ninja Burai Densetsu
+    DbEntry {
+        serial: "00054503",
+        chip: EepromType::X24C01,
+        mapper: EepromMapper::Sega,
+    }, // Game Toshokan
     // --- Acclaim 16M mapper (X24C02) ---
-    DbEntry { serial: "T-81033", chip: EepromType::X24C02, mapper: EepromMapper::AcclaimOld }, // NBA Jam (J)
-    DbEntry { serial: "T-081326", chip: EepromType::X24C02, mapper: EepromMapper::AcclaimOld }, // NBA Jam (UE)
+    DbEntry {
+        serial: "T-81033",
+        chip: EepromType::X24C02,
+        mapper: EepromMapper::AcclaimOld,
+    }, // NBA Jam (J)
+    DbEntry {
+        serial: "T-081326",
+        chip: EepromType::X24C02,
+        mapper: EepromMapper::AcclaimOld,
+    }, // NBA Jam (UE)
     // --- Acclaim 32M mapper ---
-    DbEntry { serial: "T-081276", chip: EepromType::X24C02, mapper: EepromMapper::AcclaimNew }, // NFL Quarterback Club (24C02)
-    DbEntry { serial: "T-81406", chip: EepromType::X24C04, mapper: EepromMapper::AcclaimNew }, // NBA Jam TE (24C04)
-    DbEntry { serial: "T-081586", chip: EepromType::X24C16, mapper: EepromMapper::AcclaimNew }, // NFL QB Club '96 (24C16)
-    DbEntry { serial: "T-81476", chip: EepromType::X24C64, mapper: EepromMapper::AcclaimNew }, // Frank Thomas Big Hurt (24C65)
-    DbEntry { serial: "T-81576", chip: EepromType::X24C64, mapper: EepromMapper::AcclaimNew }, // College Slam (24C65)
+    DbEntry {
+        serial: "T-081276",
+        chip: EepromType::X24C02,
+        mapper: EepromMapper::AcclaimNew,
+    }, // NFL Quarterback Club (24C02)
+    DbEntry {
+        serial: "T-81406",
+        chip: EepromType::X24C04,
+        mapper: EepromMapper::AcclaimNew,
+    }, // NBA Jam TE (24C04)
+    DbEntry {
+        serial: "T-081586",
+        chip: EepromType::X24C16,
+        mapper: EepromMapper::AcclaimNew,
+    }, // NFL QB Club '96 (24C16)
+    DbEntry {
+        serial: "T-81476",
+        chip: EepromType::X24C64,
+        mapper: EepromMapper::AcclaimNew,
+    }, // Frank Thomas Big Hurt (24C65)
+    DbEntry {
+        serial: "T-81576",
+        chip: EepromType::X24C64,
+        mapper: EepromMapper::AcclaimNew,
+    }, // College Slam (24C65)
     // --- Codemasters J-CART mapper ---
-    DbEntry { serial: "T-120106", chip: EepromType::X24C08, mapper: EepromMapper::Codemasters }, // Brian Lara Cricket (24C08)
-    DbEntry { serial: "T-120096", chip: EepromType::X24C16, mapper: EepromMapper::Codemasters }, // Micro Machines 2 (24C16)
-    DbEntry { serial: "T-120146", chip: EepromType::X24C64, mapper: EepromMapper::Codemasters }, // Brian Lara Cricket 96 (24C65)
+    DbEntry {
+        serial: "T-120106",
+        chip: EepromType::X24C08,
+        mapper: EepromMapper::Codemasters,
+    }, // Brian Lara Cricket (24C08)
+    DbEntry {
+        serial: "T-120096",
+        chip: EepromType::X24C16,
+        mapper: EepromMapper::Codemasters,
+    }, // Micro Machines 2 (24C16)
+    DbEntry {
+        serial: "T-120146",
+        chip: EepromType::X24C64,
+        mapper: EepromMapper::Codemasters,
+    }, // Brian Lara Cricket 96 (24C65)
 ];
 
 impl EepromMapper {
@@ -228,36 +329,111 @@ impl EepromMapper {
         match self {
             // SEGA: SCL->D1, SDA(in/out)->D0, odd lane, $200000-$3FFFFF.
             EepromMapper::Sega => LineConfig {
-                sda_in: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 0 },
-                sda_out: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 0 },
-                scl: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 1 },
+                sda_in: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 0,
+                },
+                sda_out: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 0,
+                },
+                scl: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 1,
+                },
             },
             // EA: SCL->D6, SDA(in/out)->D7, odd lane, $200000-$3FFFFF.
             EepromMapper::Ea => LineConfig {
-                sda_in: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 7 },
-                sda_out: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 7 },
-                scl: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 6 },
+                sda_in: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 7,
+                },
+                sda_out: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 7,
+                },
+                scl: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 6,
+                },
             },
             // Acclaim 16M: write via word handler (any lane) SDA=D0/SCL=D1,
             // read SDA-out=D1 on odd lane.
             EepromMapper::AcclaimOld => LineConfig {
-                sda_in: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Any, bit: 0 },
-                sda_out: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Odd, bit: 1 },
-                scl: LinePin { start: Self::CART_LO, end: Self::CART_HI, lane: Lane::Any, bit: 1 },
+                sda_in: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Any,
+                    bit: 0,
+                },
+                sda_out: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Odd,
+                    bit: 1,
+                },
+                scl: LinePin {
+                    start: Self::CART_LO,
+                    end: Self::CART_HI,
+                    lane: Lane::Any,
+                    bit: 1,
+                },
             },
             // Acclaim 32M: /LWR (odd) carries SDA=D0, /UWR (even) carries SCL=D0,
             // read SDA-out=D0 odd. Window $200000-$2FFFFF (ROM bankshift NYI).
             EepromMapper::AcclaimNew => LineConfig {
-                sda_in: LinePin { start: Self::CART_LO, end: 0x2F_FFFF, lane: Lane::Odd, bit: 0 },
-                sda_out: LinePin { start: Self::CART_LO, end: 0x2F_FFFF, lane: Lane::Odd, bit: 0 },
-                scl: LinePin { start: Self::CART_LO, end: 0x2F_FFFF, lane: Lane::Even, bit: 0 },
+                sda_in: LinePin {
+                    start: Self::CART_LO,
+                    end: 0x2F_FFFF,
+                    lane: Lane::Odd,
+                    bit: 0,
+                },
+                sda_out: LinePin {
+                    start: Self::CART_LO,
+                    end: 0x2F_FFFF,
+                    lane: Lane::Odd,
+                    bit: 0,
+                },
+                scl: LinePin {
+                    start: Self::CART_LO,
+                    end: 0x2F_FFFF,
+                    lane: Lane::Even,
+                    bit: 0,
+                },
             },
             // Codemasters J-CART: write window $300000-$37FFFF (any lane)
             // SDA=D0/SCL=D1; read window $380000-$3FFFFF SDA-out=D7 odd.
             EepromMapper::Codemasters => LineConfig {
-                sda_in: LinePin { start: 0x30_0000, end: 0x37_FFFF, lane: Lane::Any, bit: 0 },
-                sda_out: LinePin { start: 0x38_0000, end: 0x3F_FFFF, lane: Lane::Odd, bit: 7 },
-                scl: LinePin { start: 0x30_0000, end: 0x37_FFFF, lane: Lane::Any, bit: 1 },
+                sda_in: LinePin {
+                    start: 0x30_0000,
+                    end: 0x37_FFFF,
+                    lane: Lane::Any,
+                    bit: 0,
+                },
+                sda_out: LinePin {
+                    start: 0x38_0000,
+                    end: 0x3F_FFFF,
+                    lane: Lane::Odd,
+                    bit: 7,
+                },
+                scl: LinePin {
+                    start: 0x30_0000,
+                    end: 0x37_FFFF,
+                    lane: Lane::Any,
+                    bit: 1,
+                },
             },
         }
     }
@@ -578,7 +754,11 @@ impl Eeprom {
                 self.cycles += 1;
             } else {
                 self.cycles = 1;
-                self.state = if self.rw { I2cState::ReadData } else { I2cState::WriteData };
+                self.state = if self.rw {
+                    I2cState::ReadData
+                } else {
+                    I2cState::WriteData
+                };
                 self.buffer = 0;
             }
         } else if self.scl_rising() {
@@ -710,8 +890,7 @@ impl Eeprom {
                 self.buffer = 0;
                 // Increment only the in-page low bits (page-write wrap).
                 let page = self.pagewrite_mask();
-                self.word_address =
-                    (self.word_address & !page) | ((self.word_address + 1) & page);
+                self.word_address = (self.word_address & !page) | ((self.word_address + 1) & page);
             }
         }
     }
@@ -820,9 +999,17 @@ mod tests {
     fn single_byte_write_read_back() {
         let mut e = Eeprom::new(EepromType::X24C01, EepromMapper::Sega);
         i2c_write(&mut e, 0x12, 0xA5);
-        assert_eq!(e.data()[0x12], 0xA5, "committed byte lands in backing store");
+        assert_eq!(
+            e.data()[0x12],
+            0xA5,
+            "committed byte lands in backing store"
+        );
         assert!(e.is_dirty());
-        assert_eq!(i2c_read1(&mut e, 0x12), 0xA5, "byte reads back over the bus");
+        assert_eq!(
+            i2c_read1(&mut e, 0x12),
+            0xA5,
+            "byte reads back over the bus"
+        );
     }
 
     #[test]

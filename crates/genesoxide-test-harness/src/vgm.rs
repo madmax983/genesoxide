@@ -674,6 +674,7 @@ impl VgmBuilder {
     ///
     /// Register slot mapping: slot 0=op1(+0x00), slot 2=op2(+0x08),
     /// slot 1=op3(+0x04), slot 3=op4(+0x0C).
+    #[allow(clippy::too_many_arguments)]
     pub fn two_op_fm(
         self,
         fnum: u16,
@@ -1208,6 +1209,7 @@ fn maybe_delay_ym_key_write(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mix_ym_channel_outputs_with_side_memory(
     channel_samples: [(f32, f32); 6],
     side_memory: &mut [f32; 6],
@@ -1291,6 +1293,12 @@ pub struct CoreAudioRenderer {
     mid_gain: f32,
     side_gain: f32,
     master_gain: f32,
+}
+
+impl Default for CoreAudioRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CoreAudioRenderer {
@@ -1640,49 +1648,47 @@ impl CoreAudioRenderer {
                     .map(|write| write.master_tick);
                 let next_chip_tick = next_ym_tick.min(next_psg_tick);
 
-                if let Some(write_tick) = next_delayed_key_tick {
-                    if write_tick < window_end
-                        && write_tick <= next_chip_tick
-                        && next_write_tick.is_none_or(|tick| write_tick <= tick)
-                    {
-                        let write = self.pending_ym_key_writes.remove(0);
-                        self.ym.write_address(write.port, write.addr);
-                        self.ym.write_data(write.port, write.value);
-                        continue;
-                    }
+                if let Some(write_tick) = next_delayed_key_tick
+                    && write_tick < window_end
+                    && write_tick <= next_chip_tick
+                    && next_write_tick.is_none_or(|tick| write_tick <= tick)
+                {
+                    let write = self.pending_ym_key_writes.remove(0);
+                    self.ym.write_address(write.port, write.addr);
+                    self.ym.write_data(write.port, write.value);
+                    continue;
                 }
 
-                if let Some(write_tick) = next_write_tick {
-                    if write_tick < window_end
-                        && write_tick <= next_chip_tick
-                        && next_delayed_key_tick.is_none_or(|tick| write_tick < tick)
-                    {
-                        if next_write_is_ym {
-                            let write = ym_writes[ym_idx];
-                            if !maybe_delay_ym_key_write(
-                                &mut self.pending_ym_key_writes,
-                                self.ym_channel_key_delay_ticks,
-                                write,
-                            ) {
-                                self.ym.write_address(write.port, write.addr);
-                                trigger_ym_channel_pan_edge_persistence(
-                                    &self.ym_channel_side_memory,
-                                    &mut self.ym_channel_pan_edge_carry,
-                                    &mut self.ym_channel_pan_masks,
-                                    self.ym_channel_pan_edge_amounts,
-                                    write.port,
-                                    write.addr,
-                                    write.value,
-                                );
-                                self.ym.write_data(write.port, write.value);
-                            }
-                            ym_idx += 1;
-                        } else {
-                            self.psg.write(psg_writes[psg_idx].value);
-                            psg_idx += 1;
+                if let Some(write_tick) = next_write_tick
+                    && write_tick < window_end
+                    && write_tick <= next_chip_tick
+                    && next_delayed_key_tick.is_none_or(|tick| write_tick < tick)
+                {
+                    if next_write_is_ym {
+                        let write = ym_writes[ym_idx];
+                        if !maybe_delay_ym_key_write(
+                            &mut self.pending_ym_key_writes,
+                            self.ym_channel_key_delay_ticks,
+                            write,
+                        ) {
+                            self.ym.write_address(write.port, write.addr);
+                            trigger_ym_channel_pan_edge_persistence(
+                                &self.ym_channel_side_memory,
+                                &mut self.ym_channel_pan_edge_carry,
+                                &mut self.ym_channel_pan_masks,
+                                self.ym_channel_pan_edge_amounts,
+                                write.port,
+                                write.addr,
+                                write.value,
+                            );
+                            self.ym.write_data(write.port, write.value);
                         }
-                        continue;
+                        ym_idx += 1;
+                    } else {
+                        self.psg.write(psg_writes[psg_idx].value);
+                        psg_idx += 1;
                     }
+                    continue;
                 }
 
                 if next_ym_tick < window_end && next_ym_tick <= next_psg_tick {
