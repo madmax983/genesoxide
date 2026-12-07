@@ -584,7 +584,8 @@ impl Vdp {
                             self.dma_fill_pending = true;
                         }
                         0b11 => {
-                            // VRAM copy — not yet implemented
+                            // VRAM copy — runs immediately; no data-port write.
+                            self.execute_dma_copy();
                         }
                         _ => {}
                     }
@@ -1272,6 +1273,52 @@ impl Vdp {
             self.address = self.address.wrapping_add(self.auto_increment);
         }
 
+        self.registers[0x13] = 0;
+        self.registers[0x14] = 0;
+    }
+
+    /// Executes a VRAM→VRAM copy DMA (reg 0x17 bits 7-6 = `0b11`).
+    ///
+    /// Triggered directly by the second control-port word; unlike a fill it
+    /// does not wait for a data-port write. Per Charles MacDonald's VDP notes
+    /// and Genesis Plus GX:
+    ///
+    /// - The source is a VRAM *byte* address in regs 0x15/0x16 (not shifted,
+    ///   reg 0x17's low bits are ignored) and advances by one per byte.
+    /// - The destination is the command address and advances by the
+    ///   auto-increment (reg 0x0F) per byte. Both wrap within 64 KB.
+    /// - Length (regs 0x13/0x14) counts bytes; 0 means 0x10000.
+    /// - The copy is byte-serial, so overlapping forward copies replicate data.
+    /// - Only a VRAM code (CD4 set, CD3-CD1 clear) copies; with any other code
+    ///   nothing is written but the destination address still advances.
+    ///
+    /// Afterwards the source registers hold the final source address and the
+    /// length registers are zero. DMA-busy is held at the copy rate (half the
+    /// fill rate, as each byte is a read plus a write).
+    fn execute_dma_copy(&mut self) {
+        let raw_length = u32::from(self.registers[0x13]) | (u32::from(self.registers[0x14]) << 8);
+        let length = if raw_length == 0 {
+            0x1_0000
+        } else {
+            raw_length
+        };
+
+        self.dma_busy_cpu_cycles = self.dma_cost_cycles(length, true);
+
+        let mut source = u16::from(self.registers[0x15]) | (u16::from(self.registers[0x16]) << 8);
+        let vram_target = self.control_code & 0x1E == 0x10;
+
+        for _ in 0..length {
+            if vram_target {
+                self.vram[usize::from(self.address)] = self.vram[usize::from(source)];
+            }
+            source = source.wrapping_add(1);
+            self.address = self.address.wrapping_add(self.auto_increment);
+        }
+
+        let [src_hi, src_lo] = source.to_be_bytes();
+        self.registers[0x15] = src_lo;
+        self.registers[0x16] = src_hi;
         self.registers[0x13] = 0;
         self.registers[0x14] = 0;
     }
@@ -3537,6 +3584,169 @@ mod tests {
 
         assert!(vdp.dma_busy_cpu_cycles() > 0);
         assert_ne!(vdp.read_status() & 0x0002, 0);
+    }
+
+    // ---- VRAM→VRAM copy DMA (reg 0x17 mode 0b11) ----
+
+    /// Programs a VRAM copy through the control port exactly as a game would:
+    /// length (0x13/0x14), source byte address (0x15/0x16), mode bits (0x17 =
+    /// 0xC0), auto-increment (0x0F), then the two-word command with CD = 0x30.
+    fn start_vram_copy(vdp: &mut Vdp, src: u16, dst: u16, length: u16, inc: u8) {
+        vdp.write_control(0x8F00 | u16::from(inc), None);
+        vdp.write_control(0x9300 | (length & 0xFF), None);
+        vdp.write_control(0x9400 | (length >> 8), None);
+        vdp.write_control(0x9500 | (src & 0xFF), None);
+        vdp.write_control(0x9600 | (src >> 8), None);
+        vdp.write_control(0x97C0, None);
+        // CD1:0 = 00 in the first word, CD5:2 = 0b1100 in the second.
+        vdp.write_control(dst & 0x3FFF, None);
+        vdp.write_control(0x00C0 | (dst >> 14), None);
+    }
+
+    #[test]
+    fn dma_vram_copy_copies_bytes_and_updates_registers() {
+        let mut vdp = setup_vdp_for_rendering();
+        for i in 0..16u8 {
+            vdp.vram[0x1000 + usize::from(i)] = 0xA0 | i;
+        }
+
+        start_vram_copy(&mut vdp, 0x1000, 0x2000, 16, 1);
+
+        for i in 0..16 {
+            assert_eq!(vdp.vram[0x2000 + i], vdp.vram[0x1000 + i], "byte {i}");
+        }
+        assert_eq!(vdp.vram[0x2010], 0, "copy must stop after `length` bytes");
+        // Source registers advance by one per byte; length counts down to 0.
+        assert_eq!(vdp.registers[0x15], 0x10);
+        assert_eq!(vdp.registers[0x16], 0x10);
+        assert_eq!(vdp.registers[0x17], 0xC0, "mode bits are preserved");
+        assert_eq!(vdp.registers[0x13], 0);
+        assert_eq!(vdp.registers[0x14], 0);
+        // Destination advanced by auto-increment per byte.
+        assert_eq!(vdp.address, 0x2010);
+        // The copy is not a 68K DMA and does not wait for a data-port write.
+        assert!(!vdp.dma_pending);
+        assert!(!vdp.dma_fill_pending);
+    }
+
+    #[test]
+    fn dma_vram_copy_honours_auto_increment() {
+        let mut vdp = setup_vdp_for_rendering();
+        for i in 0..4u8 {
+            vdp.vram[0x0100 + usize::from(i)] = 0x11 * (i + 1);
+        }
+
+        start_vram_copy(&mut vdp, 0x0100, 0x0400, 4, 2);
+
+        // Source is read byte-consecutively; destination steps by reg 0x0F.
+        assert_eq!(
+            &vdp.vram[0x0400..0x0408],
+            &[0x11, 0, 0x22, 0, 0x33, 0, 0x44, 0]
+        );
+        assert_eq!(vdp.address, 0x0408);
+        assert_eq!(vdp.registers[0x15], 0x04);
+        assert_eq!(vdp.registers[0x16], 0x01);
+    }
+
+    /// The copy is byte-serial, so an overlapping forward copy replicates the
+    /// first byte — the classic hardware "VRAM copy fill" trick.
+    #[test]
+    fn dma_vram_copy_overlapping_is_byte_serial() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.vram[0x3000] = 0x5A;
+
+        start_vram_copy(&mut vdp, 0x3000, 0x3001, 8, 1);
+
+        assert!(vdp.vram[0x3000..=0x3008].iter().all(|&b| b == 0x5A));
+        assert_eq!(vdp.vram[0x3009], 0);
+    }
+
+    #[test]
+    fn dma_vram_copy_source_and_destination_wrap_at_64k() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.vram[0xFFFF] = 0x12;
+        vdp.vram[0x0000] = 0x34;
+
+        start_vram_copy(&mut vdp, 0xFFFF, 0xFFFF, 2, 1);
+
+        // Byte 0: 0xFFFF -> 0xFFFF; byte 1: 0x0000 -> 0x0000 (both wrapped).
+        assert_eq!(vdp.vram[0xFFFF], 0x12);
+        assert_eq!(vdp.vram[0x0000], 0x34);
+        assert_eq!(vdp.registers[0x15], 0x01);
+        assert_eq!(vdp.registers[0x16], 0x00);
+        assert_eq!(vdp.address, 0x0001);
+    }
+
+    /// A length of zero means 0x10000 bytes, as for the other DMA modes on
+    /// hardware.
+    #[test]
+    fn dma_vram_copy_zero_length_means_64k() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.vram[0xFFFF] = 0x77;
+
+        // Increment 0 keeps writing the same destination, so it ends holding
+        // the last source byte read — 0xFFFF only if all 0x10000 were copied.
+        start_vram_copy(&mut vdp, 0x0000, 0x8000, 0, 0);
+
+        assert_eq!(vdp.vram[0x8000], 0x77);
+        assert_eq!(vdp.registers[0x15], 0x00);
+        assert_eq!(vdp.registers[0x16], 0x00);
+    }
+
+    #[test]
+    fn dma_vram_copy_requires_dma_enable() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.registers[1] &= !0x10; // DMA disabled
+        vdp.vram[0x1000] = 0xEE;
+
+        start_vram_copy(&mut vdp, 0x1000, 0x2000, 1, 1);
+
+        assert_eq!(vdp.vram[0x2000], 0);
+        assert_eq!(vdp.registers[0x13], 1, "length untouched when DMA is off");
+        assert!(!vdp.dma_busy());
+    }
+
+    /// Copy only targets VRAM; with a CRAM/VSRAM code nothing is written but
+    /// the destination address still advances.
+    #[test]
+    fn dma_vram_copy_with_non_vram_code_writes_nothing() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.vram[0x1000] = 0xEE;
+        vdp.write_control(0x8F02, None);
+        vdp.write_control(0x9304, None);
+        vdp.write_control(0x9400, None);
+        vdp.write_control(0x9500, None);
+        vdp.write_control(0x9610, None);
+        vdp.write_control(0x97C0, None);
+        // CD = 0x23 (CRAM write | DMA): first word CD1:0 = 11, second CD5:2 = 1000.
+        vdp.write_control(0xC000, None);
+        vdp.write_control(0x0080, None);
+
+        assert!(vdp.cram.iter().all(|&c| c == 0));
+        assert_eq!(vdp.vram[0x0000], 0);
+        assert_eq!(vdp.address, 8);
+    }
+
+    /// A copy holds DMA-busy for longer than a fill of the same length, since
+    /// each unit costs a read and a write.
+    #[test]
+    fn dma_vram_copy_asserts_dma_busy_at_half_fill_rate() {
+        let mut fill = setup_vdp_for_rendering();
+        fill.registers[0x13] = 0x00;
+        fill.registers[0x14] = 0x04; // 1024
+        fill.execute_dma_fill(0);
+        let fill_cost = fill.dma_busy_cpu_cycles();
+
+        let mut vdp = setup_vdp_for_rendering();
+        start_vram_copy(&mut vdp, 0x0000, 0x8000, 0x0400, 1);
+
+        assert!(vdp.dma_busy());
+        assert_ne!(vdp.read_status() & 0x0002, 0);
+        assert!(
+            vdp.dma_busy_cpu_cycles() > fill_cost,
+            "copy ({}) must take longer than fill ({fill_cost})",
+            vdp.dma_busy_cpu_cycles()
+        );
     }
 
     /// The V-interrupt-pending (VIP) latch: setting it exposes status bit 7;
