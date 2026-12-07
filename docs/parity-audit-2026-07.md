@@ -82,7 +82,7 @@ No handling of reg 0x0C bit 3 (S/H enable) anywhere in `vdp.rs`; the only `shado
 **F7 · No true interlace; interlace mode 2 (double-res) unsupported · Medium · Fix L · STATUS (re-audit 2026-07-09): OPEN**
 Reg 0x0C bits 1–2 (LSM0/LSM1) are never read; the only interlace state is an `odd_frame` toggle used solely for status bit 4. No doubled vertical resolution, no field selection, height hardwired to 224. Affects interlace-2 modes (Sonic 2 two-player versus split, some hi-res intros/title screens). *Fix:* read LSM bits; for mode 2 render both fields at double vertical resolution.
 
-**F8 · DMA VRAM→VRAM copy is a silent no-op · Medium · Fix S · STATUS (re-audit 2026-07-09): OPEN**
+**F8 · DMA VRAM→VRAM copy is a silent no-op · Medium · Fix S · STATUS (2026-12-07): FIXED** — `Vdp::execute_dma_copy` implements the byte-serial copy; covered by the `dma_vram_copy_*` unit tests in `vdp.rs`.
 `write_control` DMA dispatch (`vdp.rs:231-245`) leaves the mode-0b11 (copy) arm empty with `// VRAM copy — not yet implemented`. `run_dma` handles only 68K→VRAM/CRAM/VSRAM; `execute_dma_fill` only fill. Games issuing copy DMA get stale/missing graphics. *Fix:* implement byte-wise VRAM→VRAM copy using length reg 0x13/0x14 and source reg 0x15/0x16 (byte address, honoring auto-increment).
 
 **F9 · Status register incomplete (V-int-pending 0x80, sprite bits, FIFO-full, PAL) · Medium · Fix S · STATUS (re-audit 2026-07-09): PARTIAL**
@@ -199,7 +199,7 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F5 | X=0 sprite masking not implemented | **OPEN** | Not implemented. |
 | F6 | Window H position 8 px/unit (HW = 16 px) | **VERIFIED FIXED** | `video_golden::window_plane_positioning` + core `vdp::tests` unit tests confirm 16 px/unit. |
 | F7 | No true interlace / LSM double-res | **OPEN** | Reg 0x0C LSM bits still never read. |
-| F8 | DMA VRAM→VRAM copy is a silent no-op | **OPEN** | No evidence of a fix; no golden/test. Copy arm remains unaddressed. (Not in the primary verdict set — see note.) |
+| F8 | DMA VRAM→VRAM copy is a silent no-op | **FIXED (2026-12-07)** | `execute_dma_copy` + 8 `dma_vram_copy_*` unit tests (byte copy, auto-increment, overlap, 64 KB wrap, zero length, DMA-enable gate, non-VRAM code, busy timing). |
 | F9 | Status register incomplete (0x80/sprite/FIFO/PAL) | **PARTIAL** | V-int-pending 0x80 (F17) and PAL 0x01 (F23) bits now set; but sprite-overflow 0x20 (F4) and FIFO-full 0x100 (F15) bits remain unset. Composite finding — partially closed. |
 | F10 | CRAM 9-bit color expansion correct (informational) | **VERIFIED (info)** | Confirmed correct; informational only. |
 | F11 | 68000 has no EA/size cycle timing | **VERIFIED FIXED** | 26 core `cpu/execute.rs` cycle unit tests vs MC68000UM values. **CAVEAT:** the `m68k_suite` SingleStepTests corpus is ABSENT (`tests/m68000-tests/v1/` empty), so its 127 suite tests self-skip and do NOT validate the cycle field — cycle correctness rests solely on the in-crate unit tests. |
