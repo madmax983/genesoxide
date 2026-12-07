@@ -319,17 +319,17 @@ impl RomBuilder {
     /// * trailing       `bra.s *` self-loop, then zero-padding to a power of two
     #[must_use]
     pub fn finish(&self) -> Vec<u8> {
-        let mut words: Vec<u16> = Vec::new();
-
         // Prologue at CODE_START: load the two VDP port addresses.
-        // movea.l #VDP_CONTROL_PORT, a0
-        words.push(0x207C);
-        words.push((VDP_CONTROL_PORT >> 16) as u16);
-        words.push((VDP_CONTROL_PORT & 0xFFFF) as u16);
-        // movea.l #VDP_DATA_PORT, a1
-        words.push(0x227C);
-        words.push((VDP_DATA_PORT >> 16) as u16);
-        words.push((VDP_DATA_PORT & 0xFFFF) as u16);
+        let mut words: Vec<u16> = vec![
+            // movea.l #VDP_CONTROL_PORT, a0
+            0x207C,
+            (VDP_CONTROL_PORT >> 16) as u16,
+            (VDP_CONTROL_PORT & 0xFFFF) as u16,
+            // movea.l #VDP_DATA_PORT, a1
+            0x227C,
+            (VDP_DATA_PORT >> 16) as u16,
+            (VDP_DATA_PORT & 0xFFFF) as u16,
+        ];
 
         // Recorded instruction stream.
         words.extend_from_slice(&self.code);

@@ -231,9 +231,13 @@ impl Operator {
     fn ssg_attack(&self) -> bool {
         self.ssg_eg & 0x04 != 0
     }
+    // Decoded for completeness; the SSG-EG envelope path does not consume
+    // ALT/HOLD yet (owned by the audio workstream).
+    #[allow(dead_code)]
     fn ssg_alternate(&self) -> bool {
         self.ssg_eg & 0x02 != 0
     }
+    #[allow(dead_code)]
     fn ssg_hold(&self) -> bool {
         self.ssg_eg & 0x01 != 0
     }
@@ -1129,11 +1133,11 @@ impl Ym2612 {
                 let block = ch.block;
                 // $28 key-on bits use operator-number ordering, not register-slot
                 // ordering: bit4=op1, bit5=op2, bit6=op3, bit7=op4.
-                for op_idx in 0..4usize {
+                for (op_idx, op) in ch.operators.iter_mut().enumerate() {
                     if val & (0x10 << op_idx) != 0 {
-                        ch.operators[op_idx].key_on(fnum, block);
+                        op.key_on(fnum, block);
                     } else {
-                        ch.operators[op_idx].key_off();
+                        op.key_off();
                     }
                 }
             }
@@ -1456,7 +1460,10 @@ impl Ym2612 {
         let right_sum: i32 = raw.iter().map(|&(_, right)| right).sum();
 
         // Scale to float using the shared FM output scale (see `FM_SCALE`).
-        (left_sum as f32 * Self::FM_SCALE, right_sum as f32 * Self::FM_SCALE)
+        (
+            left_sum as f32 * Self::FM_SCALE,
+            right_sum as f32 * Self::FM_SCALE,
+        )
     }
 
     /// Normalization applied to the raw summed FM output to reach `[-1.0, 1.0]`.
@@ -1725,13 +1732,13 @@ mod tests {
         write_reg(&mut ym, 0x28, 0x00);
 
         // All operators should now be in Release
-        for op_idx in 0..4 {
+        for (op_idx, op) in ym.channels[0].operators.iter().enumerate() {
             assert_eq!(
-                ym.channels[0].operators[op_idx].env_state,
+                op.env_state,
                 EnvState::Release,
                 "operator {op_idx} should be in Release after key-off"
             );
-            assert!(!ym.channels[0].operators[op_idx].key_on);
+            assert!(!op.key_on);
         }
     }
 
@@ -2034,7 +2041,7 @@ mod tests {
         let mut ym = Ym2612::new();
 
         // Algorithm 0 (serial: op1→op2→op3→op4), feedback=3 on op1
-        write_reg(&mut ym, 0xB0, (3 << 3) | 0); // fb=3, algo=0
+        write_reg(&mut ym, 0xB0, 3 << 3); // fb=3, algo=0
         write_reg(&mut ym, 0xB4, 0xC0); // L+R panning
 
         // Op1 (modulator): MUL=2, TL=40, fast envelope
@@ -2138,7 +2145,7 @@ mod tests {
         // Re-create and run one sample to inspect internal state
         let mut ym2 = Ym2612::new();
         // Same setup as above
-        write_reg(&mut ym2, 0xB0, (3 << 3) | 0);
+        write_reg(&mut ym2, 0xB0, 3 << 3);
         write_reg(&mut ym2, 0xB4, 0xC0);
         write_reg(&mut ym2, 0x30, 0x02);
         write_reg(&mut ym2, 0x40, 40);
@@ -2240,4 +2247,3 @@ mod tests {
         );
     }
 }
-

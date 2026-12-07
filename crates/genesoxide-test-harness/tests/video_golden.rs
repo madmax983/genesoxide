@@ -83,7 +83,12 @@ fn shadow_of(c: [u8; 4]) -> [u8; 4] {
 }
 
 fn highlight_of(c: [u8; 4]) -> [u8; 4] {
-    [128 + (c[0] >> 1), 128 + (c[1] >> 1), 128 + (c[2] >> 1), c[3]]
+    [
+        128 + (c[0] >> 1),
+        128 + (c[1] >> 1),
+        128 + (c[2] >> 1),
+        c[3],
+    ]
 }
 
 /// Loads or (when GENESOXIDE_BLESS is set) regenerates a raw RGBA golden, then
@@ -152,6 +157,7 @@ fn fill_nametable_32(b: &mut RomBuilder, base: u16, row_pattern: &[u16; 32]) {
 }
 
 /// Writes one sprite entry (4 words) at slot `slot` in the sprite table.
+#[allow(clippy::too_many_arguments)]
 fn write_sprite(
     b: &mut RomBuilder,
     slot: u16,
@@ -163,7 +169,8 @@ fn write_sprite(
     x_raw: u16,
 ) {
     let addr = SPRITE_TABLE + slot * 8;
-    let word1 = (u16::from(h_size & 3) << 10) | (u16::from(v_size & 3) << 8) | u16::from(link & 0x7F);
+    let word1 =
+        (u16::from(h_size & 3) << 10) | (u16::from(v_size & 3) << 8) | u16::from(link & 0x7F);
     b.write_vram(addr, &[y_raw, word1, attr, x_raw]);
 }
 
@@ -207,21 +214,11 @@ fn build_shadow_highlight_rom() -> Vec<u8> {
     const HI: u16 = 0x8001; // high priority, tile 1
     const LO: u16 = 0x0001; // low priority, tile 1
     let mut row = [0u16; 32];
-    for c in 0..4 {
-        row[c] = HI;
-    } // A: high
-    for c in 4..8 {
-        row[c] = LO;
-    } // B: low
-    for c in 8..12 {
-        row[c] = HI;
-    } // C: high (shadow op)
-    for c in 12..16 {
-        row[c] = HI;
-    } // D: high (highlight op)
-    for c in 16..20 {
-        row[c] = LO;
-    } // E: low (highlight op)
+    row[0..4].fill(HI); // A: high
+    row[4..8].fill(LO); // B: low
+    row[8..12].fill(HI); // C: high (shadow op)
+    row[12..16].fill(HI); // D: high (highlight op)
+    row[16..20].fill(LO); // E: low (highlight op)
     // cols 20..31 stay 0 -> transparent -> backdrop.
     fill_nametable_32(&mut b, SCROLL_A_NT, &row);
 
@@ -253,16 +250,32 @@ fn shadow_highlight_operators() {
     assert_eq!(highlight, [201, 201, 201, 255]);
 
     // Row above the sprite band (y=8): plane-only priority behavior.
-    assert_eq!(pixel(&fb, 16, 8), normal, "(a) high-priority plane -> Normal");
-    assert_eq!(pixel(&fb, 48, 8), shadow, "(b) low-priority plane -> Shadow");
+    assert_eq!(
+        pixel(&fb, 16, 8),
+        normal,
+        "(a) high-priority plane -> Normal"
+    );
+    assert_eq!(
+        pixel(&fb, 48, 8),
+        shadow,
+        "(b) low-priority plane -> Shadow"
+    );
     assert_eq!(
         pixel(&fb, 200, 8),
         shadow,
         "backdrop (priority 0) -> Shadow"
     );
     // Without an operator, the high-priority C/D columns are Normal here.
-    assert_eq!(pixel(&fb, 80, 8), normal, "col C high plane (no op) -> Normal");
-    assert_eq!(pixel(&fb, 112, 8), normal, "col D high plane (no op) -> Normal");
+    assert_eq!(
+        pixel(&fb, 80, 8),
+        normal,
+        "col C high plane (no op) -> Normal"
+    );
+    assert_eq!(
+        pixel(&fb, 112, 8),
+        normal,
+        "col D high plane (no op) -> Normal"
+    );
 
     // Inside the sprite band (y=103): operator effects.
     assert_eq!(
@@ -281,8 +294,16 @@ fn shadow_highlight_operators() {
         "(e) highlight operator over Shadow -> Normal"
     );
     // Region A still Normal, region B still Shadow within the band (no sprite).
-    assert_eq!(pixel(&fb, 16, 103), normal, "region A within band -> Normal");
-    assert_eq!(pixel(&fb, 48, 103), shadow, "region B within band -> Shadow");
+    assert_eq!(
+        pixel(&fb, 16, 103),
+        normal,
+        "region A within band -> Normal"
+    );
+    assert_eq!(
+        pixel(&fb, 48, 103),
+        shadow,
+        "region B within band -> Shadow"
+    );
 
     check_golden("shadow_highlight_operators", &fb);
 }
@@ -309,10 +330,7 @@ fn build_window_rom() -> Vec<u8> {
 
     // Window nametable is 64 cells wide in H40. Fill 28 rows (covers 224 lines)
     // with green tile 2 as one contiguous stream.
-    let mut win = Vec::with_capacity(64 * 28);
-    for _ in 0..64 * 28 {
-        win.push(0x0002u16);
-    }
+    let win = vec![0x0002u16; 64 * 28];
     b.write_vram(WINDOW_NT, &win);
 
     // Window: left side, 10 units. WHP is in 16px units -> boundary at 160px.
@@ -399,7 +417,11 @@ fn normal_render_lock() {
     // Sprite region (64..79, 64..79): green over the plane.
     assert_eq!(pixel(&fb, 70, 70), green, "sprite draws green over plane");
     assert_eq!(pixel(&fb, 64, 64), green, "sprite top-left corner is green");
-    assert_eq!(pixel(&fb, 79, 79), green, "sprite bottom-right corner is green");
+    assert_eq!(
+        pixel(&fb, 79, 79),
+        green,
+        "sprite bottom-right corner is green"
+    );
     // Just outside the sprite: back to blue.
     assert_eq!(pixel(&fb, 80, 70), blue, "just right of sprite is blue");
     assert_eq!(pixel(&fb, 70, 80), blue, "just below sprite is blue");
@@ -451,7 +473,11 @@ fn h32_centered() {
     let fb = run_rom_frames(rom, FRAMES);
 
     // Native-width framebuffer: H32 is 256x224x4, NOT 320-wide.
-    assert_eq!(fb.len(), H32_W * FRAME_H * 4, "H32 frame must be 256x224 RGBA");
+    assert_eq!(
+        fb.len(),
+        H32_W * FRAME_H * 4,
+        "H32 frame must be 256x224 RGBA"
+    );
 
     let red = normal_rgba(0x000E); // [255,0,0,255]
     let green = normal_rgba(0x00E0); // [0,255,0,255]
@@ -461,8 +487,16 @@ fn h32_centered() {
     // Plane content is present across the FULL 256 width, including the
     // rightmost columns 248..255 — proving there is no left-jammed content with
     // a black bar and the buffer really is 256 wide (indexing 255 is valid).
-    assert_eq!(pixel_w(&fb, 0, 100, H32_W), red, "leftmost column is plane red");
-    assert_eq!(pixel_w(&fb, 128, 100, H32_W), red, "center column is plane red");
+    assert_eq!(
+        pixel_w(&fb, 0, 100, H32_W),
+        red,
+        "leftmost column is plane red"
+    );
+    assert_eq!(
+        pixel_w(&fb, 128, 100, H32_W),
+        red,
+        "center column is plane red"
+    );
     assert_eq!(pixel_w(&fb, 250, 100, H32_W), red, "col 250 is plane red");
     assert_eq!(
         pixel_w(&fb, 255, 100, H32_W),
@@ -472,7 +506,11 @@ fn h32_centered() {
 
     // Sprites render at both the left and the far right of the H32 frame.
     assert_eq!(pixel_w(&fb, 20, 68, H32_W), green, "left sprite is green");
-    assert_eq!(pixel_w(&fb, 240, 68, H32_W), green, "right-edge sprite is green");
+    assert_eq!(
+        pixel_w(&fb, 240, 68, H32_W),
+        green,
+        "right-edge sprite is green"
+    );
 
     check_golden("h32_centered", &fb);
 }
@@ -518,7 +556,11 @@ fn mode_switch_sequence() {
     let red = normal_rgba(0x000E);
     // Content is intact across the full native width (no corruption).
     assert_eq!(pixel_w(&fb, 0, 100, H32_W), red, "plane red at left");
-    assert_eq!(pixel_w(&fb, 255, 100, H32_W), red, "plane red at right edge");
+    assert_eq!(
+        pixel_w(&fb, 255, 100, H32_W),
+        red,
+        "plane red at right edge"
+    );
 
     check_golden("mode_switch_h32", &fb);
 }
@@ -557,7 +599,11 @@ fn pal_v30_240_lines() {
 
     // The active area is 320×240 in PAL V30.
     const V30_H: usize = 240;
-    assert_eq!(fb.len(), FRAME_W * V30_H * 4, "PAL V30 framebuffer is 320x240");
+    assert_eq!(
+        fb.len(),
+        FRAME_W * V30_H * 4,
+        "PAL V30 framebuffer is 320x240"
+    );
 
     let red = normal_rgba(0x000E); // [255,0,0,255]
     assert_eq!(red, [255, 0, 0, 255]);
@@ -569,7 +615,11 @@ fn pal_v30_240_lines() {
     // Red plane fills the visible area, including the V30-only band beyond 224.
     assert_eq!(px(10, 10), red, "top of frame is the red plane");
     assert_eq!(px(160, 200), red, "mid frame is the red plane");
-    assert_eq!(px(10, 230), red, "line 230 (V30-only band) renders the plane");
+    assert_eq!(
+        px(10, 230),
+        red,
+        "line 230 (V30-only band) renders the plane"
+    );
     assert_eq!(px(300, 239), red, "last V30 line renders the plane");
 
     check_golden("pal_v30", &fb);
@@ -919,7 +969,11 @@ fn midline_backdrop_split() {
     let fb = run_rom_frames(rom, FRAMES);
 
     // The frame is H40 -> 320 wide.
-    assert_eq!(fb.len(), FRAME_W * FRAME_H * 4, "H40 backdrop scene is 320x224");
+    assert_eq!(
+        fb.len(),
+        FRAME_W * FRAME_H * 4,
+        "H40 backdrop scene is 320x224"
+    );
 
     // Prove a genuine within-line backdrop split on several active lines: each
     // must show an interior transition and multiple backdrop colors. (A per-line
@@ -1247,7 +1301,7 @@ fn build_interlace_mode2_rom() -> Vec<u8> {
         plane_tile.push(w);
         plane_tile.push(w);
     }
-    b.write_vram(1 * 64, &plane_tile);
+    b.write_vram(64, &plane_tile);
 
     // Sprite tile 4 as a 16-row / 64-byte solid color 3 (blue) cell at VRAM byte
     // 4*64 = 0x100.
@@ -1297,9 +1351,17 @@ fn interlace_mode2_double_res() {
     // UPPER weave half (y < 224): the 16px cell shows red on rows 0..7 and green
     // on rows 8..15, repeating every 16 output rows. y=4 -> red, y=12 -> green.
     assert_eq!(px(8, 4), red, "upper half y=4 (row-in-cell 4) is red");
-    assert_eq!(px(8, 12), green, "upper half y=12 (row-in-cell 12) is green");
+    assert_eq!(
+        px(8, 12),
+        green,
+        "upper half y=12 (row-in-cell 12) is green"
+    );
     // Full H40 width is covered (x=300 wraps the 256px plane back onto tile 1).
-    assert_eq!(px(300, 4), red, "upper half far-right column (x=300) is red");
+    assert_eq!(
+        px(300, 4),
+        red,
+        "upper half far-right column (x=300) is red"
+    );
 
     // LOWER weave half (y >= 224): proves the second field produced real content
     // beyond the single-field 224-line height. y%16 selects the band.
@@ -1308,15 +1370,31 @@ fn interlace_mode2_double_res() {
     assert_eq!(px(8, 440), green, "lower half y=440 (440%16=8) is green");
     // The lower half is NOT blank/backdrop (backdrop is black) — a broken weave
     // that only rendered field 0 would leave these rows black.
-    assert_ne!(px(8, 228), [0, 0, 0, 255], "lower half must not be black backdrop");
-    assert_ne!(px(8, 440), [0, 0, 0, 255], "last woven row must not be black backdrop");
+    assert_ne!(
+        px(8, 228),
+        [0, 0, 0, 255],
+        "lower half must not be black backdrop"
+    );
+    assert_ne!(
+        px(8, 440),
+        [0, 0, 0, 255],
+        "last woven row must not be black backdrop"
+    );
 
     // Sprite in the LOWER weave half (out_y 228..244, x 100..107): mode-2 sprite
     // addressing (Y - 0x100, 16px cell, 64-byte tile) draws high-priority blue
     // over the green plane band.
-    assert_eq!(px(103, 232), blue, "mode-2 sprite draws blue in the lower weave half");
+    assert_eq!(
+        px(103, 232),
+        blue,
+        "mode-2 sprite draws blue in the lower weave half"
+    );
     // Just outside the sprite (same row, different x) is the plane band, not blue.
-    assert_eq!(px(8, 232), green, "outside the sprite the lower-half plane band shows");
+    assert_eq!(
+        px(8, 232),
+        green,
+        "outside the sprite the lower-half plane band shows"
+    );
 
     check_golden("interlace_mode2", &fb);
 }
@@ -1386,7 +1464,11 @@ fn interlace_mode_switch() {
     // The final non-interlaced frame renders the red plane (8px tile path).
     let red = normal_rgba(0x000E); // [255,0,0,255]
     assert_eq!(red, [255, 0, 0, 255]);
-    assert_eq!(pixel(&switched, 8, 8), red, "final frame plane is red at left");
+    assert_eq!(
+        pixel(&switched, 8, 8),
+        red,
+        "final frame plane is red at left"
+    );
     assert_eq!(
         pixel(&switched, 300, 200),
         red,
@@ -1440,7 +1522,11 @@ fn sprite_x0_mask() {
 
     let y = 103; // inside the sprite band (100..107)
     // The pre-mask sprite (sprite 0) is visible at screen x=32..39.
-    assert_eq!(pixel(&fb, 35, y), red, "sprite before the X=0 mask is visible");
+    assert_eq!(
+        pixel(&fb, 35, y),
+        red,
+        "sprite before the X=0 mask is visible"
+    );
     // The sprite behind the X=0 mask (sprite 2, x=64..71) is hidden -> backdrop.
     assert_eq!(
         pixel(&fb, 67, y),
@@ -1498,8 +1584,16 @@ fn sprite_dot_budget_cutoff() {
 
     let y = 103; // inside the sprite band (100..107)
     // The filler sprites (screen x 0..31) drew within budget.
-    assert_eq!(pixel(&fb, 0, y), red, "in-budget filler sprite draws at x=0");
-    assert_eq!(pixel(&fb, 31, y), red, "in-budget filler sprite draws at x=31");
+    assert_eq!(
+        pixel(&fb, 0, y),
+        red,
+        "in-budget filler sprite draws at x=0"
+    );
+    assert_eq!(
+        pixel(&fb, 31, y),
+        red,
+        "in-budget filler sprite draws at x=31"
+    );
     // The victim sprite (screen x 200..207) was cut by the dot budget -> backdrop.
     assert_eq!(
         pixel(&fb, 203, y),

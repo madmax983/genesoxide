@@ -980,7 +980,7 @@ impl Vdp {
                 128 + (rgba[2] >> 1),
                 rgba[3],
             ], // highlight
-            _ => rgba, // normal
+            _ => rgba,                                                // normal
         }
     }
 
@@ -1770,20 +1770,13 @@ impl Vdp {
         // baseline, apply each recorded change at its dot, and render the next
         // span — so a palette / backdrop / scroll / VSRAM write part-way across
         // the line is reflected only in the pixels to its right (SPAN PATH).
-        if self.line_events.is_empty() || self.line_baseline.is_none() {
-            // FAST PATH — byte-identical to the pre-mid-line atomic render.
-            let hscroll = self.hscroll_for_line(line);
-            self.render_planes_span(
-                line,
-                out_y,
-                0,
-                width,
-                hscroll,
-                im2,
-                &mut pixel_color,
-                &mut pixel_priority,
-            );
+        // A span walk needs both recorded events and the start-of-line baseline.
+        let span_baseline = if self.line_events.is_empty() {
+            None
         } else {
+            self.line_baseline
+        };
+        if let Some(baseline) = span_baseline {
             // SPAN PATH. Save end-of-line state, rewind the tracked quantities to
             // the baseline, walk events applying each at its dot, then restore
             // the end-of-line state (so sprites / S/H / left-column below use the
@@ -1796,10 +1789,6 @@ impl Vdp {
             let saved_registers = self.registers;
             let saved_cram = self.cram;
             let saved_vsram = self.vsram;
-            let baseline = *self
-                .line_baseline
-                .as_ref()
-                .expect("baseline present when events recorded");
             let events = std::mem::take(&mut self.line_events);
 
             self.registers = baseline.registers;
@@ -1859,6 +1848,19 @@ impl Vdp {
             self.cram = saved_cram;
             self.vsram = saved_vsram;
             self.line_events = events;
+        } else {
+            // FAST PATH — byte-identical to the pre-mid-line atomic render.
+            let hscroll = self.hscroll_for_line(line);
+            self.render_planes_span(
+                line,
+                out_y,
+                0,
+                width,
+                hscroll,
+                im2,
+                &mut pixel_color,
+                &mut pixel_priority,
+            );
         }
 
         // Shadow/highlight mode gate (reg 0x0C bit 3). When disabled, rendering
@@ -1898,13 +1900,13 @@ impl Vdp {
                 // Base: high-priority winners are Normal, everything else Shadow.
                 let base: u8 = if pixel_priority[x] == 2 { 1 } else { 0 };
                 let intensity = match (base, sh_op[x]) {
-                    (_, 0) => base,                    // no operator
-                    (0, 2) => 1,                       // Shadow  + Highlight op -> Normal
-                    (1, 2) => 2,                       // Normal  + Highlight op -> Highlight
-                    (2, 2) => 2,                       // Highlight + Highlight op -> Highlight
-                    (2, 1) => 1,                       // Highlight + Shadow op -> Normal
-                    (1, 1) => 0,                       // Normal  + Shadow op -> Shadow
-                    (0, 1) => 0,                       // Shadow  + Shadow op -> Shadow
+                    (_, 0) => base, // no operator
+                    (0, 2) => 1,    // Shadow  + Highlight op -> Normal
+                    (1, 2) => 2,    // Normal  + Highlight op -> Highlight
+                    (2, 2) => 2,    // Highlight + Highlight op -> Highlight
+                    (2, 1) => 1,    // Highlight + Shadow op -> Normal
+                    (1, 1) => 0,    // Normal  + Shadow op -> Shadow
+                    (0, 1) => 0,    // Shadow  + Shadow op -> Shadow
                     _ => base,
                 };
                 let out = Self::apply_intensity(*color, intensity);
@@ -2065,6 +2067,7 @@ impl Vdp {
     /// 16 rows/cell), the tile name is masked to 10 bits and the tile pattern
     /// uses the 64-byte-stride addressing. Horizontal geometry, per-line sprite
     /// limits, masking and shadow/highlight handling are unchanged.
+    #[allow(clippy::too_many_arguments)]
     fn render_sprites_on_line(
         &mut self,
         out_y: u16,
@@ -3792,6 +3795,7 @@ mod tests {
 
     /// Writes one sprite entry (4 words) at `slot` in the active sprite table.
     /// `y_raw`/`x_raw` are the raw hardware fields (screen = raw - 128).
+    #[allow(clippy::too_many_arguments)]
     /// `v_size`/`h_size` are the raw 2-bit size FIELDS (0-3 → 1-4 tiles).
     fn write_sprite_entry(
         vdp: &mut Vdp,
@@ -3854,8 +3858,16 @@ mod tests {
         // Drain enough cycles to empty the FIFO -> empty bit set again.
         vdp.advance_fifo(10_000, false);
         assert_eq!(vdp.fifo_len, 0, "FIFO fully drained");
-        assert_ne!(vdp.status_bits() & 0x0200, 0, "empty bit set after draining");
-        assert_eq!(vdp.status_bits() & 0x0100, 0, "full bit clear after draining");
+        assert_ne!(
+            vdp.status_bits() & 0x0200,
+            0,
+            "empty bit set after draining"
+        );
+        assert_eq!(
+            vdp.status_bits() & 0x0100,
+            0,
+            "full bit clear after draining"
+        );
     }
 
     #[test]

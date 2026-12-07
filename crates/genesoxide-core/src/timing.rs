@@ -61,8 +61,7 @@ pub const ACTIVE_SCANLINES: u16 = 224;
 /// A whole-frame advance of the master clock must equal this value on the
 /// long-run average; the resulting refresh is `MASTER_CLOCK_NTSC /
 /// MASTER_TICKS_PER_FRAME_NTSC` ≈ 59.9227 Hz.
-pub const MASTER_TICKS_PER_FRAME_NTSC: u64 =
-    MASTER_TICKS_PER_LINE_H40 * LINES_PER_FRAME_NTSC;
+pub const MASTER_TICKS_PER_FRAME_NTSC: u64 = MASTER_TICKS_PER_LINE_H40 * LINES_PER_FRAME_NTSC;
 
 /// Integer 68000-cycle approximation of one H40 scanline, used only for DMA
 /// pacing (cycle-stealing budget).

@@ -144,10 +144,10 @@ fn flush_sram(core: &GenesisCore, srm_path: &Path) {
     if !core.sram_worth_saving() {
         return;
     }
-    if let Some(parent) = srm_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    if let Some(parent) = srm_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
     }
     if let Err(e) = fs::write(srm_path, core.sram()) {
         eprintln!("Warning: failed to write SRAM {}: {e}", srm_path.display());
@@ -159,13 +159,16 @@ fn flush_eeprom(core: &GenesisCore, eep_path: &Path) {
     if !core.eeprom_worth_saving() {
         return;
     }
-    if let Some(parent) = eep_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
+    if let Some(parent) = eep_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
     }
     if let Err(e) = fs::write(eep_path, core.eeprom_data()) {
-        eprintln!("Warning: failed to write EEPROM {}: {e}", eep_path.display());
+        eprintln!(
+            "Warning: failed to write EEPROM {}: {e}",
+            eep_path.display()
+        );
     }
 }
 
@@ -197,10 +200,7 @@ fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
                 core.load_sram(&bytes);
                 eprintln!("Loaded SRAM: {}", srm_path.display());
             }
-            Err(e) => eprintln!(
-                "Warning: failed to read SRAM {}: {e}",
-                srm_path.display()
-            ),
+            Err(e) => eprintln!("Warning: failed to read SRAM {}: {e}", srm_path.display()),
         }
     }
 
@@ -213,10 +213,7 @@ fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
                 core.load_eeprom(&bytes);
                 eprintln!("Loaded EEPROM: {}", eep_path.display());
             }
-            Err(e) => eprintln!(
-                "Warning: failed to read EEPROM {}: {e}",
-                eep_path.display()
-            ),
+            Err(e) => eprintln!("Warning: failed to read EEPROM {}: {e}", eep_path.display()),
         }
     }
 
@@ -565,9 +562,15 @@ impl ApplicationHandler for App {
                 };
                 if let Some(btn) = pad_button_to_genesis(button) {
                     let cmd = if pressed {
-                        Command::PressButton { port: 0, button: btn }
+                        Command::PressButton {
+                            port: 0,
+                            button: btn,
+                        }
                     } else {
-                        Command::ReleaseButton { port: 0, button: btn }
+                        Command::ReleaseButton {
+                            port: 0,
+                            button: btn,
+                        }
                     };
                     self.core.execute(cmd);
                 }

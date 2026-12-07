@@ -224,7 +224,7 @@ fn stereo_lr_correlation(stereo: &[f32]) -> f32 {
 fn stereo_side_ratio(stereo: &[f32]) -> f32 {
     let mut mid = Vec::with_capacity(stereo.len() / 2);
     let mut side = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         let left = frame[0];
         let right = frame[1];
         mid.push((left + right) * 0.5);
@@ -236,7 +236,7 @@ fn stereo_side_ratio(stereo: &[f32]) -> f32 {
 fn stereo_mid_side(stereo: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut mid = Vec::with_capacity(stereo.len() / 2);
     let mut side = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         let left = frame[0];
         let right = frame[1];
         mid.push((left + right) * 0.5);
@@ -259,7 +259,7 @@ fn scale_side_channel(stereo: &[f32], side_scale: f32) -> Vec<f32> {
 fn stereo_left_right(stereo: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut left = Vec::with_capacity(stereo.len() / 2);
     let mut right = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         left.push(frame[0]);
         right.push(frame[1]);
     }
@@ -1440,7 +1440,7 @@ fn best_reference_self_window_at_offset(
         }
     }
     let last_start = total_frames - window_len;
-    if (last_start - offset_frames) % search_step != 0 {
+    if !(last_start - offset_frames).is_multiple_of(search_step) {
         let prior_start = last_start - offset_frames;
         if let Some(candidate) = reference_self_window_at_offset(
             reference_stereo,
@@ -1450,12 +1450,10 @@ fn best_reference_self_window_at_offset(
             frame_len,
             hop_len,
             bins,
-        ) {
-            if best
-                .is_none_or(|current: ReferenceConsistencyWindow| candidate.score > current.score)
-            {
-                best = Some(candidate);
-            }
+        ) && best
+            .is_none_or(|current: ReferenceConsistencyWindow| candidate.score > current.score)
+        {
+            best = Some(candidate);
         }
     }
 
@@ -3235,7 +3233,7 @@ fn build_fixed_sectioned_side_consensus(
         anchor_rendered,
         loaded_refs,
         section_len,
-        |path| ghz_reference_weight(path),
+        ghz_reference_weight,
     )
 }
 
@@ -3340,7 +3338,7 @@ fn build_fixed_sectioned_side_dynamics(
         anchor_rendered,
         loaded_refs,
         section_len,
-        |path| ghz_reference_weight(path),
+        ghz_reference_weight,
     )
 }
 
@@ -4323,6 +4321,8 @@ fn spectral_similarity(
     cosine_similarity(&spec_a, &spec_b)
 }
 
+// Gauss-Jordan elimination reads most naturally with explicit row/col indices.
+#[allow(clippy::needless_range_loop)]
 fn solve_linear_system_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> Option<[f32; 5]> {
     for pivot in 0..5 {
         let mut best_row = pivot;
@@ -17614,7 +17614,7 @@ fn generate_emu_audio_with_config(
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom.to_vec()));
     core.execute(Command::SetAudioSampleRate(SAMPLE_RATE));
-    core.execute(Command::SetAudioOutputConfig(config));
+    core.execute(Command::SetAudioOutputConfig(Box::new(config)));
 
     for _ in 0..skip_frames {
         core.execute(Command::StepFrame);
@@ -17648,7 +17648,7 @@ fn generate_ghz_audio_with_config(
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom.to_vec()));
     core.execute(Command::SetAudioSampleRate(SAMPLE_RATE));
-    core.execute(Command::SetAudioOutputConfig(config));
+    core.execute(Command::SetAudioOutputConfig(Box::new(config)));
     let _extra_frames = advance_to_green_hill_music(&mut core);
 
     let mut all_samples = Vec::new();
@@ -17664,6 +17664,7 @@ fn generate_ghz_audio(rom: &[u8], record_frames: u32) -> Vec<f32> {
     generate_ghz_audio_with_config(rom, record_frames, AudioOutputConfig::default())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn with_capture_eq(
     base: AudioOutputConfig,
     low_shelf_hz: f32,
@@ -17722,7 +17723,7 @@ fn capture_ghz_timed_trace(rom: &[u8], record_frames: u32) -> GhzTimedTrace {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom.to_vec()));
     core.execute(Command::SetAudioSampleRate(SAMPLE_RATE));
-    core.execute(Command::SetAudioOutputConfig(AudioOutputConfig::default()));
+    core.execute(Command::SetAudioOutputConfig(Box::default()));
     core.clear_audio_buffer();
     core.clear_ym2612_timed_write_trace();
     core.clear_psg_timed_write_trace();
@@ -21038,7 +21039,7 @@ fn diagnose_ghz_output_profiles() {
         let rms_ratio = rms(&emu_left[local_emu_start..local_emu_start + local_raw_len])
             / rms(&ref_left[local_ref_start..local_ref_start + local_raw_len]).max(1e-9);
         let rms_fit = 1.0 / (1.0 + (rms_ratio - 1.0).abs());
-        let emu_stereo_local = stereo_window(&rendered, local_emu_start, local_raw_len);
+        let emu_stereo_local = stereo_window(rendered, local_emu_start, local_raw_len);
         let ref_stereo_local = stereo_window(&ref_samples, local_ref_start, local_raw_len);
         let (emu_mid, emu_side) = stereo_mid_side(emu_stereo_local);
         let (ref_mid, ref_side) = stereo_mid_side(ref_stereo_local);
@@ -21256,7 +21257,7 @@ fn distortion_analysis() {
         let lo = i as f32 * 0.05;
         let hi = lo + 0.05;
         let pct = count as f64 / n as f64 * 100.0;
-        let bar: String = std::iter::repeat('#').take((pct * 2.0) as usize).collect();
+        let bar: String = std::iter::repeat_n('#', (pct * 2.0) as usize).collect();
         eprintln!("  [{lo:.2}-{hi:.2}]: {count:6} ({pct:5.1}%) {bar}");
     }
 

@@ -308,7 +308,7 @@ impl FieldDelta {
         Self {
             cpu: (before.cpu != after.cpu).then(|| after.cpu.clone()),
             mapper: (before.mapper != after.mapper).then(|| after.mapper.clone()),
-            scheduler: (before.scheduler != after.scheduler).then(|| after.scheduler.clone()),
+            scheduler: (before.scheduler != after.scheduler).then_some(after.scheduler),
             z80: (before.z80 != after.z80).then(|| after.z80.clone()),
             psg: (before.psg != after.psg).then(|| after.psg.clone()),
             ym2612: (before.ym2612 != after.ym2612).then(|| after.ym2612.clone()),
@@ -335,7 +335,7 @@ impl FieldDelta {
             target.mapper = v.clone();
         }
         if let Some(v) = &self.scheduler {
-            target.scheduler = v.clone();
+            target.scheduler = *v;
         }
         if let Some(v) = &self.z80 {
             target.z80 = v.clone();
@@ -606,12 +606,12 @@ impl CompressedTimeline {
     /// than the last recorded frame (i.e. we are re-recording after a rewind),
     /// the forward history is truncated first.
     pub fn push(&mut self, frame_id: u64, snapshot: GenesisCoreSnapshot, input: FrameInput) {
-        if let Some(last) = self.last_frame_id {
-            if frame_id <= last {
-                // Re-recording over abandoned future: drop everything at or
-                // after this frame so the new state overwrites it.
-                self.truncate_after(frame_id.saturating_sub(1));
-            }
+        if let Some(last) = self.last_frame_id
+            && frame_id <= last
+        {
+            // Re-recording over abandoned future: drop everything at or
+            // after this frame so the new state overwrites it.
+            self.truncate_after(frame_id.saturating_sub(1));
         }
 
         match &self.last_snapshot {
@@ -670,9 +670,7 @@ impl CompressedTimeline {
         self.keyframes.retain(|k| k.frame_id <= target);
         self.deltas.retain(|d| d.frame_id <= target);
         self.last_frame_id = self.newest_frame();
-        self.last_snapshot = self
-            .last_frame_id
-            .and_then(|f| self.reconstruct(f));
+        self.last_snapshot = self.last_frame_id.and_then(|f| self.reconstruct(f));
         if self.last_snapshot.is_none() {
             self.last_frame_id = None;
         }
@@ -687,13 +685,11 @@ impl CompressedTimeline {
     fn prune(&mut self) {
         while self.len() as u64 > self.max_frames {
             let oldest_kf_frame = self.keyframes.front().map(|k| k.frame_id);
-            let second_kf_frame = self.keyframes.iter().nth(1).map(|k| k.frame_id);
+            let second_kf_frame = self.keyframes.get(1).map(|k| k.frame_id);
             let oldest_delta_frame = self.deltas.front().map(|d| d.frame_id);
 
             match (oldest_kf_frame, oldest_delta_frame) {
-                (Some(kf0), Some(d0))
-                    if d0 > kf0 && second_kf_frame.map_or(true, |kf1| d0 < kf1) =>
-                {
+                (Some(kf0), Some(d0)) if d0 > kf0 && second_kf_frame.is_none_or(|kf1| d0 < kf1) => {
                     // Oldest delta belongs to the first keyframe's segment:
                     // absorb it into the keyframe in place.
                     let delta = self.deltas.pop_front().expect("checked above");
@@ -822,7 +818,8 @@ pub struct RewindBuffer {
 impl RewindBuffer {
     #[must_use]
     pub fn new(config: RewindConfig) -> Self {
-        let policy = KeyframePolicy::new(config.keyframe_base_interval, config.delta_spike_threshold);
+        let policy =
+            KeyframePolicy::new(config.keyframe_base_interval, config.delta_spike_threshold);
         let timeline = CompressedTimeline::new(config.max_frames(), policy);
         Self { config, timeline }
     }
@@ -1033,7 +1030,10 @@ mod tests {
         // Every new field must reconstruct to the target value, not the stale
         // keyframe value.
         assert_eq!(recon.vdp.vint_pending, target.vdp.vint_pending);
-        assert_eq!(recon.vdp.dma_busy_cpu_cycles, target.vdp.dma_busy_cpu_cycles);
+        assert_eq!(
+            recon.vdp.dma_busy_cpu_cycles,
+            target.vdp.dma_busy_cpu_cycles
+        );
         assert_eq!(recon.vdp.region, target.vdp.region);
         assert_eq!(recon.vdp.sprite_overflow, target.vdp.sprite_overflow);
         assert_eq!(recon.vdp.sprite_collision, target.vdp.sprite_collision);
@@ -1088,9 +1088,19 @@ mod tests {
         let mut recon = keyframe.clone();
         delta.apply(&mut recon);
 
-        assert!(recon.eeprom.is_present(), "EEPROM presence not reconstructed");
-        assert_eq!(recon.eeprom.data(), target.eeprom.data(), "backing store drifted");
-        assert_eq!(recon.eeprom, target.eeprom, "EEPROM scalar/I2C state drifted");
+        assert!(
+            recon.eeprom.is_present(),
+            "EEPROM presence not reconstructed"
+        );
+        assert_eq!(
+            recon.eeprom.data(),
+            target.eeprom.data(),
+            "backing store drifted"
+        );
+        assert_eq!(
+            recon.eeprom, target.eeprom,
+            "EEPROM scalar/I2C state drifted"
+        );
         assert!(recon == target, "full snapshot mismatch after delta replay");
     }
 

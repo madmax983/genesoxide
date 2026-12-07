@@ -877,6 +877,7 @@ fn trigger_ym_channel_pan_edge_persistence(
     pan_masks[channel] = next_mask;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mix_ym_channel_outputs_with_side_memory(
     channel_samples: [(f32, f32); 6],
     side_memory: &mut [f32; 6],
@@ -1063,7 +1064,11 @@ pub enum Command {
     /// Set audio output sample rate in Hz (e.g. 44100, 48000).
     SetAudioSampleRate(u32),
     /// Set post-mix analog/output profile and master gain.
-    SetAudioOutputConfig(AudioOutputConfig),
+    ///
+    /// Boxed because `AudioOutputConfig` (filter coefficients for every stage)
+    /// is far larger than every other variant; inline it would bloat every
+    /// `Command` to ~350 bytes.
+    SetAudioOutputConfig(Box<AudioOutputConfig>),
     /// Pause emulation.
     Pause,
     /// Resume emulation.
@@ -1168,21 +1173,16 @@ const SSF2_BANK_SIZE: usize = 0x8_0000;
 ///   into eight 512KB windows; window 0 is fixed to physical bank 0, windows
 ///   1..=7 are steered by the odd 0xA130F3..0xA130FF byte registers, letting an
 ///   up-to-8MB ROM be paged into 0x080000–0x3FFFFF.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Mapper {
     /// Flat 4MB-masked ROM (no banking).
+    #[default]
     Flat,
     /// SSF2 (Sega) bank mapper; `banks[w]` is the physical bank in window `w`.
     Ssf2 {
         /// Physical 512KB bank selected for each of the 8 windows.
         banks: [u8; 8],
     },
-}
-
-impl Default for Mapper {
-    fn default() -> Self {
-        Mapper::Flat
-    }
 }
 
 impl Mapper {
@@ -2112,7 +2112,7 @@ impl GenesisCore {
                 self.reset_audio_resampler_state();
             }
             Command::SetAudioOutputConfig(config) => {
-                self.audio_output_config = config;
+                self.audio_output_config = *config;
                 self.reset_audio_resampler_state();
             }
             Command::Pause => self.paused = true,
@@ -2754,8 +2754,7 @@ impl GenesisCore {
                 // The 68000 is idle (HALT / STOP) but the master clock keeps
                 // running: fast-forward to the line boundary so the scanline
                 // still advances a full line of master time.
-                let idle_cpu =
-                    (line_boundary - self.scheduler.master_ticks()) / MASTER_PER_CPU;
+                let idle_cpu = (line_boundary - self.scheduler.master_ticks()) / MASTER_PER_CPU;
                 self.cpu.cycles += idle_cpu;
                 self.scheduler.advance_cpu(idle_cpu);
                 break;
@@ -2785,9 +2784,7 @@ impl GenesisCore {
         // explicit region reconfigure (ROM load / override) — a boundary that is
         // inherently a discontinuity anyway.
         let lines_per_frame = u64::from(self.region.total_scanlines());
-        let line_boundary = (self.frame_count * lines_per_frame
-            + u64::from(scanline)
-            + 1)
+        let line_boundary = (self.frame_count * lines_per_frame + u64::from(scanline) + 1)
             * MASTER_TICKS_PER_LINE_H40;
         let cpu_cycle_base = self.cpu.cycles;
         while self.scheduler.master_ticks() < line_boundary {
@@ -2817,8 +2814,7 @@ impl GenesisCore {
                 // running: fast-forward to the line boundary so frame length
                 // stays exact. A level-4/6 interrupt raised at the line
                 // boundary in `step_frame` can then wake it on a later line.
-                let idle_cpu =
-                    (line_boundary - self.scheduler.master_ticks()) / MASTER_PER_CPU;
+                let idle_cpu = (line_boundary - self.scheduler.master_ticks()) / MASTER_PER_CPU;
                 self.cpu.cycles += idle_cpu;
                 self.scheduler.advance_cpu(idle_cpu);
                 break;
@@ -3328,52 +3324,50 @@ impl GenesisCore {
                 continue;
             }
 
-            if let Some(write_tick) = next_delayed_key_tick {
-                if write_tick < end_tick
-                    && write_tick < self.next_audio_output_tick
-                    && write_tick <= self.next_ym_tick
-                    && write_tick <= self.next_psg_tick
-                    && next_write_tick.is_none_or(|tick| write_tick <= tick)
-                {
-                    let write = self.audio_pending_ym_key_writes.remove(0);
-                    ym.write_address(write.port, write.addr);
-                    ym.write_data(write.port, write.value);
-                    continue;
-                }
+            if let Some(write_tick) = next_delayed_key_tick
+                && write_tick < end_tick
+                && write_tick < self.next_audio_output_tick
+                && write_tick <= self.next_ym_tick
+                && write_tick <= self.next_psg_tick
+                && next_write_tick.is_none_or(|tick| write_tick <= tick)
+            {
+                let write = self.audio_pending_ym_key_writes.remove(0);
+                ym.write_address(write.port, write.addr);
+                ym.write_data(write.port, write.value);
+                continue;
             }
 
-            if let Some(write_tick) = next_write_tick {
-                if write_tick < end_tick
-                    && write_tick < self.next_audio_output_tick
-                    && write_tick <= self.next_ym_tick
-                    && write_tick <= self.next_psg_tick
-                {
-                    if next_write_is_ym {
-                        let write = ym_writes[ym_idx];
-                        if !maybe_delay_ym_key_write(
-                            &mut self.audio_pending_ym_key_writes,
-                            self.audio_ym_channel_key_delay_ticks,
-                            write,
-                        ) {
-                            ym.write_address(write.port, write.addr);
-                            trigger_ym_channel_pan_edge_persistence(
-                                &self.ym_channel_side_memory,
-                                &mut self.ym_channel_pan_edge_carry,
-                                &mut self.ym_channel_pan_masks,
-                                self.audio_ym_channel_pan_edge_amounts,
-                                write.port,
-                                write.addr,
-                                write.value,
-                            );
-                            ym.write_data(write.port, write.value);
-                        }
-                        ym_idx += 1;
-                    } else {
-                        psg.write(psg_writes[psg_idx].value);
-                        psg_idx += 1;
+            if let Some(write_tick) = next_write_tick
+                && write_tick < end_tick
+                && write_tick < self.next_audio_output_tick
+                && write_tick <= self.next_ym_tick
+                && write_tick <= self.next_psg_tick
+            {
+                if next_write_is_ym {
+                    let write = ym_writes[ym_idx];
+                    if !maybe_delay_ym_key_write(
+                        &mut self.audio_pending_ym_key_writes,
+                        self.audio_ym_channel_key_delay_ticks,
+                        write,
+                    ) {
+                        ym.write_address(write.port, write.addr);
+                        trigger_ym_channel_pan_edge_persistence(
+                            &self.ym_channel_side_memory,
+                            &mut self.ym_channel_pan_edge_carry,
+                            &mut self.ym_channel_pan_masks,
+                            self.audio_ym_channel_pan_edge_amounts,
+                            write.port,
+                            write.addr,
+                            write.value,
+                        );
+                        ym.write_data(write.port, write.value);
                     }
-                    continue;
+                    ym_idx += 1;
+                } else {
+                    psg.write(psg_writes[psg_idx].value);
+                    psg_idx += 1;
                 }
+                continue;
             }
 
             if self.next_ym_tick < end_tick
@@ -3488,7 +3482,11 @@ impl GenesisCore {
                 let reg = addr & 0xFFFF;
                 match reg {
                     0x1100..=0x1101 => {
-                        if self.z80_bus_requested { 0x00 } else { 0x01 }
+                        if self.z80_bus_requested {
+                            0x00
+                        } else {
+                            0x01
+                        }
                     }
                     _ => 0x00,
                 }
@@ -3683,10 +3681,10 @@ fn region_and_overseas_from_header(header: Option<&RomHeader>) -> (Region, bool)
     // bitfield form.
     if code.len() == 1 {
         let c = code.as_bytes()[0] as char;
-        if !matches!(c, 'J' | 'U' | 'E') {
-            if let Some(bits) = c.to_digit(16) {
-                return classify(bits & 0b0001 != 0, bits & 0b0100 != 0, bits & 0b1000 != 0);
-            }
+        if !matches!(c, 'J' | 'U' | 'E')
+            && let Some(bits) = c.to_digit(16)
+        {
+            return classify(bits & 0b0001 != 0, bits & 0b0100 != 0, bits & 0b1000 != 0);
         }
     }
 
@@ -3771,7 +3769,11 @@ fn read_68k_byte(
                 // BUSREQ status (bit 0): 0 = bus granted to the 68000, 1 = Z80
                 // still owns the bus.
                 0x1100..=0x1101 => {
-                    if z80_bus_requested { 0x00 } else { 0x01 }
+                    if z80_bus_requested {
+                        0x00
+                    } else {
+                        0x01
+                    }
                 }
                 _ => 0x00,
             }
@@ -3999,11 +4001,11 @@ impl Bus for CoreBus<'_> {
             self.mapper,
             self.sram,
             self.eeprom,
-            &**self.work_ram,
+            self.work_ram,
             self.vdp,
             self.port1,
             self.port2,
-            &**self.z80_ram,
+            self.z80_ram,
             self.ym2612,
             *self.z80_bus_requested,
             self.version_reg,
@@ -4024,9 +4026,7 @@ impl Bus for CoreBus<'_> {
                     .eeprom
                     .read(addr.wrapping_add(1))
                     .or_else(|| self.sram.read(addr.wrapping_add(1)))
-                    .unwrap_or_else(|| {
-                        rom_read_byte(self.rom, self.mapper, addr.wrapping_add(1))
-                    });
+                    .unwrap_or_else(|| rom_read_byte(self.rom, self.mapper, addr.wrapping_add(1)));
                 (u16::from(hi) << 8) | u16::from(lo)
             }
             bus::BusRegion::WorkRam => {
@@ -4127,10 +4127,10 @@ impl Bus for CoreBus<'_> {
             self.mapper,
             self.sram,
             self.eeprom,
-            &mut **self.work_ram,
+            self.work_ram,
             self.port1,
             self.port2,
-            &mut **self.z80_ram,
+            self.z80_ram,
             self.ym2612,
             self.psg,
             self.z80_bank,
@@ -4352,11 +4352,11 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.mapper,
                     self.sram,
                     self.eeprom,
-                    &**self.work_ram,
+                    self.work_ram,
                     self.vdp,
                     self.port1,
                     self.port2,
-                    &**self.z80_ram,
+                    self.z80_ram,
                     self.ym2612,
                     *self.z80_bus_requested,
                     self.version_reg,
@@ -4400,10 +4400,10 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.mapper,
                     self.sram,
                     self.eeprom,
-                    &mut **self.work_ram,
+                    self.work_ram,
                     self.port1,
                     self.port2,
-                    &mut **self.z80_ram,
+                    self.z80_ram,
                     self.ym2612,
                     self.psg,
                     self.z80_bank,
@@ -4646,7 +4646,12 @@ mod tests {
             write_ym_reg(ym, bank, 0x70 + reg, 0x00); // sustain rate 0
             write_ym_reg(ym, bank, 0x80 + reg, 0x00); // sustain level 0, release 0
         }
-        write_ym_reg(ym, bank, 0xA4 + ch, (block << 3) | ((fnum >> 8) as u8 & 0x07));
+        write_ym_reg(
+            ym,
+            bank,
+            0xA4 + ch,
+            (block << 3) | ((fnum >> 8) as u8 & 0x07),
+        );
         write_ym_reg(ym, bank, 0xA0 + ch, (fnum & 0xFF) as u8);
     }
 
@@ -4699,7 +4704,12 @@ mod tests {
             write_ym_reg(ym, bank, 0x70 + reg, 0x00); // sustain rate 0
             write_ym_reg(ym, bank, 0x80 + reg, 0x00); // sustain level 0, release 0
         }
-        write_ym_reg(ym, bank, 0xA4 + ch, (block << 3) | ((fnum >> 8) as u8 & 0x07));
+        write_ym_reg(
+            ym,
+            bank,
+            0xA4 + ch,
+            (block << 3) | ((fnum >> 8) as u8 & 0x07),
+        );
         write_ym_reg(ym, bank, 0xA0 + ch, (fnum & 0xFF) as u8);
     }
 
@@ -4744,7 +4754,7 @@ mod tests {
         while core.audio_buffer.len() < pairs * 2 {
             let pos = batch % beat;
             let env = 120.0 * (-4.0 * pos as f32 / beat as f32).exp();
-            let sign = if batch % 2 == 0 { 1.0 } else { -1.0 };
+            let sign = if batch.is_multiple_of(2) { 1.0 } else { -1.0 };
             let dac = (0x80i32 + (sign * env) as i32).clamp(0, 255) as u8;
             write_ym_reg(&mut core.audio_ym2612, 0, 0x2A, dac);
             core.collect_audio_samples();
@@ -4812,13 +4822,10 @@ mod tests {
         let dense_peak = peak(dense);
         let dense_rms = rms(dense);
         // Pre-limiter overshoot fractions: gentle knee region (>0.8) vs deep (>1.0).
-        let knee_frac =
-            prelimiter_over_fraction(&render_dense_music, cfg, PAIRS, TL, SKIP, 0.8);
-        let deep_frac =
-            prelimiter_over_fraction(&render_dense_music, cfg, PAIRS, TL, SKIP, 1.0);
+        let knee_frac = prelimiter_over_fraction(&render_dense_music, cfg, PAIRS, TL, SKIP, 0.8);
+        let deep_frac = prelimiter_over_fraction(&render_dense_music, cfg, PAIRS, TL, SKIP, 1.0);
 
-        let sparse_knee =
-            prelimiter_over_fraction(&render_sparse_sfx, cfg, PAIRS, TL, SKIP, 0.8);
+        let sparse_knee = prelimiter_over_fraction(&render_sparse_sfx, cfg, PAIRS, TL, SKIP, 0.8);
 
         eprintln!(
             "[dense] peak={dense_peak:.4} rms={dense_rms:.4} clip%={:.3} \
@@ -4830,7 +4837,10 @@ mod tests {
         );
 
         // (a) No hard clipping.
-        assert!(dense_clip < 1e-3, "dense clip fraction too high: {dense_clip}");
+        assert!(
+            dense_clip < 1e-3,
+            "dense clip fraction too high: {dense_clip}"
+        );
         assert!(dense_peak < 0.999, "dense peak at full scale: {dense_peak}");
         // (b) Essentially nothing deep in compression; only a small gentle-knee tail.
         assert!(
@@ -4846,9 +4856,15 @@ mod tests {
             (0.35..=0.52).contains(&dense_rms),
             "dense RMS outside healthy band: {dense_rms}"
         );
-        assert!(dense_peak > 0.5, "dense output too quiet: peak={dense_peak}");
+        assert!(
+            dense_peak > 0.5,
+            "dense output too quiet: peak={dense_peak}"
+        );
         // Sparse SFX must stay fully linear (no limiter engagement at all).
-        assert_eq!(sparse_knee, 0.0, "sparse SFX entered the limiter: {sparse_knee}");
+        assert_eq!(
+            sparse_knee, 0.0,
+            "sparse SFX entered the limiter: {sparse_knee}"
+        );
     }
 
     /// Trimming `master_gain` for headroom must dramatically reduce how many dense
@@ -4876,7 +4892,11 @@ mod tests {
             SKIP,
             1.0,
         );
-        eprintln!("[headroom] deep%% old(1.35)={:.3} new={:.3}", old_deep * 100.0, new_deep * 100.0);
+        eprintln!(
+            "[headroom] deep%% old(1.35)={:.3} new={:.3}",
+            old_deep * 100.0,
+            new_deep * 100.0
+        );
         assert!(
             new_deep < old_deep * 0.25,
             "headroom trim did not meaningfully cut deep compression: old={old_deep} new={new_deep}"
@@ -4995,10 +5015,7 @@ mod tests {
         );
 
         // The soft limiter must virtually eliminate clipping...
-        assert!(
-            after_clip < 0.01,
-            "clipped fraction too high: {after_clip}"
-        );
+        assert!(after_clip < 0.01, "clipped fraction too high: {after_clip}");
         // ...while keeping a healthy, loud level well inside full scale.
         assert!(
             (0.5..=0.99).contains(&after_peak),
@@ -5044,7 +5061,7 @@ mod tests {
             .with_post_fir_taps([0.88, 0.10, 0.02, 0.0, 0.0])
             .with_post_left_delay_samples(1)
             .with_post_right_delay_samples(2);
-        core.execute(Command::SetAudioOutputConfig(config));
+        core.execute(Command::SetAudioOutputConfig(Box::new(config)));
 
         assert_eq!(core.audio_output_config(), config);
         assert!(core.audio_buffer.is_empty());
@@ -5471,8 +5488,8 @@ mod tests {
         // Expected pairs = frames * rate * frame_period. The frame period is
         // MASTER_TICKS_PER_LINE_H40 * SCANLINES_PER_FRAME / MASTER_CLOCK_NTSC.
         let frame_ticks = MASTER_TICKS_PER_LINE_H40 * u64::from(SCANLINES_PER_FRAME);
-        let expected = f64::from(FRAMES) * f64::from(RATE) * frame_ticks as f64
-            / MASTER_CLOCK_NTSC as f64;
+        let expected =
+            f64::from(FRAMES) * f64::from(RATE) * frame_ticks as f64 / MASTER_CLOCK_NTSC as f64;
         let actual = total_pairs as f64;
         let per_frame = actual / f64::from(FRAMES);
         eprintln!(
@@ -5764,7 +5781,11 @@ mod tests {
         }
         assert_eq!(core.eeprom_data()[0x05], 0x99);
         core.restore(&snap);
-        assert_eq!(core.eeprom_data()[0x05], 0x42, "EEPROM state restored from snapshot");
+        assert_eq!(
+            core.eeprom_data()[0x05],
+            0x42,
+            "EEPROM state restored from snapshot"
+        );
     }
 
     #[test]
@@ -6031,8 +6052,7 @@ mod tests {
             0x02, 0x40, 0x00, 0x01, // ANDI.W #$0001,D0
             0x66, 0xEE, // BNE.S  loop (-18 → back to 0x0210)
             // MOVE.W #$BEEF,($00FF0000).L   ; sentinel proving the loop exited
-            0x33, 0xFC, 0xBE, 0xEF, 0x00, 0xFF, 0x00, 0x00,
-            // self: BRA.S self
+            0x33, 0xFC, 0xBE, 0xEF, 0x00, 0xFF, 0x00, 0x00, // self: BRA.S self
             0x60, 0xFE,
         ];
         rom[0x200..0x200 + prog.len()].copy_from_slice(prog);
@@ -6431,9 +6451,9 @@ mod tests {
     fn live_audio_resampler_matches_accumulated_reference() {
         let mut core = GenesisCore::new();
         core.audio_sample_rate = 44_100.0;
-        core.execute(Command::SetAudioOutputConfig(
+        core.execute(Command::SetAudioOutputConfig(Box::new(
             AudioOutputConfig::model1_va2(),
-        ));
+        )));
         configure_two_op_fm_tone(&mut core.ym2612);
         core.audio_ym2612 = core.ym2612.clone();
 
@@ -6605,16 +6625,16 @@ mod tests {
         // irrelevant — both runs receive the identical stream, so the emulator
         // must reach identical state.
         let mut b = 0u16;
-        if frame % 2 == 0 {
+        if frame.is_multiple_of(2) {
             b |= 0x0001;
         }
-        if frame % 3 == 0 {
+        if frame.is_multiple_of(3) {
             b |= 0x0010;
         }
-        if frame % 5 == 0 {
+        if frame.is_multiple_of(5) {
             b |= 0x0020;
         }
-        if frame % 7 == 0 {
+        if frame.is_multiple_of(7) {
             b |= 0x0008;
         }
         b
@@ -6847,7 +6867,8 @@ mod tests {
             "V-int raised at mask 7 must be latched (VIP flag set), not dropped"
         );
         assert_ne!(
-            core.cpu.pc, HANDLER_PC + 2,
+            core.cpu.pc,
+            HANDLER_PC + 2,
             "handler must NOT have been entered while the CPU mask is 7"
         );
 
@@ -6912,7 +6933,10 @@ mod tests {
         // dma_pending is observed after an instruction; here we short-circuit).
         core.execute_vdp_dma();
         let cycles_charged = core.vdp.dma_busy_cpu_cycles();
-        assert!(cycles_charged > 0, "run_dma must have charged the DMA-busy cycle budget");
+        assert!(
+            cycles_charged > 0,
+            "run_dma must have charged the DMA-busy cycle budget"
+        );
         let _ = cpu_cycles_before_trigger;
 
         let pc_before = core.cpu.pc;

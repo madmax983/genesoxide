@@ -342,7 +342,10 @@ mod tests {
         assert!(ring_capacity_samples(44_100) > target_fill_samples(44_100));
         // Target latency is in the sane 50-80 ms band.
         let secs = target_fill_samples(48_000) as f32 / (2.0 * 48_000.0);
-        assert!((0.05..=0.08).contains(&secs), "target latency {secs}s out of band");
+        assert!(
+            (0.05..=0.08).contains(&secs),
+            "target latency {secs}s out of band"
+        );
         // Very low rates still get the floor.
         assert!(ring_capacity_samples(1) >= MIN_CAPACITY_SAMPLES);
     }
@@ -412,7 +415,10 @@ mod tests {
         }
         let total_in = in_frames * blocks;
         let achieved = total_out as f32 / total_in as f32;
-        assert!((achieved - 1.02).abs() < 0.01, "achieved ratio {achieved} != 1.02");
+        assert!(
+            (achieved - 1.02).abs() < 0.01,
+            "achieved ratio {achieved} != 1.02"
+        );
     }
 
     #[test]
