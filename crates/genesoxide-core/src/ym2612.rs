@@ -1133,11 +1133,11 @@ impl Ym2612 {
                 let block = ch.block;
                 // $28 key-on bits use operator-number ordering, not register-slot
                 // ordering: bit4=op1, bit5=op2, bit6=op3, bit7=op4.
-                for op_idx in 0..4usize {
+                for (op_idx, op) in ch.operators.iter_mut().enumerate() {
                     if val & (0x10 << op_idx) != 0 {
-                        ch.operators[op_idx].key_on(fnum, block);
+                        op.key_on(fnum, block);
                     } else {
-                        ch.operators[op_idx].key_off();
+                        op.key_off();
                     }
                 }
             }
@@ -1732,13 +1732,13 @@ mod tests {
         write_reg(&mut ym, 0x28, 0x00);
 
         // All operators should now be in Release
-        for op_idx in 0..4 {
+        for (op_idx, op) in ym.channels[0].operators.iter().enumerate() {
             assert_eq!(
-                ym.channels[0].operators[op_idx].env_state,
+                op.env_state,
                 EnvState::Release,
                 "operator {op_idx} should be in Release after key-off"
             );
-            assert!(!ym.channels[0].operators[op_idx].key_on);
+            assert!(!op.key_on);
         }
     }
 

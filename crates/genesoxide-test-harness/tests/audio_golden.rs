@@ -224,7 +224,7 @@ fn stereo_lr_correlation(stereo: &[f32]) -> f32 {
 fn stereo_side_ratio(stereo: &[f32]) -> f32 {
     let mut mid = Vec::with_capacity(stereo.len() / 2);
     let mut side = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         let left = frame[0];
         let right = frame[1];
         mid.push((left + right) * 0.5);
@@ -236,7 +236,7 @@ fn stereo_side_ratio(stereo: &[f32]) -> f32 {
 fn stereo_mid_side(stereo: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut mid = Vec::with_capacity(stereo.len() / 2);
     let mut side = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         let left = frame[0];
         let right = frame[1];
         mid.push((left + right) * 0.5);
@@ -259,7 +259,7 @@ fn scale_side_channel(stereo: &[f32], side_scale: f32) -> Vec<f32> {
 fn stereo_left_right(stereo: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let mut left = Vec::with_capacity(stereo.len() / 2);
     let mut right = Vec::with_capacity(stereo.len() / 2);
-    for frame in stereo.chunks_exact(2) {
+    for frame in stereo.as_chunks::<2>().0 {
         left.push(frame[0]);
         right.push(frame[1]);
     }

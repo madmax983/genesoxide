@@ -1457,9 +1457,9 @@ impl CoreAudioRenderer {
     pub fn render_external_ym_stream(&mut self, ym_samples: &[f32]) -> Vec<f32> {
         let mut output = Vec::with_capacity(ym_samples.len());
 
-        for frame in ym_samples.chunks_exact(2) {
-            let filtered_left = self.ym_filter_left.filter(frame[0]);
-            let filtered_right = self.ym_filter_right.filter(frame[1]);
+        for &[in_left, in_right] in ym_samples.as_chunks::<2>().0 {
+            let filtered_left = self.ym_filter_left.filter(in_left);
+            let filtered_right = self.ym_filter_right.filter(in_right);
             let (left, right) = self.shape_mixed_sample(filtered_left, filtered_right, 0.0);
             output.push(left);
             output.push(right);
