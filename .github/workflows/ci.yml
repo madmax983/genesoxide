@@ -80,7 +80,8 @@ jobs:
       - name: Install Verus
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/install-verus.sh "$RUNNER_TEMP/verus"
+        # Pinned: Verus syntax changes between releases (e.g. `final(self)`).
+        run: scripts/install-verus.sh "$RUNNER_TEMP/verus" release/0.2026.12.06.d8ac11a
 
       - name: Verify
         run: |

@@ -73,19 +73,19 @@ impl Z80Arbiter {
 
     pub fn write_busreq(&mut self, request: bool, tick: u64, z80_tick: u64)
         ensures
-            self.busreq == request,
-            self.reset == old(self).reset,
-            self.reset_release_pending == old(self).reset_release_pending,
+            final(self).busreq == request,
+            final(self).reset == old(self).reset,
+            final(self).reset_release_pending == old(self).reset_release_pending,
             // Bounded latency for a fresh request.
-            request && !old(self).busreq ==> tick as int <= self.busack_tick as int
-                && self.busack_tick as int <= tick as int + BUSACK_MAX_LATENCY_TICKS as int,
-            request && !old(self).busreq ==> self.granted(
+            request && !old(self).busreq ==> tick as int <= final(self).busack_tick as int
+                && final(self).busack_tick as int <= tick as int + BUSACK_MAX_LATENCY_TICKS as int,
+            request && !old(self).busreq ==> final(self).granted(
                 tick as int + BUSACK_MAX_LATENCY_TICKS as int,
             ),
             // Re-requesting never postpones the acknowledge.
-            request && old(self).busreq ==> self.busack_tick == old(self).busack_tick,
+            request && old(self).busreq ==> final(self).busack_tick == old(self).busack_tick,
             // A released bus is never reported as granted.
-            !request ==> forall|t: int| #![auto] !self.granted(t),
+            !request ==> forall|t: int| #![auto] !final(self).granted(t),
     {
         if request && !self.busreq {
             let lag = if z80_tick > tick {
@@ -109,10 +109,10 @@ impl Z80Arbiter {
 
     pub fn write_reset(&mut self, assert: bool)
         ensures
-            self.reset == assert,
-            self.busreq == old(self).busreq,
-            self.busack_tick == old(self).busack_tick,
-            self.reset_release_pending == (old(self).reset_release_pending || (old(self).reset
+            final(self).reset == assert,
+            final(self).busreq == old(self).busreq,
+            final(self).busack_tick == old(self).busack_tick,
+            final(self).reset_release_pending == (old(self).reset_release_pending || (old(self).reset
                 && !assert)),
     {
         if self.reset && !assert {
@@ -124,10 +124,10 @@ impl Z80Arbiter {
     pub fn take_reset_release(&mut self) -> (r: bool)
         ensures
             r == old(self).reset_release_pending,
-            !self.reset_release_pending,
-            self.reset == old(self).reset,
-            self.busreq == old(self).busreq,
-            self.busack_tick == old(self).busack_tick,
+            !final(self).reset_release_pending,
+            final(self).reset == old(self).reset,
+            final(self).busreq == old(self).busreq,
+            final(self).busack_tick == old(self).busack_tick,
     {
         let pending = self.reset_release_pending;
         self.reset_release_pending = false;
