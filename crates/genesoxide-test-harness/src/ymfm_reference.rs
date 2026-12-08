@@ -44,7 +44,7 @@ impl Ymfm2612Renderer {
     #[must_use]
     pub fn with_clock(ym_clock: u32) -> Self {
         let ym = Ymfm2612::new();
-        let ym_native_rate = ym.sample_rate(ym_clock) as f64;
+        let ym_native_rate = f64::from(ym.sample_rate(ym_clock));
 
         Self {
             ym,
@@ -75,11 +75,11 @@ impl Ymfm2612Renderer {
                         self.ym.write(0, 0x2A, byte);
                     }
                     if wait > 0 {
-                        self.render_samples(wait as u32, &mut output);
+                        self.render_samples(u32::from(wait), &mut output);
                     }
                 }
                 VgmCommand::Wait { samples } => {
-                    self.render_samples(samples as u32, &mut output);
+                    self.render_samples(u32::from(samples), &mut output);
                 }
                 VgmCommand::End => break,
                 VgmCommand::Unknown { .. } => {}
@@ -109,8 +109,8 @@ impl Ymfm2612Renderer {
 
             let (left, right) = if ym_count > 0 {
                 (
-                    (left_acc / ym_count as f64 / 32_768.0) as f32,
-                    (right_acc / ym_count as f64 / 32_768.0) as f32,
+                    (left_acc / f64::from(ym_count) / 32_768.0) as f32,
+                    (right_acc / f64::from(ym_count) / 32_768.0) as f32,
                 )
             } else {
                 (0.0, 0.0)
@@ -121,9 +121,10 @@ impl Ymfm2612Renderer {
         }
     }
 
+    #[must_use]
     pub fn compare_against_genesoxide(vgm: &Vgm) -> YmfmComparison {
         let mut genesoxide = VgmRenderer::with_clock(vgm.header.ym2612_clock);
-        let mut ymfm = Ymfm2612Renderer::with_clock(vgm.header.ym2612_clock);
+        let mut ymfm = Self::with_clock(vgm.header.ym2612_clock);
 
         let genesoxide_samples = genesoxide.render(vgm);
         let ymfm_samples = ymfm.render(vgm);
@@ -182,7 +183,7 @@ impl Ymfm2612 {
         let mut left = 0;
         let mut right = 0;
         unsafe {
-            ymfm2612_generate(self.raw.as_ptr(), &mut left, &mut right);
+            ymfm2612_generate(self.raw.as_ptr(), &raw mut left, &raw mut right);
         }
         (left, right)
     }
@@ -296,7 +297,7 @@ mod tests {
             .ym_write(0, 0x78, 0)
             .ym_write(0, 0x88, 0x0F)
             .ym_write(0, 0xA4, (4 << 3) | ((1083 >> 8) as u8 & 0x07))
-            .ym_write(0, 0xA0, (1083 & 0xFF) as u8)
+            .ym_write(0, 0xA0, (1083 % 256) as u8)
             // Slot 2 in register space is op2, but $28 key-on uses operator order.
             .ym_write(0, 0x28, 0x20)
             .wait(22_050)
@@ -593,7 +594,7 @@ mod pitch_accuracy {
     /// Theoretical YM2612 output frequency for a single MUL=1 operator:
     /// `f = fnum * clock / (144 * 2^(21 - block))`.
     fn theoretical_hz(fnum: u16, block: u8, clock: u32) -> f64 {
-        (fnum as f64) * (clock as f64) / (144.0 * 2f64.powi(21 - block as i32))
+        f64::from(fnum) * f64::from(clock) / (144.0 * 2f64.powi(21 - i32::from(block)))
     }
 
     /// Build a single sustained carrier (algorithm 7, op1 only) at the given
@@ -624,7 +625,7 @@ mod pitch_accuracy {
     fn measured_hz(samples: &[f32]) -> f64 {
         let left = left_channel(samples);
         let start = 2_000.min(left.len());
-        estimate_frequency(&left[start..], 44_100) as f64
+        f64::from(estimate_frequency(&left[start..], 44_100))
     }
 
     /// The YM2612 phase increment must track ymfm's `compute_phase_step` in the

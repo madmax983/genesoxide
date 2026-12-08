@@ -23,27 +23,27 @@ const ACTIVE_HEIGHT_V28: usize = 224;
 /// Active display height in V30 mode (PAL only, reg 0x01 bit 3 set).
 const ACTIVE_HEIGHT_V30: usize = 240;
 
-/// Number of distinct 8-bit HCounter values across one H40 (320px) line.
+/// Number of distinct 8-bit `HCounter` values across one H40 (320px) line.
 ///
 /// The counter runs `0x00..=0xB6` (183 values) then jumps to `0xE4..=0xFF`
 /// (28 values): 183 + 28 = 211. Source: Charles MacDonald, "Sega Genesis VDP
 /// documentation" (genvdp.txt), and the Kabuto hardware notes mirrored at
-/// <https://plutiedev.com/mirror/kabuto-hardware-notes> (both give H40 HCounter
+/// <https://plutiedev.com/mirror/kabuto-hardware-notes> (both give H40 `HCounter`
 /// `0x00-0xB6, 0xE4-0xFF`).
 const HCOUNTER_STEPS_H40: u64 = 211;
 
-/// Number of distinct 8-bit HCounter values across one H32 (256px) line.
+/// Number of distinct 8-bit `HCounter` values across one H32 (256px) line.
 ///
 /// The counter runs `0x00..=0x93` (148 values) then jumps to `0xE9..=0xFF`
 /// (23 values): 148 + 23 = 171. Same sources as [`HCOUNTER_STEPS_H40`] (H32
-/// HCounter `0x00-0x93, 0xE9-0xFF`).
+/// `HCounter` `0x00-0x93, 0xE9-0xFF`).
 const HCOUNTER_STEPS_H32: u64 = 171;
 
-/// Maps an intra-line master-tick offset to the documented 8-bit HCounter value.
+/// Maps an intra-line master-tick offset to the documented 8-bit `HCounter` value.
 ///
 /// `offset_ticks` is the beam's position within the current scanline, measured
 /// in master-clock ticks from the line's start (`0..MASTER_TICKS_PER_LINE_H40`).
-/// The returned value follows the hardware HCounter progression with its
+/// The returned value follows the hardware `HCounter` progression with its
 /// mid-line jump:
 /// - H40: `0x00..=0xB6` then `0xE4..=0xFF`
 /// - H32: `0x00..=0x93` then `0xE9..=0xFF`
@@ -374,6 +374,8 @@ pub struct Vdp {
 impl Vdp {
     /// Creates a new VDP in its power-on state.
     #[must_use]
+    #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of VRAM and framebuffer
+    #[allow(clippy::large_stack_frames)]
     pub fn new() -> Self {
         Self {
             vram: [0; VRAM_SIZE],
@@ -417,7 +419,7 @@ impl Vdp {
     /// native display width (320 in H40, 256 in H32); the height is 224 in V28
     /// or 240 in PAL V30. Both dimensions are packed at the latched width stride.
     #[must_use]
-    fn framebuffer_len(&self) -> usize {
+    const fn framebuffer_len(&self) -> usize {
         self.frame_width as usize * self.framebuffer_height() * 4
     }
 
@@ -428,7 +430,7 @@ impl Vdp {
     /// cache: latched at frame start so it is stable for the whole frame.
     #[inline]
     #[must_use]
-    pub fn framebuffer_height(&self) -> usize {
+    pub const fn framebuffer_height(&self) -> usize {
         if self.frame_interlace_double {
             self.active_height() * 2
         } else {
@@ -457,24 +459,24 @@ impl Vdp {
     /// write does not change it until the next frame boundary — so this is the
     /// value a frontend must size its output buffer to.
     #[must_use]
-    pub fn display_width(&self) -> u16 {
+    pub const fn display_width(&self) -> u16 {
         self.frame_width
     }
 
     /// Console region (NTSC/PAL).
     #[must_use]
-    pub fn region(&self) -> Region {
+    pub const fn region(&self) -> Region {
         self.region
     }
 
     /// True when configured for a 50 Hz PAL region.
     #[must_use]
-    pub fn is_pal(&self) -> bool {
+    pub const fn is_pal(&self) -> bool {
         self.region.is_pal()
     }
 
     /// Sets the console region. Governs the V-counter wrap and V30 availability.
-    pub fn set_region(&mut self, region: Region) {
+    pub const fn set_region(&mut self, region: Region) {
         self.region = region;
     }
 
@@ -482,7 +484,7 @@ impl Vdp {
     /// reg 0x01 bit 3 (M2 / V30 select): 240 lines in PAL V30 mode, otherwise
     /// 224 (V28). V30 is only valid on PAL hardware; on NTSC the bit is ignored.
     #[must_use]
-    pub fn active_height(&self) -> usize {
+    pub const fn active_height(&self) -> usize {
         if self.is_pal() && (self.registers[0x01] & 0x08 != 0) {
             ACTIVE_HEIGHT_V30
         } else {
@@ -492,24 +494,24 @@ impl Vdp {
 
     /// Returns the current scanline.
     #[must_use]
-    pub fn scanline(&self) -> u16 {
+    pub const fn scanline(&self) -> u16 {
         self.scanline
     }
 
     /// Returns true if in vertical blanking interval.
     #[must_use]
-    pub fn in_vblank(&self) -> bool {
+    pub const fn in_vblank(&self) -> bool {
         self.in_vblank
     }
 
     /// Returns true if an H-interrupt is pending delivery to the CPU.
     #[must_use]
-    pub fn h_interrupt_pending(&self) -> bool {
+    pub const fn h_interrupt_pending(&self) -> bool {
         self.h_interrupt_pending
     }
 
     /// Clears the pending H-interrupt flag after the CPU acknowledges it.
-    pub fn clear_h_interrupt(&mut self) {
+    pub const fn clear_h_interrupt(&mut self) {
         self.h_interrupt_pending = false;
     }
 
@@ -762,7 +764,7 @@ impl Vdp {
     /// ignores the ~13% horizontal-blank porch: it is monotonic and
     /// self-consistent (the same offset always maps to the same dot), which is
     /// what the span renderer needs. Exact dot-accurate positioning — including
-    /// the HCounter's mid-line jump over hblank, the accurate model used by
+    /// the `HCounter`'s mid-line jump over hblank, the accurate model used by
     /// [`Vdp::read_hv_counter`] / `hcounter_from_offset` — is a documented
     /// refinement, not required for the mid-line split mechanism.
     #[must_use]
@@ -809,7 +811,7 @@ impl Vdp {
 
     /// Reads a VDP register value.
     #[must_use]
-    pub fn read_register(&self, reg: usize) -> u8 {
+    pub const fn read_register(&self, reg: usize) -> u8 {
         if reg < VDP_REGISTER_COUNT {
             self.registers[reg]
         } else {
@@ -823,7 +825,7 @@ impl Vdp {
     /// Z80 status read goes through [`Vdp::read_status`], which additionally
     /// clears the read-to-clear sprite flags.
     #[must_use]
-    pub fn status_bits(&self) -> u16 {
+    pub const fn status_bits(&self) -> u16 {
         let mut status: u16 = 0x3400; // Always set bits
         // Bit 9: FIFO empty — set only when the write FIFO has drained fully.
         if self.fifo_len == 0 {
@@ -871,7 +873,7 @@ impl Vdp {
     /// Reads the VDP status register, applying the hardware read-to-clear side
     /// effect: the sprite-overflow (bit 6) and sprite-collision (bit 5) latches
     /// are cleared once their state has been sampled into the returned value.
-    pub fn read_status(&mut self) -> u16 {
+    pub const fn read_status(&mut self) -> u16 {
         let status = self.status_bits();
         // Read-to-clear: the sprite overflow/collision flags reset on read.
         self.sprite_overflow = false;
@@ -883,7 +885,7 @@ impl Vdp {
     /// to select the FIFO drain rate (blanking has far more external access
     /// slots than active display).
     #[must_use]
-    pub fn in_blanking(&self) -> bool {
+    pub const fn in_blanking(&self) -> bool {
         self.in_vblank || self.in_hblank
     }
 
@@ -901,10 +903,10 @@ impl Vdp {
     ///
     /// # HV counter tables (source)
     ///
-    /// - H40: HCounter `0x00..=0xB6` then `0xE4..=0xFF`.
-    /// - H32: HCounter `0x00..=0x93` then `0xE9..=0xFF`.
-    /// - NTSC V (262-line): VCounter `0x00..=0xEA` then `0xE5..=0xFF`.
-    /// - PAL V (313-line): VCounter `0x00..=0x102` then `0xCA..=0xFF` (the V
+    /// - H40: `HCounter` `0x00..=0xB6` then `0xE4..=0xFF`.
+    /// - H32: `HCounter` `0x00..=0x93` then `0xE9..=0xFF`.
+    /// - NTSC V (262-line): `VCounter` `0x00..=0xEA` then `0xE5..=0xFF`.
+    /// - PAL V (313-line): `VCounter` `0x00..=0x102` then `0xCA..=0xFF` (the V
     ///   counter is region-aware, from PR #12's region model).
     ///
     /// From Charles MacDonald "Sega Genesis VDP documentation" (genvdp.txt) and
@@ -955,7 +957,7 @@ impl Vdp {
 
     /// Converts a 9-bit Genesis color (0BBB0GGG0RRR) to RGBA.
     #[must_use]
-    fn color_to_rgba(color: u16) -> [u8; 4] {
+    const fn color_to_rgba(color: u16) -> [u8; 4] {
         let r = ((color & 0x00E) >> 1) as u8;
         let g = ((color & 0x0E0) >> 5) as u8;
         let b = ((color & 0xE00) >> 9) as u8;
@@ -971,7 +973,7 @@ impl Vdp {
     /// alpha channel is preserved. `intensity`: 0 = Shadow, 1 = Normal,
     /// 2 = Highlight.
     #[must_use]
-    fn apply_intensity(rgba: [u8; 4], intensity: u8) -> [u8; 4] {
+    const fn apply_intensity(rgba: [u8; 4], intensity: u8) -> [u8; 4] {
         match intensity {
             0 => [rgba[0] >> 1, rgba[1] >> 1, rgba[2] >> 1, rgba[3]], // shadow
             2 => [
@@ -986,7 +988,7 @@ impl Vdp {
 
     /// Returns the background color (palette 0, color 0).
     #[must_use]
-    pub fn background_color(&self) -> [u8; 4] {
+    pub const fn background_color(&self) -> [u8; 4] {
         let bg_index = (self.registers[7] & 0x3F) as usize;
         if bg_index < CRAM_ENTRIES {
             Self::color_to_rgba(self.cram[bg_index])
@@ -999,32 +1001,32 @@ impl Vdp {
 
     /// Returns true if a 68K-to-VRAM DMA is pending.
     #[must_use]
-    pub fn dma_pending(&self) -> bool {
+    pub const fn dma_pending(&self) -> bool {
         self.dma_pending
     }
 
     /// Sets the V-blank flag. Called by the core at the appropriate scanline.
-    pub fn set_vblank(&mut self, val: bool) {
+    pub const fn set_vblank(&mut self, val: bool) {
         self.in_vblank = val;
     }
 
     /// Returns true while a DMA holds the bus (DMA-busy status bit is set).
     #[must_use]
-    pub fn dma_busy(&self) -> bool {
+    pub const fn dma_busy(&self) -> bool {
         self.dma_busy_cpu_cycles > 0
     }
 
     /// Returns the number of CPU cycles for which the current DMA still holds
     /// the bus. Zero when no DMA is in flight.
     #[must_use]
-    pub fn dma_busy_cpu_cycles(&self) -> u32 {
+    pub const fn dma_busy_cpu_cycles(&self) -> u32 {
         self.dma_busy_cpu_cycles
     }
 
     /// Advances DMA-busy accounting by `cycles` CPU cycles, clearing the
     /// DMA-busy state once the transfer's budget has fully elapsed. Called by
     /// the core as the 68000 (or a stall) consumes cycles.
-    pub fn advance_dma_busy(&mut self, cycles: u32) {
+    pub const fn advance_dma_busy(&mut self, cycles: u32) {
         self.dma_busy_cpu_cycles = self.dma_busy_cpu_cycles.saturating_sub(cycles);
     }
 
@@ -1060,7 +1062,7 @@ impl Vdp {
         let period = self.fifo_slot_period_cpu(blanking).max(1);
         let mut c = cpu_cycles;
         while c > 0 && self.fifo_len > 0 {
-            let d = self.fifo_drain_counter as u32;
+            let d = u32::from(self.fifo_drain_counter);
             if c >= d {
                 c -= d;
                 self.fifo_len -= 1;
@@ -1091,7 +1093,7 @@ impl Vdp {
         let mut stall = 0u32;
         if self.fifo_len >= 4 {
             // FIFO full: CPU is held off the bus until a slot drains.
-            stall = self.fifo_drain_counter as u32;
+            stall = u32::from(self.fifo_drain_counter);
             self.fifo_len -= 1;
             self.fifo_drain_counter = period;
         }
@@ -1109,19 +1111,19 @@ impl Vdp {
 
     /// Returns true if a V-interrupt (VIP) is latched and awaiting delivery.
     #[must_use]
-    pub fn vint_pending(&self) -> bool {
+    pub const fn vint_pending(&self) -> bool {
         self.vint_pending
     }
 
     /// Latches the V-interrupt-pending (VIP) flag. Called by the core at the
     /// start of V-blank when the V-interrupt is enabled.
-    pub fn set_vint_pending(&mut self) {
+    pub const fn set_vint_pending(&mut self) {
         self.vint_pending = true;
     }
 
     /// Clears the latched V-interrupt-pending flag. Called once the level-6
     /// interrupt has actually been taken by the 68000.
-    pub fn clear_vint_pending(&mut self) {
+    pub const fn clear_vint_pending(&mut self) {
         self.vint_pending = false;
     }
 
@@ -1374,7 +1376,7 @@ impl Vdp {
     }
 
     /// Called at the end of a visible frame. Resets scanline counter.
-    pub fn end_frame(&mut self) {
+    pub const fn end_frame(&mut self) {
         self.scanline = 0;
         self.in_hblank = false;
         self.odd_frame = !self.odd_frame;
@@ -1394,7 +1396,7 @@ impl Vdp {
     /// helper is strictly about horizontal width.
     #[inline]
     #[must_use]
-    fn is_h40(&self) -> bool {
+    const fn is_h40(&self) -> bool {
         (self.registers[0x0C] & (RS0 | RS1)) == (RS0 | RS1)
     }
 
@@ -1404,7 +1406,7 @@ impl Vdp {
     /// (double vertical resolution).
     #[inline]
     #[must_use]
-    fn lsm(&self) -> u8 {
+    const fn lsm(&self) -> u8 {
         (self.registers[0x0C] >> 1) & 0x03
     }
 
@@ -1413,7 +1415,7 @@ impl Vdp {
     /// clear, so it correctly reads as non-interlaced.
     #[inline]
     #[must_use]
-    fn interlace_enabled(&self) -> bool {
+    const fn interlace_enabled(&self) -> bool {
         self.lsm() & 0x01 != 0
     }
 
@@ -1421,20 +1423,20 @@ impl Vdp {
     /// LSM1:LSM0 == 0b11 (both reg 0x0C bits 2 and 1 set).
     #[inline]
     #[must_use]
-    fn interlace_double(&self) -> bool {
+    const fn interlace_double(&self) -> bool {
         self.lsm() == 0x03
     }
 
     /// Returns the horizontal screen width based on the current mode.
     /// H40 = 320 pixels, H32 = 256 pixels.
     #[must_use]
-    fn screen_width(&self) -> u16 {
+    const fn screen_width(&self) -> u16 {
         if self.is_h40() { 320 } else { 256 }
     }
 
     /// Returns true if the display is enabled (register 1, bit 6).
     #[must_use]
-    fn display_enabled(&self) -> bool {
+    const fn display_enabled(&self) -> bool {
         self.registers[1] & 0x40 != 0
     }
 
@@ -1447,9 +1449,9 @@ impl Vdp {
     }
 
     /// Decode scroll plane size from register 0x10.
-    /// Returns (h_cells, v_cells).
+    /// Returns (`h_cells`, `v_cells`).
     #[must_use]
-    fn scroll_size(&self) -> (u16, u16) {
+    const fn scroll_size(&self) -> (u16, u16) {
         let reg = self.registers[0x10];
         let h = match reg & 0x03 {
             0b00 => 32,
@@ -1485,7 +1487,7 @@ impl Vdp {
     }
 
     /// Returns the horizontal pixel range where the window plane is active.
-    /// Returns (left_pixel, right_pixel).
+    /// Returns (`left_pixel`, `right_pixel`).
     #[must_use]
     fn window_h_range(&self, screen_width: u16) -> (u16, u16) {
         let reg = self.registers[0x11];
@@ -1502,7 +1504,7 @@ impl Vdp {
     }
 
     /// Returns the vertical scanline range where the window plane is active.
-    /// Returns (top_line, bottom_line).
+    /// Returns (`top_line`, `bottom_line`).
     #[must_use]
     fn window_v_range(&self) -> (u16, u16) {
         let reg = self.registers[0x12];
@@ -1520,7 +1522,7 @@ impl Vdp {
     /// Returns the nametable width in cells for the window plane.
     /// H40 mode = 64 cells wide, H32 mode = 32 cells wide.
     #[must_use]
-    fn window_nametable_width(&self) -> u16 {
+    const fn window_nametable_width(&self) -> u16 {
         if self.is_h40() { 64 } else { 32 }
     }
 
@@ -1537,7 +1539,7 @@ impl Vdp {
     }
 
     /// Get H-scroll values for a given scanline.
-    /// Returns (scroll_a, scroll_b).
+    /// Returns (`scroll_a`, `scroll_b`).
     #[must_use]
     fn hscroll_for_line(&self, line: u16) -> (i16, i16) {
         let base = self.hscroll_table_addr();
@@ -1898,7 +1900,7 @@ impl Vdp {
             // pixel's priority, fold in any operator-sprite modifier, then apply.
             for (x, color) in pixel_color.iter().take(stride).enumerate() {
                 // Base: high-priority winners are Normal, everything else Shadow.
-                let base: u8 = if pixel_priority[x] == 2 { 1 } else { 0 };
+                let base: u8 = u8::from(pixel_priority[x] == 2);
                 let intensity = match (base, sh_op[x]) {
                     (_, 0) => base, // no operator
                     (0, 2) => 1,    // Shadow  + Highlight op -> Normal
@@ -1926,7 +1928,7 @@ impl Vdp {
     /// Composites the backdrop + Scroll B + Scroll A/Window planes into the
     /// pixel buffers for the half-open pixel range `[x0, x1)` of `line`.
     ///
-    /// This is exactly the original render_scanline Steps 1-3, parameterised by
+    /// This is exactly the original `render_scanline` Steps 1-3, parameterised by
     /// an x span and the horizontal-scroll pair to use (passed in rather than
     /// re-derived, because HSCROLL for a span comes from the mid-line-tracked
     /// value, not a fresh VRAM read). Every other input — backdrop color, scroll
@@ -2063,7 +2065,7 @@ impl Vdp {
     ///
     /// `out_y` is the doubled vertical weave coordinate in interlace mode 2
     /// (== the source line otherwise). When `im2` is set, sprite Y is un-doubled
-    /// (SAT_Y - 0x100), sprite height and rows are doubled (v_size*16 lines,
+    /// (`SAT_Y` - 0x100), sprite height and rows are doubled (`v_size`*16 lines,
     /// 16 rows/cell), the tile name is masked to 10 bits and the tile pattern
     /// uses the 64-byte-stride addressing. Horizontal geometry, per-line sprite
     /// limits, masking and shadow/highlight handling are unchanged.

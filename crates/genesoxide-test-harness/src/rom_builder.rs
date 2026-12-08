@@ -40,7 +40,9 @@ pub const VDP_CONTROL_PORT: u32 = 0x00C0_0004;
 /// VDP data port address (word access).
 pub const VDP_DATA_PORT: u32 = 0x00C0_0000;
 
-/// Z80 bus-request register (0xA11100). Writing bit 0 (word 0x0100 — the high
+/// Z80 bus-request register (0xA11100).
+///
+/// Writing bit 0 (word 0x0100 — the high
 /// byte's bit 0) requests the Z80 bus for the 68000; reading it back reports
 /// bit 0 = 0 once the bus is granted to the 68000, or 1 while the Z80 still
 /// owns it. This is the register SGDK polls at boot.
@@ -61,7 +63,7 @@ const CD_VSRAM_WRITE: u32 = 0x05;
 /// Builds the two control-port command words that program a VDP memory write
 /// address for the given access code. Returns `(high_word, low_word)`.
 #[must_use]
-fn address_command(cd: u32, addr: u32) -> (u16, u16) {
+const fn address_command(cd: u32, addr: u32) -> (u16, u16) {
     let cmd = ((cd & 0x03) << 30)
         | ((addr & 0x3FFF) << 16)
         | (((cd >> 2) & 0x07) << 4)
@@ -101,7 +103,7 @@ impl Default for RomBuilder {
 impl RomBuilder {
     /// Creates an empty builder.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             code: Vec::new(),
             handlers: Vec::new(),
@@ -264,7 +266,11 @@ impl RomBuilder {
     ///
     /// Used to stage a DMA *source* buffer (e.g. a run of identical nametable
     /// entries) in work RAM at boot, so a later 68K→VRAM DMA can copy it into
-    /// VRAM. `count` must be non-zero. Clobbers A2, D1, D2.
+    /// VRAM. Clobbers A2, D1, D2.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count` is zero.
     pub fn fill_work_ram(&mut self, base: u32, entry: u16, count: u16) -> &mut Self {
         assert!(count > 0, "fill_work_ram: count must be > 0");
         self.emit(&[
@@ -374,7 +380,7 @@ impl RomBuilder {
 }
 
 /// Writes a big-endian 32-bit value into `buf` at `off`.
-fn write_be32(buf: &mut [u8], off: usize, value: u32) {
+const fn write_be32(buf: &mut [u8], off: usize, value: u32) {
     buf[off] = (value >> 24) as u8;
     buf[off + 1] = (value >> 16) as u8;
     buf[off + 2] = (value >> 8) as u8;

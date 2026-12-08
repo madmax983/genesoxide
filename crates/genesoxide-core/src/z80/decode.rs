@@ -15,7 +15,7 @@ pub enum Instruction {
 
 /// Decodes a single opcode byte into an [`Instruction`].
 #[must_use]
-pub fn decode(opcode: u8) -> Instruction {
+pub const fn decode(opcode: u8) -> Instruction {
     match opcode {
         0x00 => Instruction::Nop,
         _ => Instruction::Unknown(opcode),

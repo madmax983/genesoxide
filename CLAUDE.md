@@ -57,6 +57,10 @@ audio is generated, not silent.
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
   instruction's PRM category decodes as `Illegal` (vector 4). Line A/F use vectors 10/11;
   all three stack the opcode's own address. See `docs/adr/0003-decoder-ea-validation.md`.
+- Lints: clippy `pedantic` + `nursery` for every crate via `[workspace.lints]` in the root
+  `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
+  local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
+  audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
 - Proptests: `z80_arbiter`, `open_bus`, `bus` and `cpu::decode` have property tests of
   their invariants. Proptests on CPU instruction semantics are still aspirational.
 

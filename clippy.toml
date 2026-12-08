@@ -1,0 +1,8 @@
+# Proper nouns and hardware terms that `clippy::doc_markdown` would otherwise
+# want in backticks. `..` keeps clippy's default list.
+doc-valid-idents = [
+    "..",
+    "MacDonald", "SpritesMind", "SingleStepTests", "VBlank", "HBlank",
+    "HCounter", "VCounter", "VInt", "HInt", "ExtInt", "BUSREQ", "BUSACK",
+    "MegaDrive", "SegaSource", "DBcc",
+]

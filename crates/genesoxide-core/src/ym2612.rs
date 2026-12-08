@@ -30,7 +30,7 @@ static EXP_TABLE: [u16; 256] = include!("ym2612_exp_table.inc");
 const MULTIPLY_TABLE: [u8; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
 
 /// Hardware detune table from MAME fm.c. Indexed by `[detune & 3][key_code]`
-/// where key_code is the 5-bit value from `key_code()` (0-31).
+/// where `key_code` is the 5-bit value from `key_code()` (0-31).
 /// Detune values 4-7 negate the offset (bit 2 = sign).
 #[rustfmt::skip]
 const DETUNE_TABLE: [[i32; 32]; 4] = [
@@ -57,7 +57,7 @@ const LFO_CYCLES: [u32; 8] = [108, 77, 71, 67, 62, 44, 8, 5];
 
 /// PM (phase modulation / vibrato) shift tables from Nuked-OPN2 (ym3438.c).
 /// Indexed by `[pms][pm_level]` where pms is the channel's PMS register (0-7)
-/// and pm_level is the 3-bit LFO triangle magnitude (0-7).
+/// and `pm_level` is the 3-bit LFO triangle magnitude (0-7).
 /// `fnum >> 4` is right-shifted by these amounts; shift=7 means "no contribution"
 /// since max fnum>>4 is 127, and 127>>7 = 0.
 #[rustfmt::skip]
@@ -108,10 +108,10 @@ const EG_RATE_SHIFT: [u8; 16] = [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 
 /// When an update fires, `(eg_counter >> shift) & 7` selects the column.
 ///
 /// Rows 0-3:   rates 0-47  (`rate & 3` selects row)
-/// Rows 4-7:   rates 48-51 (rate_high=12)
-/// Rows 8-11:  rates 52-55 (rate_high=13)
-/// Rows 12-15: rates 56-59 (rate_high=14)
-/// Row 16:     rates 60-63 (rate_high=15, all rate_low values)
+/// Rows 4-7:   rates 48-51 (`rate_high=12`)
+/// Rows 8-11:  rates 52-55 (`rate_high=13`)
+/// Rows 12-15: rates 56-59 (`rate_high=14`)
+/// Row 16:     rates 60-63 (`rate_high=15`, all `rate_low` values)
 /// Row 17:     instant attack (unused in normal flow)
 /// Row 18:     zero/disabled
 #[rustfmt::skip]
@@ -156,7 +156,7 @@ pub enum EnvState {
 // ── Operator ─────────────────────────────────────────────────────────────
 
 /// A single FM operator with phase generator and envelope generator.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operator {
     /// 20-bit phase accumulator.
     phase: u32,
@@ -201,7 +201,7 @@ pub struct Operator {
 }
 
 impl Operator {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             phase: 0,
             envelope: 1023,
@@ -225,20 +225,20 @@ impl Operator {
     }
 
     // ── SSG-EG register bit accessors ────────────────────────────────
-    fn ssg_enabled(&self) -> bool {
+    const fn ssg_enabled(&self) -> bool {
         self.ssg_eg & 0x08 != 0
     }
-    fn ssg_attack(&self) -> bool {
+    const fn ssg_attack(&self) -> bool {
         self.ssg_eg & 0x04 != 0
     }
     // Decoded for completeness; the SSG-EG envelope path does not consume
     // ALT/HOLD yet (owned by the audio workstream).
     #[allow(dead_code)]
-    fn ssg_alternate(&self) -> bool {
+    const fn ssg_alternate(&self) -> bool {
         self.ssg_eg & 0x02 != 0
     }
     #[allow(dead_code)]
-    fn ssg_hold(&self) -> bool {
+    const fn ssg_hold(&self) -> bool {
         self.ssg_eg & 0x01 != 0
     }
 
@@ -270,7 +270,7 @@ impl Operator {
     }
 
     /// Trigger key-off: transition to the release phase.
-    fn key_off(&mut self) {
+    const fn key_off(&mut self) {
         if !self.key_on {
             return;
         }
@@ -340,7 +340,7 @@ impl Operator {
     ///
     /// Uses the hardware `opn_fktable` to map the top 4 bits of fnum to
     /// a 2-bit note value, combined with the 3-bit block for a 5-bit key code.
-    fn key_code(fnum: u16, block: u8) -> u8 {
+    const fn key_code(fnum: u16, block: u8) -> u8 {
         // MAME opn_fktable: maps fnum bits 10-7 to note 0-3
         const OPN_FKTABLE: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3];
         let note = OPN_FKTABLE[((fnum >> 7) & 0x0F) as usize];
@@ -363,8 +363,8 @@ impl Operator {
     /// Uses the MAME-reference shift+gate+pattern system:
     /// 1. The rate's shift value controls HOW OFTEN updates fire (gate check).
     /// 2. When the gate fires, `(counter >> shift) & 7` selects a column
-    ///    from the 8-entry EG_INC pattern row.
-    /// 3. The rate_high selects which row of EG_INC to use.
+    ///    from the 8-entry `EG_INC` pattern row.
+    /// 3. The `rate_high` selects which row of `EG_INC` to use.
     fn eg_calc_increment(rate: u8, eg_counter: u32) -> u8 {
         if rate == 0 {
             return 0;
@@ -373,7 +373,7 @@ impl Operator {
         let rate_high = rate >> 2;
         let rate_low = rate & 3;
 
-        let shift = EG_RATE_SHIFT[rate_high.min(15)] as u32;
+        let shift = u32::from(EG_RATE_SHIFT[rate_high.min(15)]);
 
         // Gate: only fire when the lower `shift` bits of counter are all zero.
         // For shift=0 the mask is 0, so the gate always passes.
@@ -394,7 +394,7 @@ impl Operator {
         EG_INC[row][step_idx]
     }
 
-    /// Advance the envelope generator by one EG tick (called at FM_RATE/3).
+    /// Advance the envelope generator by one EG tick (called at `FM_RATE/3`).
     ///
     /// Attack uses the MAME-reference exponential curve: `level += (~level * inc) >> 4`.
     /// This produces a capacitor-charging shape — fast start, slow approach to zero.
@@ -420,8 +420,8 @@ impl Operator {
                 let inc = Self::eg_calc_increment(rate, eg_counter);
                 if inc > 0 && self.envelope > 0 {
                     // MAME reference: volume += (~volume * inc) >> 4
-                    let delta = (!(self.envelope as i32) * inc as i32) >> 4;
-                    self.envelope = ((self.envelope as i32) + delta).max(0) as u16;
+                    let delta = (!i32::from(self.envelope) * i32::from(inc)) >> 4;
+                    self.envelope = (i32::from(self.envelope) + delta).max(0) as u16;
                 }
                 if self.envelope == 0 {
                     self.env_state = EnvState::Decay;
@@ -429,7 +429,7 @@ impl Operator {
             }
             EnvState::Decay => {
                 let rate = self.effective_rate(self.decay_rate, fnum, block);
-                let inc = Self::eg_calc_increment(rate, eg_counter) as u16;
+                let inc = u16::from(Self::eg_calc_increment(rate, eg_counter));
                 // SSG-EG: 4x decay rate while below threshold
                 let inc = if self.ssg_enabled() && self.envelope < 0x200 {
                     inc * 4
@@ -443,7 +443,7 @@ impl Operator {
                 let sl_mapped = if self.sustain_level == 15 {
                     31u16
                 } else {
-                    self.sustain_level as u16
+                    u16::from(self.sustain_level)
                 };
                 let target = sl_mapped * 32;
                 if self.envelope >= target {
@@ -452,7 +452,7 @@ impl Operator {
             }
             EnvState::Sustain => {
                 let rate = self.effective_rate(self.sustain_rate, fnum, block);
-                let inc = Self::eg_calc_increment(rate, eg_counter) as u16;
+                let inc = u16::from(Self::eg_calc_increment(rate, eg_counter));
                 let inc = if self.ssg_enabled() && self.envelope < 0x200 {
                     inc * 4
                 } else {
@@ -464,7 +464,7 @@ impl Operator {
                 // SSG-EG 4x acceleration does NOT apply during Release.
                 // On real hardware, Release always uses the normal rate.
                 let rate = self.effective_rate(self.release_rate * 2 + 1, fnum, block);
-                let inc = Self::eg_calc_increment(rate, eg_counter) as u16;
+                let inc = u16::from(Self::eg_calc_increment(rate, eg_counter));
                 self.envelope = (self.envelope + inc).min(1023);
             }
         }
@@ -474,7 +474,7 @@ impl Operator {
     ///
     /// `fnum`/`block` is the (possibly PM-modulated) frequency for the base
     /// phase increment. `dt_fnum`/`dt_block` is the *original* channel
-    /// frequency used for detune key_code lookup — on real hardware, detune
+    /// frequency used for detune `key_code` lookup — on real hardware, detune
     /// is indexed by the stored fnum, not the vibrato-modulated one.
     fn phase_increment(&self, fnum: u16, block: u8, dt_fnum: u16, dt_block: u8) -> u32 {
         // Compute the phase step in ymfm's doubled-fnum domain (see
@@ -485,8 +485,8 @@ impl Operator {
         // 11-bit resolution (with the matching `>> 1` compensation in
         // `lfo_pm_offset`), so doubling here leaves the base step and vibrato
         // depth unchanged.
-        let fnum_doubled = (fnum as u32) << 1;
-        let base_step = (fnum_doubled << (block as u32)) >> 2;
+        let fnum_doubled = u32::from(fnum) << 1;
+        let base_step = (fnum_doubled << u32::from(block)) >> 2;
 
         // Detune offset, keyed off the ORIGINAL (non-PM) fnum/block key_code.
         let dt_mag = (self.detune & 3) as usize;
@@ -509,7 +509,7 @@ impl Operator {
         // Apply the frequency multiple. MULTIPLY_TABLE is pre-doubled (MUL=0 is
         // stored as 1 for the 0.5x case), so this is ymfm's
         // `(phase_step * multiple) >> 1`.
-        let mult = MULTIPLY_TABLE[self.multiply as usize] as u32;
+        let mult = u32::from(MULTIPLY_TABLE[self.multiply as usize]);
         (detuned * mult) >> 1
     }
 
@@ -554,8 +554,10 @@ impl Operator {
         //   Envelope: 0.09375 dB/step × (256/6) ≈ 4 units/step → ×4
         //   TL:       0.75 dB/step    × (256/6) ≈ 32 units/step → ×32
         let am = if self.am_enable { am_atten } else { 0 };
-        let atten =
-            log_sin as u32 + (effective_envelope as u32) * 4 + (self.total_level as u32) * 32 + am;
+        let atten = u32::from(log_sin)
+            + u32::from(effective_envelope) * 4
+            + u32::from(self.total_level) * 32
+            + am;
 
         // Clamp: any attenuation ≥ 4096 (≥96 dB) is silence
         if atten >= 4096 {
@@ -572,7 +574,7 @@ impl Operator {
         // ±255, filling the 9-bit DAC range. Four carriers (algo 7) clip at ±256.
         let mantissa = (atten & 0xFF) as usize;
         let exponent = atten >> 8;
-        let linear = ((EXP_TABLE[mantissa] as i32) << 2) >> exponent;
+        let linear = (i32::from(EXP_TABLE[mantissa]) << 2) >> exponent;
 
         let output = if sign != 0 { -linear } else { linear };
         self.prev_output = self.output;
@@ -584,7 +586,7 @@ impl Operator {
 // ── Channel ──────────────────────────────────────────────────────────────
 
 /// One of six FM channels, containing four operators connected by an algorithm.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     /// The four FM operators.
     operators: [Operator; 4],
@@ -607,7 +609,7 @@ pub struct Channel {
 }
 
 impl Channel {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             operators: [
                 Operator::new(),
@@ -628,7 +630,7 @@ impl Channel {
 
     /// Compute the LFO phase modulation offset for this channel.
     ///
-    /// Uses the Nuked-OPN2 PG_LFO_SH1/SH2 shift tables to compute a pitch
+    /// Uses the Nuked-OPN2 `PG_LFO_SH1/SH2` shift tables to compute a pitch
     /// offset from the channel's fnum and the current LFO output level.
     /// Compute LFO PM (vibrato) frequency offset using the Nuked-OPN2 method.
     ///
@@ -655,12 +657,12 @@ impl Channel {
         let sign = pm_raw & 0x10 != 0; // bit 4
 
         // fnum_h = top 7 bits of the 11-bit fnum
-        let fnum_h = (self.fnum >> 4) as i32;
+        let fnum_h = i32::from(self.fnum >> 4);
 
         // Two-shift approximation: fm = (fnum_h >> sh1) + (fnum_h >> sh2)
         // Shift=7 produces 0 (no contribution) since max fnum_h is 127.
-        let sh1 = PG_LFO_SH1[pms][pm_l] as i32;
-        let sh2 = PG_LFO_SH2[pms][pm_l] as i32;
+        let sh1 = i32::from(PG_LFO_SH1[pms][pm_l]);
+        let sh2 = i32::from(PG_LFO_SH2[pms][pm_l]);
         let mut fm = (fnum_h >> sh1) + (fnum_h >> sh2);
 
         // PMS > 5: extra left-shift for wider vibrato range
@@ -692,12 +694,15 @@ impl Channel {
     /// `am_level` is the 7-bit AM LFO output (0-126) for tremolo.
     /// `pm_raw` is the 5-bit PM LFO value (0-31) for vibrato.
     fn output_sample(&mut self, am_level: u8, pm_raw: u8) -> (i32, i32) {
+        // Carrier-sum output stage: shift by RS, clamp to ±CLIP (see below).
+        const RS: i32 = 5;
+        const CLIP: i32 = 256;
         // Compute LFO AM attenuation for operators with AM enabled.
         // The 7-bit LFO level is shifted right by EG_AM_SHIFT[ams], then
         // scaled to the 12-bit log-attenuation domain (×4 like envelope).
         let am_atten = if self.ams > 0 {
             let shift = EG_AM_SHIFT[self.ams as usize];
-            ((am_level as u32) >> shift) * 4
+            (u32::from(am_level) >> shift) * 4
         } else {
             0
         };
@@ -709,7 +714,7 @@ impl Channel {
 
         // Precompute phase increments for all 4 operators, with PM applied.
         // PM modulates the fnum for base frequency, but detune uses original fnum.
-        let fnum_pm = (self.fnum as i32 + pm_offset).clamp(0, 0x7FF) as u16;
+        let fnum_pm = (i32::from(self.fnum) + pm_offset).clamp(0, 0x7FF) as u16;
         let inc0 = ops[0].phase_increment(fnum_pm, self.block, self.fnum, self.block);
         let inc1 = ops[1].phase_increment(fnum_pm, self.block, self.fnum, self.block);
         let inc2 = ops[2].phase_increment(fnum_pm, self.block, self.fnum, self.block);
@@ -717,7 +722,7 @@ impl Channel {
 
         // Feedback for operator 1
         let fb_mod = if self.feedback > 0 {
-            (ops[0].prev_output + ops[0].output) >> (10 - self.feedback as i32)
+            (ops[0].prev_output + ops[0].output) >> (10 - i32::from(self.feedback))
         } else {
             0
         };
@@ -735,8 +740,6 @@ impl Channel {
         // Op4 is always a carrier. Other carrier designations per algorithm:
         //   0-3: only op4   |  4: op2+op4   |  5: op2+op3+op4
         //   6: op2+op3+op4  |  7: all four
-        const RS: i32 = 5;
-        const CLIP: i32 = 256;
 
         // Hardware applies >>1 to all inter-operator modulation (Nuked-OPN2:
         // `mod >>= 1` for non-feedback operators). Feedback has its own formula.
@@ -821,14 +824,17 @@ impl Channel {
     /// while operator 4 uses the channel's normal frequency.
     fn output_sample_ch3(
         &mut self,
-        ch3_fnum: &[u16; 3],
-        ch3_block: &[u8; 3],
+        ch3_fnum: [u16; 3],
+        ch3_block: [u8; 3],
         am_level: u8,
         pm_raw: u8,
     ) -> (i32, i32) {
+        // 9-bit intermediate clipping (same as output_sample above)
+        const RS: i32 = 5;
+        const CLIP: i32 = 256;
         let am_atten = if self.ams > 0 {
             let shift = EG_AM_SHIFT[self.ams as usize];
-            ((am_level as u32) >> shift) * 4
+            (u32::from(am_level) >> shift) * 4
         } else {
             0
         };
@@ -840,10 +846,10 @@ impl Channel {
 
         // Per-operator phase increments with PM applied to each fnum individually.
         // Ops 0-2 use ch3 special freqs, op 3 uses the channel's normal freq.
-        let fnum0_pm = (ch3_fnum[0] as i32 + pm_offset).clamp(0, 0x7FF) as u16;
-        let fnum1_pm = (ch3_fnum[1] as i32 + pm_offset).clamp(0, 0x7FF) as u16;
-        let fnum2_pm = (ch3_fnum[2] as i32 + pm_offset).clamp(0, 0x7FF) as u16;
-        let fnum3_pm = (self.fnum as i32 + pm_offset).clamp(0, 0x7FF) as u16;
+        let fnum0_pm = (i32::from(ch3_fnum[0]) + pm_offset).clamp(0, 0x7FF) as u16;
+        let fnum1_pm = (i32::from(ch3_fnum[1]) + pm_offset).clamp(0, 0x7FF) as u16;
+        let fnum2_pm = (i32::from(ch3_fnum[2]) + pm_offset).clamp(0, 0x7FF) as u16;
+        let fnum3_pm = (i32::from(self.fnum) + pm_offset).clamp(0, 0x7FF) as u16;
         // Detune uses the original (non-PM) fnum/block for each operator
         let inc0 = ops[0].phase_increment(fnum0_pm, ch3_block[0], ch3_fnum[0], ch3_block[0]);
         let inc1 = ops[1].phase_increment(fnum1_pm, ch3_block[1], ch3_fnum[1], ch3_block[1]);
@@ -851,14 +857,10 @@ impl Channel {
         let inc3 = ops[3].phase_increment(fnum3_pm, self.block, self.fnum, self.block);
 
         let fb_mod = if self.feedback > 0 {
-            (ops[0].prev_output + ops[0].output) >> (10 - self.feedback as i32)
+            (ops[0].prev_output + ops[0].output) >> (10 - i32::from(self.feedback))
         } else {
             0
         };
-
-        // 9-bit intermediate clipping (same as output_sample above)
-        const RS: i32 = 5;
-        const CLIP: i32 = 256;
 
         // Hardware applies >>1 to all inter-operator modulation.
         let out = match self.algorithm {
@@ -947,7 +949,7 @@ impl Channel {
 /// ```ignore
 /// let (left, right) = ym.output_sample();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ym2612 {
     /// The six FM channels.
     channels: [Channel; 6],
@@ -994,7 +996,7 @@ pub struct Ym2612 {
     /// Channel 3 special mode: high-byte latches for registers 0xAC-0xAE.
     ch3_fn_h_latch: [u8; 3],
     /// CSM mode: true on the sample after Timer A overflows (triggers key-on),
-    /// cleared next sample (triggers key-off). Only active when timer_control
+    /// cleared next sample (triggers key-off). Only active when `timer_control`
     /// bits 6-7 = 0x80.
     csm_key_on: bool,
     /// Debug: count of register writes (address + data pairs).
@@ -1011,7 +1013,7 @@ impl Ym2612 {
     /// All channels are silenced (operators at max attenuation), DAC is off,
     /// timers are stopped, and all registers are zeroed.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             channels: [
                 Channel::new(),
@@ -1049,14 +1051,14 @@ impl Ym2612 {
     /// Latch the register address for a subsequent data write.
     ///
     /// `port` selects the register bank: 0 for channels 1-3, 1 for channels 4-6.
-    pub fn write_address(&mut self, port: u8, val: u8) {
+    pub const fn write_address(&mut self, port: u8, val: u8) {
         let bank = (port & 1) as usize;
         self.address_latch[bank] = val;
     }
 
     /// Returns the currently latched address for the given port.
     #[must_use]
-    pub fn latched_address(&self, port: u8) -> u8 {
+    pub const fn latched_address(&self, port: u8) -> u8 {
         self.address_latch[(port & 1) as usize]
     }
 
@@ -1074,7 +1076,7 @@ impl Ym2612 {
     /// On real hardware, reading does NOT clear the flags. Timer flags are
     /// cleared only by writing to register 0x27 with bits 4-5 set.
     #[must_use]
-    pub fn read_status(&self) -> u8 {
+    pub const fn read_status(&self) -> u8 {
         self.status
     }
 
@@ -1316,7 +1318,7 @@ impl Ym2612 {
     ///
     /// When LFO is globally disabled, both AM and PM return 0 (no modulation).
     /// This matches YMFM where `am_offset = 0; pm_value = 0` when `!lfo_enable`.
-    fn advance_lfo(&mut self) -> (u8, u8) {
+    const fn advance_lfo(&mut self) -> (u8, u8) {
         if !self.lfo_enabled {
             return (0, 0);
         }
@@ -1400,7 +1402,7 @@ impl Ym2612 {
             let (l, r) = if ch_idx == 2 && (self.timer_control & 0xC0) != 0 {
                 let ch3_fnum = self.ch3_fnum;
                 let ch3_block = self.ch3_block;
-                self.channels[2].output_sample_ch3(&ch3_fnum, &ch3_block, am_level, pm_raw)
+                self.channels[2].output_sample_ch3(ch3_fnum, ch3_block, am_level, pm_raw)
             } else {
                 self.channels[ch_idx].output_sample(am_level, pm_raw)
             };
@@ -1453,7 +1455,7 @@ impl Ym2612 {
     /// Called at the native YM2612 sample rate (~53.267 kHz). Returns `(left, right)`
     /// normalized to the range `[-1.0, 1.0]`.
     ///
-    /// The envelope generator runs at FM_RATE/3 (~17.7 kHz), gated by `eg_timer`.
+    /// The envelope generator runs at `FM_RATE/3` (~17.7 kHz), gated by `eg_timer`.
     pub fn output_sample(&mut self) -> (f32, f32) {
         let raw = self.output_sample_raw_per_channel();
         let left_sum: i32 = raw.iter().map(|&(left, _)| left).sum();
@@ -1580,11 +1582,13 @@ impl Ym2612 {
     }
 
     /// Return the total number of register data writes.
-    pub fn write_count(&self) -> u32 {
+    #[must_use]
+    pub const fn write_count(&self) -> u32 {
         self.write_count
     }
 
     /// Return the first N register writes captured (bank, addr, val).
+    #[must_use]
     pub fn write_trace(&self) -> &[(u8, u8, u8)] {
         &self.write_trace
     }
@@ -1994,12 +1998,12 @@ mod tests {
         }
 
         // Each zero crossing (pos→neg) = one full cycle
-        let measured_freq = crossings as f64 * native_rate / num_samples as f64;
+        let measured_freq = f64::from(crossings) * native_rate / num_samples as f64;
         let expected_freq = 440.0;
 
         eprintln!("=== PITCH DIAGNOSTIC ===");
         eprintln!("fnum={fnum:#06X}, block={block}, MUL=1");
-        eprintln!("phase_inc = {}", fnum as u32 * (1 << (block - 1)));
+        eprintln!("phase_inc = {}", u32::from(fnum) * (1 << (block - 1)));
         eprintln!("Expected: {expected_freq:.1} Hz");
         eprintln!("Measured: {measured_freq:.1} Hz");
         eprintln!(
@@ -2010,9 +2014,9 @@ mod tests {
         eprintln!("Sample[0..8]: {:?}", &samples[0..8]);
 
         // Also check the raw phase accumulator behavior
-        let phase_inc = fnum as u32 * (1u32 << (block - 1));
-        let cycle_in_samples_20bit = (1u32 << 20) as f64 / phase_inc as f64;
-        let cycle_in_samples_22bit = (1u32 << 22) as f64 / phase_inc as f64;
+        let phase_inc = u32::from(fnum) * (1u32 << (block - 1));
+        let cycle_in_samples_20bit = f64::from(1u32 << 20) / f64::from(phase_inc);
+        let cycle_in_samples_22bit = f64::from(1u32 << 22) / f64::from(phase_inc);
         eprintln!(
             "Phase inc: {phase_inc}, 20-bit cycle: {cycle_in_samples_20bit:.1} samples, \
              22-bit cycle: {cycle_in_samples_22bit:.1} samples"
@@ -2078,7 +2082,7 @@ mod tests {
 
         // Frequency: A3 (220 Hz), block=3, fnum=541
         write_reg(&mut ym, 0xA4, (3 << 3) | ((541 >> 8) as u8 & 0x07));
-        write_reg(&mut ym, 0xA0, (541 & 0xFF) as u8);
+        write_reg(&mut ym, 0xA0, (541 % 256) as u8);
 
         // Key-on all operators
         write_reg(&mut ym, 0x28, 0xF0);
@@ -2122,8 +2126,8 @@ mod tests {
         eprintln!("Max sample-to-sample delta: {max_delta:.6} at sample {max_delta_idx}");
 
         // 5. Waveform statistics
-        let min = samples.iter().cloned().fold(f32::MAX, f32::min);
-        let max_val = samples.iter().cloned().fold(f32::MIN, f32::max);
+        let min = samples.iter().copied().fold(f32::MAX, f32::min);
+        let max_val = samples.iter().copied().fold(f32::MIN, f32::max);
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
         eprintln!("Min: {min:.6}, Max: {max_val:.6}, RMS: {rms:.6}");
         eprintln!("Crest factor (peak/rms): {:.2}", peak / rms);
@@ -2135,7 +2139,7 @@ mod tests {
                 crossings += 1;
             }
         }
-        let freq = crossings as f64 * 53267.0 / n as f64;
+        let freq = f64::from(crossings) * 53267.0 / n as f64;
         eprintln!("Estimated frequency: {freq:.1} Hz (expected ~220 Hz)");
 
         // 7. Print first 20 raw integer outputs to check quantization
@@ -2172,7 +2176,7 @@ mod tests {
         write_reg(&mut ym2, 0x7C, 0x00);
         write_reg(&mut ym2, 0x8C, 0x0F);
         write_reg(&mut ym2, 0xA4, (3 << 3) | ((541 >> 8) as u8 & 0x07));
-        write_reg(&mut ym2, 0xA0, (541 & 0xFF) as u8);
+        write_reg(&mut ym2, 0xA0, (541 % 256) as u8);
         write_reg(&mut ym2, 0x28, 0xF0);
 
         for _ in 0..500 {

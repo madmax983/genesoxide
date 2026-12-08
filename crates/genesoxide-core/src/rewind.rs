@@ -72,7 +72,9 @@ pub fn diff_array(before: &[u8], after: &[u8]) -> Vec<ArrayDelta> {
     let common = before.len().min(after.len());
     let mut i = 0;
     while i < common {
-        if before[i] != after[i] {
+        if before[i] == after[i] {
+            i += 1;
+        } else {
             let start = i;
             while i < common && before[i] != after[i] {
                 i += 1;
@@ -81,8 +83,6 @@ pub fn diff_array(before: &[u8], after: &[u8]) -> Vec<ArrayDelta> {
                 offset: start as u32,
                 data: after[start..i].to_vec(),
             });
-        } else {
-            i += 1;
         }
     }
     // Trailing growth (should not happen for fixed-size buffers, handled anyway).
@@ -172,9 +172,9 @@ impl VdpMeta {
     }
 
     fn apply_to(&self, v: &mut VdpSnapshot) {
-        v.cram = self.cram.clone();
-        v.vsram = self.vsram.clone();
-        v.registers = self.registers.clone();
+        v.cram.clone_from(&self.cram);
+        v.vsram.clone_from(&self.vsram);
+        v.registers.clone_from(&self.registers);
         v.control_state = self.control_state;
         v.address = self.address;
         v.scanline = self.scanline;
@@ -199,7 +199,7 @@ impl VdpMeta {
         v.fifo_drain_counter = self.fifo_drain_counter;
     }
 
-    fn estimated_bytes(&self) -> usize {
+    const fn estimated_bytes(&self) -> usize {
         self.cram.len() * 2 + self.vsram.len() * 2 + self.registers.len() + 32
     }
 }
@@ -298,7 +298,7 @@ impl ScalarState {
 
 /// The small (non-byte-array) components of a snapshot, each present only if it
 /// changed relative to the previous frame.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDelta {
     pub cpu: Option<crate::cpu::CpuSnapshot>,
     pub scheduler: Option<crate::scheduler::SchedulerSnapshot>,
@@ -369,7 +369,7 @@ impl FieldDelta {
         }
     }
 
-    fn estimated_bytes(&self) -> usize {
+    const fn estimated_bytes(&self) -> usize {
         let mut n = 0;
         if self.cpu.is_some() {
             n += 64;
@@ -419,7 +419,7 @@ pub struct FrameInput {
 /// A per-frame delta: the byte runs that changed in each large buffer plus the
 /// small components that changed, tagged with the frame id and the input that
 /// produced this frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameDelta {
     pub frame_id: u64,
     pub work_ram_deltas: Vec<ArrayDelta>,
@@ -501,7 +501,7 @@ impl FrameDelta {
 
     /// Estimated heap cost of storing this delta, for status reporting.
     #[must_use]
-    pub fn estimated_bytes(&self) -> usize {
+    pub const fn estimated_bytes(&self) -> usize {
         self.compressed_size as usize + self.fields.estimated_bytes()
     }
 }
@@ -562,7 +562,7 @@ pub struct Keyframe {
     pub snapshot: GenesisCoreSnapshot,
 }
 
-fn snapshot_estimated_bytes(s: &GenesisCoreSnapshot) -> usize {
+const fn snapshot_estimated_bytes(s: &GenesisCoreSnapshot) -> usize {
     s.work_ram.len()
         + s.z80_ram.len()
         + s.vdp.vram.len()
@@ -858,9 +858,7 @@ impl RewindBuffer {
     pub fn set_config(&mut self, config: RewindConfig) {
         let policy =
             KeyframePolicy::new(config.keyframe_base_interval, config.delta_spike_threshold);
-        if !config.enabled {
-            self.timeline = CompressedTimeline::new(config.max_frames(), policy);
-        } else {
+        if config.enabled {
             let mut timeline = CompressedTimeline::new(config.max_frames(), policy);
             std::mem::swap(&mut timeline, &mut self.timeline);
             // Preserve existing keyframes/deltas by moving them into the new
@@ -870,6 +868,8 @@ impl RewindBuffer {
             self.timeline.last_snapshot = timeline.last_snapshot;
             self.timeline.last_frame_id = timeline.last_frame_id;
             self.timeline.prune();
+        } else {
+            self.timeline = CompressedTimeline::new(config.max_frames(), policy);
         }
         self.config = config;
     }
@@ -931,7 +931,7 @@ mod tests {
         assert_eq!(deltas[0].offset, 10);
         assert_eq!(deltas[0].data, vec![1, 2]);
 
-        let mut target = before.clone();
+        let mut target = before;
         apply_deltas(&mut target, &deltas);
         assert_eq!(target, after);
     }
@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn diff_identical_is_empty() {
         let a = vec![5u8; 64];
-        assert!(diff_array(&a, &a).is_empty());
+        assert_eq!(diff_array(&a, &a), [] as [ArrayDelta; 0]);
     }
 
     #[test]
@@ -989,7 +989,7 @@ mod tests {
 
     /// Regression guard for PRs #7–#13: the hand-written delta encoder must
     /// carry the newly-added persistent state (SRAM, SSF2 mapper banks,
-    /// VInt-pending, DMA-busy cycles, region/overseas/region_override). Before
+    /// VInt-pending, DMA-busy cycles, `region/overseas/region_override`). Before
     /// the fix these fields had no representation in the delta path, so a delta
     /// frame reconstructed them at stale keyframe values.
     #[test]
@@ -1033,7 +1033,7 @@ mod tests {
 
         // Compute the delta and replay it exactly as `reconstruct` does.
         let delta = FrameDelta::compute(&keyframe, &target, FrameInput::default());
-        let mut recon = keyframe.clone();
+        let mut recon = keyframe;
         delta.apply(&mut recon);
 
         // Every new field must reconstruct to the target value, not the stale
@@ -1094,7 +1094,7 @@ mod tests {
         assert_ne!(keyframe.eeprom, target.eeprom);
 
         let delta = FrameDelta::compute(&keyframe, &target, FrameInput::default());
-        let mut recon = keyframe.clone();
+        let mut recon = keyframe;
         delta.apply(&mut recon);
 
         assert!(
@@ -1143,7 +1143,7 @@ mod tests {
         // The most recent frames are still reconstructable.
         let newest = tl.newest_frame().unwrap();
         let recon = tl.reconstruct(newest).expect("newest retained");
-        assert!(recon == seq.last().unwrap().1);
+        assert_eq!(recon, seq.last().unwrap().1);
     }
 
     #[test]
@@ -1160,6 +1160,6 @@ mod tests {
         assert!(tl.reconstruct(target).is_some());
         assert!(tl.reconstruct(seq[10].0).is_none());
         // Reconstruct at target still matches.
-        assert!(tl.reconstruct(target).unwrap() == seq[9].1);
+        assert_eq!(tl.reconstruct(target).unwrap(), seq[9].1);
     }
 }

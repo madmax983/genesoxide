@@ -123,6 +123,8 @@ impl Default for TestBus {
 }
 
 impl TestBus {
+    #[must_use]
+    #[allow(clippy::large_stack_arrays)] // 64 KiB Z80 address space
     pub fn new() -> Self {
         Self {
             mem: [0u8; 65536],
@@ -150,11 +152,13 @@ impl TestBus {
     }
 
     /// Reads a byte from memory (for comparison).
-    pub fn peek(&self, addr: u16) -> u8 {
+    #[must_use]
+    pub const fn peek(&self, addr: u16) -> u8 {
         self.mem[addr as usize]
     }
 
     /// Returns recorded port writes for comparison.
+    #[must_use]
     pub fn port_writes(&self) -> &[(u16, u8)] {
         &self.port_writes
     }
@@ -181,7 +185,7 @@ impl Bus for TestBus {
 // ── State loading ──────────────────────────────────────────────────────
 
 /// Sets up a Z80 CPU from a test's initial state.
-pub fn load_cpu_state(cpu: &mut Z80, state: &TestState) {
+pub const fn load_cpu_state(cpu: &mut Z80, state: &TestState) {
     cpu.a = state.a;
     cpu.f = state.f;
     cpu.b = state.b;
@@ -224,6 +228,7 @@ pub fn load_cpu_state(cpu: &mut Z80, state: &TestState) {
 // ── State comparison ───────────────────────────────────────────────────
 
 /// Compares actual Z80 state against expected, returning any mismatches.
+#[must_use]
 pub fn compare_state(
     cpu: &Z80,
     bus: &TestBus,
@@ -288,29 +293,29 @@ pub fn compare_state(
     check_u8!("R", expected.r, cpu.r);
 
     // Interrupt state
-    let actual_iff1: u8 = if cpu.iff1 { 1 } else { 0 };
-    let actual_iff2: u8 = if cpu.iff2 { 1 } else { 0 };
-    let actual_ei: u8 = if cpu.ei_pending { 1 } else { 0 };
+    let actual_iff1: u8 = u8::from(cpu.iff1);
+    let actual_iff2: u8 = u8::from(cpu.iff2);
+    let actual_ei: u8 = u8::from(cpu.ei_pending);
 
     if expected.iff1 != actual_iff1 {
         mismatches.push(Mismatch {
             field: "IFF1".into(),
             expected: format!("{}", expected.iff1),
-            actual: format!("{}", actual_iff1),
+            actual: format!("{actual_iff1}"),
         });
     }
     if expected.iff2 != actual_iff2 {
         mismatches.push(Mismatch {
             field: "IFF2".into(),
             expected: format!("{}", expected.iff2),
-            actual: format!("{}", actual_iff2),
+            actual: format!("{actual_iff2}"),
         });
     }
     if expected.ei != actual_ei {
         mismatches.push(Mismatch {
             field: "EI".into(),
             expected: format!("{}", expected.ei),
-            actual: format!("{}", actual_ei),
+            actual: format!("{actual_ei}"),
         });
     }
     if expected.im != cpu.im {
@@ -329,8 +334,8 @@ pub fn compare_state(
         if expected_val != actual_val {
             mismatches.push(Mismatch {
                 field: format!("RAM[{addr:#06X}]"),
-                expected: format!("{:#04X}", expected_val),
-                actual: format!("{:#04X}", actual_val),
+                expected: format!("{expected_val:#04X}"),
+                actual: format!("{actual_val:#04X}"),
             });
         }
     }
@@ -363,6 +368,11 @@ pub fn compare_state(
 // ── File loading ───────────────────────────────────────────────────────
 
 /// Loads all test cases from a jsmoo `.json` file.
+///
+/// # Panics
+///
+/// Panics if the file cannot be read or parsed.
+#[must_use]
 pub fn load_test_file(path: &Path) -> Vec<TestCase> {
     let data = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
@@ -373,6 +383,7 @@ pub fn load_test_file(path: &Path) -> Vec<TestCase> {
 // ── Test runner ─────────────────────────────────────────────────────────
 
 /// Runs a single test case. Returns `None` on success, `Some(failure)` on mismatch.
+#[must_use]
 pub fn run_test(test: &TestCase) -> Option<TestFailure> {
     let mut cpu = Z80::new();
     let mut bus = TestBus::new();
@@ -399,6 +410,7 @@ pub fn run_test(test: &TestCase) -> Option<TestFailure> {
 }
 
 /// Runs all tests from a file. Returns (passed, failed, Vec<first N failures>).
+#[must_use]
 pub fn run_test_file(path: &Path, max_failures: usize) -> (usize, usize, Vec<TestFailure>) {
     let tests = load_test_file(path);
     let mut passed = 0;

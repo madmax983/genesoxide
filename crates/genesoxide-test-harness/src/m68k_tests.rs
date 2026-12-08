@@ -35,9 +35,9 @@ pub struct TestState {
     pub ssp: u32,
     /// Status register (full 16-bit value stored as u32).
     pub sr: u32,
-    /// Program counter ("next prefetch address" = instruction_addr + 4).
+    /// Program counter ("next prefetch address" = `instruction_addr` + 4).
     pub pc: u32,
-    /// Prefetch queue: [opcode, next_word].
+    /// Prefetch queue: [opcode, `next_word`].
     pub prefetch: [u32; 2],
     /// RAM contents as (word-aligned address, big-endian u16 value) pairs.
     pub ram: Vec<(u32, u16)>,
@@ -80,27 +80,27 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    const fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
     }
 
-    fn read_u8(&mut self) -> u8 {
+    const fn read_u8(&mut self) -> u8 {
         let val = self.data[self.pos];
         self.pos += 1;
         val
     }
 
-    fn read_u16_le(&mut self) -> u16 {
+    const fn read_u16_le(&mut self) -> u16 {
         let val = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
         self.pos += 2;
         val
     }
 
-    fn read_u32_le(&mut self) -> u32 {
+    const fn read_u32_le(&mut self) -> u32 {
         let val = u32::from_le_bytes([
             self.data[self.pos],
             self.data[self.pos + 1],
@@ -221,6 +221,11 @@ fn parse_test(r: &mut Reader<'_>) -> TestCase {
 }
 
 /// Loads all test cases from a `.json.bin` file.
+///
+/// # Panics
+///
+/// Panics if the file cannot be read or is not a well-formed vector file.
+#[must_use]
 pub fn load_test_file(path: &Path) -> Vec<TestCase> {
     let data =
         std::fs::read(path).unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
@@ -249,7 +254,7 @@ pub fn load_test_file(path: &Path) -> Vec<TestCase> {
 
 /// A flat 16MB memory space for running isolated CPU tests.
 ///
-/// Uses a HashMap for sparse storage — tests typically only touch
+/// Uses a `HashMap` for sparse storage — tests typically only touch
 /// a handful of addresses.
 pub struct TestBus {
     mem: HashMap<u32, u8>,
@@ -262,6 +267,7 @@ impl Default for TestBus {
 }
 
 impl TestBus {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             mem: HashMap::with_capacity(256),
@@ -295,8 +301,8 @@ impl Bus for TestBus {
     }
 
     fn read_word(&mut self, addr: u32) -> u16 {
-        let hi = self.peek(addr) as u16;
-        let lo = self.peek(addr.wrapping_add(1)) as u16;
+        let hi = u16::from(self.peek(addr));
+        let lo = u16::from(self.peek(addr.wrapping_add(1)));
         (hi << 8) | lo
     }
 
@@ -313,7 +319,7 @@ impl Bus for TestBus {
 // ── Test runner ─────────────────────────────────────────────────────────
 
 /// Sets up a CPU from a test's initial state.
-fn load_cpu_state(cpu: &mut Cpu, state: &TestState) {
+const fn load_cpu_state(cpu: &mut Cpu, state: &TestState) {
     cpu.d = state.d;
     cpu.a = state.a;
     cpu.usp = state.usp;
@@ -370,7 +376,7 @@ fn compare_state(cpu: &Cpu, bus: &TestBus, expected: &TestState) -> Vec<Mismatch
     }
 
     // Status register
-    let actual_sr = cpu.sr.0 as u32;
+    let actual_sr = u32::from(cpu.sr.0);
     if actual_sr != expected.sr {
         mismatches.push(Mismatch {
             field: "SR".into(),
@@ -396,14 +402,14 @@ fn compare_state(cpu: &Cpu, bus: &TestBus, expected: &TestState) -> Vec<Mismatch
     // RAM — check every expected word
     for &(addr, expected_val) in &expected.ram {
         let addr = addr & 0x00FF_FFFF;
-        let actual_hi = bus.peek(addr) as u16;
-        let actual_lo = bus.peek(addr | 1) as u16;
+        let actual_hi = u16::from(bus.peek(addr));
+        let actual_lo = u16::from(bus.peek(addr | 1));
         let actual_val = (actual_hi << 8) | actual_lo;
         if actual_val != expected_val {
             mismatches.push(Mismatch {
                 field: format!("RAM[{addr:#08X}]"),
-                expected: expected_val as u32,
-                actual: actual_val as u32,
+                expected: u32::from(expected_val),
+                actual: u32::from(actual_val),
             });
         }
     }
@@ -429,13 +435,14 @@ fn compare_state(cpu: &Cpu, bus: &TestBus, expected: &TestState) -> Vec<Mismatch
 /// The `0b011` / `0b111` sub-field disambiguates MUL/DIV from the other
 /// opcodes sharing lines 0x8 (SBCD/OR) and 0xC (ABCD/EXG/AND), which use
 /// different bit-8-6 values.
-fn is_mul_div_opcode(opcode: u16) -> bool {
+const fn is_mul_div_opcode(opcode: u16) -> bool {
     let line = opcode >> 12;
     let sub = (opcode >> 6) & 0b111;
     (line == 0x8 || line == 0xC) && (sub == 0b011 || sub == 0b111)
 }
 
 /// Runs a single test case. Returns `None` on success, `Some(failure)` on mismatch.
+#[must_use]
 pub fn run_test(test: &TestCase) -> Option<TestFailure> {
     let mut cpu = Cpu::new();
     let mut bus = TestBus::new();
@@ -485,17 +492,20 @@ pub fn run_test(test: &TestCase) -> Option<TestFailure> {
 ///
 /// Heuristic: if the expected SSP is lower than the initial SSP (stack grew due to
 /// exception frame push), this is an exception-generating test case.
-pub fn is_exception_test(test: &TestCase) -> bool {
+#[must_use]
+pub const fn is_exception_test(test: &TestCase) -> bool {
     test.expected.ssp < test.initial.ssp
 }
 
 /// Runs all tests from a file. Returns (passed, failed, Vec<first N failures>).
+#[must_use]
 pub fn run_test_file(path: &Path, max_failures: usize) -> (usize, usize, Vec<TestFailure>) {
     run_test_file_filtered(path, max_failures, false)
 }
 
 /// Runs tests from a file, optionally skipping exception-generating tests.
 /// Returns (passed, failed, Vec<first N failures>).
+#[must_use]
 pub fn run_test_file_filtered(
     path: &Path,
     max_failures: usize,

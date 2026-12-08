@@ -13,6 +13,7 @@ pub mod ymfm_reference;
 pub mod z80_tests;
 
 use genesoxide_core::{Command, GenesisCore, Region};
+use std::fmt::Write as _; // `write!` into a String cannot fail
 
 /// Loads a ROM and runs it for the given number of frames.
 /// Returns the final framebuffer as a Vec<u8>.
@@ -46,6 +47,10 @@ pub fn run_rom_frames_region(rom_data: Vec<u8>, frames: u64, region: Option<Regi
 /// in H40) and the active height (224 in V28, 240 in PAL V30), so this compares
 /// exactly for any width/height combination — the existing 320×224 goldens still
 /// match exactly, while 256-wide H32 and 240-line PAL/V30 goldens are allowed.
+///
+/// # Panics
+///
+/// Panics if the lengths differ, or are empty or not a multiple of 4.
 #[must_use]
 pub fn compare_framebuffers(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len(), "framebuffer lengths differ");
@@ -64,6 +69,7 @@ pub fn compare_framebuffers(a: &[u8], b: &[u8]) -> usize {
 ///
 /// Returns `None` if the file doesn't exist (test ROMs may not be present
 /// in CI or on all machines).
+#[must_use]
 pub fn load_test_rom(path: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
@@ -81,7 +87,9 @@ pub fn load_test_rom(path: &str) -> Option<Vec<u8>> {
 use std::path::{Path, PathBuf};
 
 /// Minimum number of committed m68k vendored opcode files a clean checkout MUST
-/// contain. Fewer than this means the committed data was stripped — a hard fail.
+/// contain.
+///
+/// Fewer than this means the committed data was stripped — a hard fail.
 /// The committed set is 33 opcodes (including the now-fixed BTST/BSET/LINK/DIVU);
 /// this floor keeps a small margin so a partial strip still fails loudly.
 pub const M68K_VENDORED_MIN: usize = 29;
@@ -97,13 +105,11 @@ fn harness_path(rel: &str) -> PathBuf {
 }
 
 fn count_files_ending(dir: &Path, suffix: &str) -> usize {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
-                .count()
-        })
-        .unwrap_or(0)
+    std::fs::read_dir(dir).map_or(0, |rd| {
+        rd.filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
+            .count()
+    })
 }
 
 /// Count of committed m68k vendored `.json.bin` opcode files.
@@ -146,9 +152,7 @@ pub fn video_golden_count() -> usize {
 /// (used by the `sonic_boot` suite).
 #[must_use]
 pub fn sonic_rom_available() -> bool {
-    std::env::var("GENESOXIDE_SONIC_ROM")
-        .ok()
-        .is_some_and(|p| Path::new(&p).exists())
+    std::env::var("GENESOXIDE_SONIC_ROM").is_ok_and(|p| Path::new(&p).exists())
 }
 
 /// Whether the (gitignored) GHZ audio reference directory holds any reference
@@ -156,9 +160,7 @@ pub fn sonic_rom_available() -> bool {
 #[must_use]
 pub fn audio_reference_available() -> bool {
     let dir = harness_path("tests/reference_audio");
-    std::fs::read_dir(&dir)
-        .map(|mut rd| rd.next().is_some())
-        .unwrap_or(false)
+    std::fs::read_dir(&dir).is_ok_and(|mut rd| rd.next().is_some())
 }
 
 /// Produce a multi-line, CI-log-readable report of every suite's coverage state.
@@ -186,7 +188,7 @@ pub fn coverage_report() -> String {
 
     // Aligned columns: area (36) | state (18) | detail.
     let mut row = |area: &str, state: &str, detail: &str| {
-        out.push_str(&format!("  {area:<36}{state:<18}{detail}\n"));
+        let _ = writeln!(out, "  {area:<36}{state:<18}{detail}");
     };
 
     row(
@@ -287,12 +289,13 @@ pub fn coverage_report() -> String {
     );
 
     out.push('\n');
-    out.push_str(&format!(
+    let _ = writeln!(
+        out,
         "  summary: m68k_vendored={m68k_vendored} z80_vendored={z80_vendored} \
-         goldens={goldens} sonic_rom={} audio_ref={}\n",
+         goldens={goldens} sonic_rom={} audio_ref={}",
         if sonic { "yes" } else { "no" },
         if audio_ref { "yes" } else { "no" },
-    ));
+    );
 
     out
 }
@@ -308,7 +311,7 @@ mod tests {
         // Native-width framebuffer: an all-zero ROM leaves reg 0x0C = 0, which
         // is H32 (256px), so the packed frame is 256x224x4. The buffer is always
         // a whole number of 224-row RGBA lines regardless of horizontal mode.
-        assert!(!fb.is_empty());
+        assert_ne!(fb, [] as [u8; 0]);
         assert!(fb.len() == 256 * 224 * 4 || fb.len() == FRAME_RGBA_BYTES);
         assert_eq!(fb.len() % (224 * 4), 0);
     }

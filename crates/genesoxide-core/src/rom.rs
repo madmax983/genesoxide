@@ -101,12 +101,12 @@ fn read_ascii(data: &[u8], start: usize, len: usize) -> String {
 }
 
 /// Reads a big-endian u16 from a byte slice.
-fn read_u16_be(data: &[u8], offset: usize) -> u16 {
+const fn read_u16_be(data: &[u8], offset: usize) -> u16 {
     u16::from_be_bytes([data[offset], data[offset + 1]])
 }
 
 /// Reads a big-endian u32 from a byte slice.
-fn read_u32_be(data: &[u8], offset: usize) -> u32 {
+const fn read_u32_be(data: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes([
         data[offset],
         data[offset + 1],
@@ -180,7 +180,7 @@ pub fn parse_header(data: &[u8]) -> Result<RomHeader, RomError> {
 
 /// Computes the ROM checksum (sum of all u16 words from 0x200 onward).
 #[must_use]
-pub fn compute_checksum(data: &[u8]) -> u16 {
+pub const fn compute_checksum(data: &[u8]) -> u16 {
     let mut sum: u16 = 0;
     let mut i = 0x200;
     while i + 1 < data.len() {
@@ -192,7 +192,7 @@ pub fn compute_checksum(data: &[u8]) -> u16 {
 
 /// Verifies the ROM checksum matches the header value.
 #[must_use]
-pub fn verify_checksum(data: &[u8]) -> bool {
+pub const fn verify_checksum(data: &[u8]) -> bool {
     if data.len() < 512 {
         return false;
     }

@@ -93,7 +93,7 @@ fn main() -> Result<()> {
 }
 
 /// Returns the core's active framebuffer dimensions as `(width, height)` u32.
-fn frame_dims_u32(core: &GenesisCore) -> (u32, u32) {
+const fn frame_dims_u32(core: &GenesisCore) -> (u32, u32) {
     let (w, h) = core.frame_dimensions();
     (w as u32, h as u32)
 }
@@ -106,18 +106,17 @@ const SRAM_FLUSH_INTERVAL: u32 = 180;
 /// file lives there (named after the ROM stem); otherwise it sits next to the
 /// ROM with its extension replaced by `.srm`.
 fn srm_path_for(rom_path: &Path, saves_dir: Option<&str>) -> PathBuf {
-    match saves_dir {
-        Some(dir) => {
+    saves_dir.map_or_else(
+        || rom_path.with_extension("srm"),
+        |dir| {
             let stem = rom_path
                 .file_stem()
-                .map(std::ffi::OsString::from)
-                .unwrap_or_default();
+                .map_or_default(std::ffi::OsString::from);
             let mut file = stem;
             file.push(".srm");
             Path::new(dir).join(file)
-        }
-        None => rom_path.with_extension("srm"),
-    }
+        },
+    )
 }
 
 /// Derives the `.eep` serial-EEPROM save path for a ROM. Serial EEPROM and
@@ -125,18 +124,17 @@ fn srm_path_for(rom_path: &Path, saves_dir: Option<&str>) -> PathBuf {
 /// distinct byte image, so it gets its own extension to avoid format ambiguity.
 /// Placement mirrors [`srm_path_for`].
 fn eep_path_for(rom_path: &Path, saves_dir: Option<&str>) -> PathBuf {
-    match saves_dir {
-        Some(dir) => {
+    saves_dir.map_or_else(
+        || rom_path.with_extension("eep"),
+        |dir| {
             let stem = rom_path
                 .file_stem()
-                .map(std::ffi::OsString::from)
-                .unwrap_or_default();
+                .map_or_default(std::ffi::OsString::from);
             let mut file = stem;
             file.push(".eep");
             Path::new(dir).join(file)
-        }
-        None => rom_path.with_extension("eep"),
-    }
+        },
+    )
 }
 
 /// Writes the core's SRAM to `srm_path` if it holds data worth persisting.
@@ -331,7 +329,7 @@ struct App {
 /// Face buttons South/East/West/North and the two shoulders map to the six
 /// Genesis face buttons A/B/C/X/Y/Z; Start→Start, Select→Mode, and the D-pad to
 /// directions. Returns `None` for buttons with no Genesis equivalent.
-fn pad_button_to_genesis(button: PadButton) -> Option<genesoxide_core::Button> {
+const fn pad_button_to_genesis(button: PadButton) -> Option<genesoxide_core::Button> {
     use genesoxide_core::Button as G;
     Some(match button {
         PadButton::South => G::A,
@@ -580,7 +578,7 @@ impl ApplicationHandler for App {
         if let Some(last) = self.last_frame_time {
             let elapsed = last.elapsed();
             if elapsed < self.frame_duration {
-                std::thread::sleep(self.frame_duration - elapsed);
+                std::thread::sleep(self.frame_duration.checked_sub(elapsed).unwrap());
             }
         }
 
@@ -605,7 +603,7 @@ fn cmd_info(rom_path: &PathBuf) -> Result<()> {
         "ROM:       0x{:06X}-0x{:06X} ({:.1} KB)",
         header.rom_start,
         header.rom_end,
-        (header.rom_end - header.rom_start + 1) as f64 / 1024.0
+        f64::from(header.rom_end - header.rom_start + 1) / 1024.0
     );
     println!("Checksum:  0x{:04X} (header)", header.checksum);
 

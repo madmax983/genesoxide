@@ -56,7 +56,7 @@ const PALETTE_COLOR: u16 = 0x0EEE;
 /// 1. mask all interrupts (SR mask 7) for the duration of setup;
 /// 2. SGDK Z80 BUSREQ request/grant/release/wait-for-release handshake;
 /// 3. stage the nametable DMA source buffer in work RAM;
-/// 4. program the VDP registers (H40, plane bases, autoinc), display + VInt +
+/// 4. program the VDP registers (H40, plane bases, autoinc), display + `VInt` +
 ///    DMA enabled;
 /// 5. load the palette (CRAM) and the solid tile graphics;
 /// 6. install a V-blank handler that flushes a queued 68K→VRAM DMA of the staged
@@ -112,6 +112,7 @@ fn build_f1_boot_rom() -> Vec<u8> {
 /// flush its queued DMA in V-blank, and render a non-black framebuffer.
 #[test]
 fn f1_sgdk_boot_renders_via_vblank_dma() {
+    const FRAMES: u32 = 20;
     let rom = build_f1_boot_rom();
 
     let mut core = GenesisCore::new();
@@ -120,7 +121,6 @@ fn f1_sgdk_boot_renders_via_vblank_dma() {
     // Frame 0 runs boot setup and takes the first V-blank interrupt (which flushes
     // the DMA); subsequent frames render the now-populated plane. Run a healthy
     // margin of frames.
-    const FRAMES: u32 = 20;
     for _ in 0..FRAMES {
         core.execute(Command::StepFrame);
     }

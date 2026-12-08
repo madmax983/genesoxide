@@ -40,8 +40,8 @@ pub const H40_LINE_MASTER_TICKS: u64 = 3420;
 /// scanline count, and the valid vertical display modes.
 ///
 /// Timing derivation (H40, 3420 master ticks per line):
-/// * NTSC: 53_693_175 / (262 * 3420) = 53_693_175 / 896_040  ≈ 59.9227 Hz.
-/// * PAL:  53_203_424 / (313 * 3420) = 53_203_424 / 1_070_460 ≈ 49.7014 Hz.
+/// * NTSC: 53,693,175 / (262 * 3420) = 53,693,175 / 896,040  ≈ 59.9227 Hz.
+/// * PAL:  53,203,424 / (313 * 3420) = 53,203,424 / 1,070,460 ≈ 49.7014 Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Region {
     /// North America / Japan — 60 Hz, 262 lines, V28 only.
@@ -79,7 +79,7 @@ impl Region {
     /// Nominal frame period in nanoseconds, computed from the master clock and
     /// the H40 line timing: `round(total_lines * 3420 * 1e9 / master_clock)`.
     ///
-    /// NTSC evaluates to 16_688_155 ns (≈59.92 Hz); PAL to 20_120_134 ns
+    /// NTSC evaluates to 16,688,155 ns (≈59.92 Hz); PAL to 20,120,134 ns
     /// (≈49.70 Hz).
     #[must_use]
     pub const fn frame_period_ns(self) -> u64 {
@@ -111,7 +111,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// Creates a zeroed scheduler.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             master_ticks: 0,
             cpu_cycles: 0,
@@ -120,20 +120,20 @@ impl Scheduler {
     }
 
     /// Advances by one 68000 CPU cycle (7 master ticks).
-    pub fn step_cpu_cycle(&mut self) {
+    pub const fn step_cpu_cycle(&mut self) {
         self.cpu_cycles = self.cpu_cycles.wrapping_add(1);
         self.master_ticks = self.master_ticks.wrapping_add(MASTER_PER_CPU);
     }
 
     /// Records one VDP cycle executed. Does not advance master clock —
     /// master time is driven only by the CPU. The VDP catches up to it.
-    pub fn step_vdp_cycle(&mut self) {
+    pub const fn step_vdp_cycle(&mut self) {
         self.vdp_cycles = self.vdp_cycles.wrapping_add(1);
     }
 
     /// Batch-advances by `n` CPU cycles, updating master ticks accordingly.
-    #[inline(always)]
-    pub fn advance_cpu(&mut self, n: u64) {
+    #[inline]
+    pub const fn advance_cpu(&mut self, n: u64) {
         self.cpu_cycles = self.cpu_cycles.wrapping_add(n);
         self.master_ticks = self.master_ticks.wrapping_add(n * MASTER_PER_CPU);
     }
@@ -141,19 +141,19 @@ impl Scheduler {
     /// Returns the number of VDP cycles that should have elapsed given
     /// the current master tick count.
     #[must_use]
-    pub fn expected_vdp_cycles(&self) -> u64 {
+    pub const fn expected_vdp_cycles(&self) -> u64 {
         self.master_ticks / MASTER_PER_VDP
     }
 
     /// Returns how many VDP cycles the VDP needs to catch up.
     #[must_use]
-    pub fn vdp_catchup_cycles(&self) -> u64 {
+    pub const fn vdp_catchup_cycles(&self) -> u64 {
         self.expected_vdp_cycles().saturating_sub(self.vdp_cycles)
     }
 
     /// Snapshot for serialization.
     #[must_use]
-    pub fn snapshot(&self) -> SchedulerSnapshot {
+    pub const fn snapshot(&self) -> SchedulerSnapshot {
         SchedulerSnapshot {
             master_ticks: self.master_ticks,
             cpu_cycles: self.cpu_cycles,
@@ -162,7 +162,7 @@ impl Scheduler {
     }
 
     /// Restore from a snapshot.
-    pub fn restore(&mut self, snap: &SchedulerSnapshot) {
+    pub const fn restore(&mut self, snap: &SchedulerSnapshot) {
         self.master_ticks = snap.master_ticks;
         self.cpu_cycles = snap.cpu_cycles;
         self.vdp_cycles = snap.vdp_cycles;
@@ -170,19 +170,19 @@ impl Scheduler {
 
     /// Total CPU cycles elapsed.
     #[must_use]
-    pub fn cpu_cycles(&self) -> u64 {
+    pub const fn cpu_cycles(&self) -> u64 {
         self.cpu_cycles
     }
 
     /// Total VDP cycles elapsed.
     #[must_use]
-    pub fn vdp_cycles(&self) -> u64 {
+    pub const fn vdp_cycles(&self) -> u64 {
         self.vdp_cycles
     }
 
     /// Total master clock ticks.
     #[must_use]
-    pub fn master_ticks(&self) -> u64 {
+    pub const fn master_ticks(&self) -> u64 {
         self.master_ticks
     }
 }

@@ -3,6 +3,7 @@
 //! Runs MAME-generated test vectors against our 68000 executor.
 //! Each test file contains ~2500 cases per instruction.
 
+use std::fmt::Write as _; // `write!` into a String cannot fail
 use std::path::{Path, PathBuf};
 
 use genesoxide_test_harness::m68k_tests;
@@ -76,12 +77,11 @@ const VENDORED: &[&str] = &[
 fn run_instruction_tests(filename: &str) {
     let path = test_data_dir().join(filename);
     if !path.exists() {
-        if VENDORED.contains(&filename) {
-            panic!(
-                "Vendored SingleStepTests file missing: {filename}. \
-                 A clean checkout must include it. See tests/m68000-tests/README.md"
-            );
-        }
+        assert!(
+            !VENDORED.contains(&filename),
+            "Vendored SingleStepTests file missing: {filename}. \
+             A clean checkout must include it. See tests/m68000-tests/README.md"
+        );
         eprintln!(
             "[genesoxide][full-corpus] {filename} absent — run scripts/fetch-sst-corpus.sh --full \
              then `cargo test -p genesoxide-test-harness --test m68k_suite full_suite -- --ignored` to enable"
@@ -107,19 +107,21 @@ fn run_instruction_tests(filename: &str) {
             "\n{filename}: {failed}/{total} FAILED ({skipped} exception vectors skipped)\n"
         );
         for f in &failures {
-            msg.push_str(&format!("\n  Test: {}\n", f.test_name));
+            let _ = write!(msg, "\n  Test: {}\n", f.test_name);
             for m in &f.mismatches {
-                msg.push_str(&format!(
-                    "    {}: expected {:#010X}, got {:#010X}\n",
+                let _ = writeln!(
+                    msg,
+                    "    {}: expected {:#010X}, got {:#010X}",
                     m.field, m.expected, m.actual
-                ));
+                );
             }
         }
         if failed > failures.len() {
-            msg.push_str(&format!(
+            let _ = write!(
+                msg,
                 "\n  ... and {} more failures\n",
                 failed - failures.len()
-            ));
+            );
         }
         panic!("{msg}");
     }
@@ -801,9 +803,9 @@ fn illegal_linef() {
 // ── Full suite runner ───────────────────────────────────────────────────
 
 /// Runs every .json.bin file in the test directory and reports a summary.
-/// Use: cargo test -p genesoxide-test-harness --test m68k_suite full_suite -- --nocapture
+/// Use: `cargo test -p genesoxide-test-harness --test m68k_suite full_suite -- --nocapture`
 #[test]
-#[ignore] // Run explicitly — takes a while with ~300k tests
+#[ignore = "full upstream corpus (~300k tests); run explicitly with --ignored"]
 fn full_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
     // `scripts/fetch-sst-corpus.sh --full`.
@@ -818,10 +820,10 @@ fn full_suite() {
     }
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("Cannot read {}: {e}", dir.display()))
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
 
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
@@ -871,9 +873,9 @@ fn full_suite() {
 
 /// Runs all tests but skips exception-generating cases (address errors,
 /// privilege violations). This reveals non-exception bugs in the executor.
-/// Use: cargo test -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --nocapture --ignored
+/// Use: `cargo test -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --nocapture --ignored`
 #[test]
-#[ignore]
+#[ignore = "full upstream corpus; run explicitly with --ignored"]
 fn no_exception_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
     // `scripts/fetch-sst-corpus.sh --full`.
@@ -888,10 +890,10 @@ fn no_exception_suite() {
     }
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("Cannot read {}: {e}", dir.display()))
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "bin"))
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
 
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;

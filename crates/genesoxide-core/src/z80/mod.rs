@@ -123,7 +123,7 @@ pub struct Z80 {
 impl Z80 {
     /// Creates a new Z80 with all registers zeroed.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             a: 0,
             f: 0,
@@ -169,7 +169,7 @@ impl Z80 {
     /// retain their previous values — the SMPS sound driver relies on HL
     /// surviving reset so that `JP (HL)` at address 0 can re-enter the idle
     /// loop.
-    pub fn reset(&mut self) {
+    pub const fn reset(&mut self) {
         self.pc = 0;
         self.i = 0;
         self.r = 0;
@@ -191,7 +191,7 @@ impl Z80 {
     }
 
     /// Sets the AF register pair (A = high, F = low).
-    pub fn set_af(&mut self, val: u16) {
+    pub const fn set_af(&mut self, val: u16) {
         self.a = (val >> 8) as u8;
         self.f = val as u8;
     }
@@ -203,7 +203,7 @@ impl Z80 {
     }
 
     /// Sets the BC register pair (B = high, C = low).
-    pub fn set_bc(&mut self, val: u16) {
+    pub const fn set_bc(&mut self, val: u16) {
         self.b = (val >> 8) as u8;
         self.c = val as u8;
     }
@@ -215,7 +215,7 @@ impl Z80 {
     }
 
     /// Sets the DE register pair (D = high, E = low).
-    pub fn set_de(&mut self, val: u16) {
+    pub const fn set_de(&mut self, val: u16) {
         self.d = (val >> 8) as u8;
         self.e = val as u8;
     }
@@ -227,7 +227,7 @@ impl Z80 {
     }
 
     /// Sets the HL register pair (H = high, L = low).
-    pub fn set_hl(&mut self, val: u16) {
+    pub const fn set_hl(&mut self, val: u16) {
         self.h = (val >> 8) as u8;
         self.l = val as u8;
     }
@@ -236,12 +236,12 @@ impl Z80 {
 
     /// Returns true if the given flag bit(s) are set.
     #[must_use]
-    pub fn flag(&self, mask: u8) -> bool {
+    pub const fn flag(&self, mask: u8) -> bool {
         self.f & mask != 0
     }
 
     /// Sets or clears a flag bit.
-    pub fn set_flag(&mut self, mask: u8, value: bool) {
+    pub const fn set_flag(&mut self, mask: u8, value: bool) {
         if value {
             self.f |= mask;
         } else {
@@ -253,7 +253,7 @@ impl Z80 {
 
     /// Captures a serializable snapshot of the CPU state.
     #[must_use]
-    pub fn snapshot(&self) -> Z80Snapshot {
+    pub const fn snapshot(&self) -> Z80Snapshot {
         Z80Snapshot {
             a: self.a,
             f: self.f,
@@ -290,7 +290,7 @@ impl Z80 {
     }
 
     /// Restores CPU state from a snapshot.
-    pub fn restore(&mut self, snap: &Z80Snapshot) {
+    pub const fn restore(&mut self, snap: &Z80Snapshot) {
         self.a = snap.a;
         self.f = snap.f;
         self.b = snap.b;

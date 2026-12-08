@@ -51,19 +51,19 @@ impl Default for RewindConfig {
     }
 }
 
-fn default_rewind_enabled() -> bool {
+const fn default_rewind_enabled() -> bool {
     true
 }
 
-fn default_max_history_seconds() -> u32 {
+const fn default_max_history_seconds() -> u32 {
     30
 }
 
-fn default_keyframe_base_interval() -> u64 {
+const fn default_keyframe_base_interval() -> u64 {
     60
 }
 
-fn default_delta_spike_threshold() -> u32 {
+const fn default_delta_spike_threshold() -> u32 {
     2048
 }
 
@@ -132,11 +132,11 @@ impl Default for DesktopConfig {
     }
 }
 
-fn default_scale() -> u32 {
+const fn default_scale() -> u32 {
     3
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -153,7 +153,7 @@ impl GenesisConfig {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         if path.exists() {
             let content = std::fs::read_to_string(path)?;
-            let config: GenesisConfig = toml::from_str(&content)?;
+            let config: Self = toml::from_str(&content)?;
             Ok(config)
         } else {
             Ok(Self::default())
@@ -169,11 +169,9 @@ impl GenesisConfig {
     /// Resolves a ROM path from a name or direct path.
     #[must_use]
     pub fn resolve_rom(&self, name_or_path: &str) -> PathBuf {
-        if let Some(path) = self.roms.get(name_or_path) {
-            PathBuf::from(path)
-        } else {
-            PathBuf::from(name_or_path)
-        }
+        self.roms
+            .get(name_or_path)
+            .map_or_else(|| PathBuf::from(name_or_path), PathBuf::from)
     }
 }
 
@@ -217,11 +215,11 @@ mod tests {
 
     #[test]
     fn parse_rewind_toml() {
-        let toml = r#"
+        let toml = r"
             [rewind]
             enabled = false
             max_history_seconds = 10
-        "#;
+        ";
         let config: GenesisConfig = toml::from_str(toml).unwrap();
         assert!(!config.rewind.enabled);
         assert_eq!(config.rewind.max_history_seconds, 10);
@@ -248,10 +246,10 @@ mod tests {
         assert!(config.desktop.pad1_six_button);
         assert!(config.desktop.pad2_six_button);
 
-        let toml = r#"
+        let toml = r"
             [desktop]
             pad1_six_button = false
-        "#;
+        ";
         let config: GenesisConfig = toml::from_str(toml).unwrap();
         assert!(!config.desktop.pad1_six_button);
         // Unspecified port keeps the six-button default.

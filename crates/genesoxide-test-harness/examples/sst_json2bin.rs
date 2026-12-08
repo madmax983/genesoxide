@@ -1,7 +1,7 @@
 //! Converter: SingleStepTests 680x0 JSON -> genesoxide `.json.bin` binary vectors.
 //!
 //! Usage:
-//!   cargo run -p genesoxide-test-harness --example sst_json2bin -- <in.json[.gz]> <out.json.bin> [max_vectors]
+//!   `cargo run -p genesoxide-test-harness --example sst_json2bin -- <in.json[.gz]> <out.json.bin> [max_vectors]`
 //!
 //! Reads the upstream SingleStepTests 680x0 corpus (github.com/SingleStepTests/680x0,
 //! `68000/v1/<OP>.json.gz`, gzipped JSON), and emits the byte-exact binary format
@@ -12,13 +12,13 @@
 //! `tests/m68000-tests/README.md` for the attribution / license-uncertainty note).
 //!
 //! Binary format (all little-endian, no padding):
-//!   file:  FILE_MAGIC(u32) num_tests(u32) then num_tests * TEST
-//!   TEST:  header[numbytes(u32) TEST_MAGIC(u32)] NAME STATE(initial) STATE(final) TRANS
-//!   NAME:  header[numbytes(u32) NAME_MAGIC(u32)] strlen(u32) name_bytes(utf8, len-prefixed)
-//!   STATE: header[numbytes(u32) STATE_MAGIC(u32)]
+//!   file:  `FILE_MAGIC(u32)` `num_tests(u32)` then `num_tests` * TEST
+//!   TEST:  header[numbytes(u32) `TEST_MAGIC(u32)`] NAME STATE(initial) STATE(final) TRANS
+//!   NAME:  header[numbytes(u32) `NAME_MAGIC(u32)`] strlen(u32) `name_bytes(utf8`, len-prefixed)
+//!   STATE: header[numbytes(u32) `STATE_MAGIC(u32)`]
 //!            d0..d7(8*u32) a0..a6(7*u32) usp ssp sr(u16 zero-ext as u32) pc
-//!            prefetch0 prefetch1 num_rams(u32) then per ram: addr(u32) data(u16)
-//!   TRANS: header[numbytes(u32) TRANS_MAGIC(u32)] num_cycles(u32) num_transactions(u32=0)
+//!            prefetch0 prefetch1 `num_rams(u32)` then per ram: addr(u32) data(u16)
+//!   TRANS: header[numbytes(u32) `TRANS_MAGIC(u32)`] `num_cycles(u32)` `num_transactions(u32=0)`
 //!
 //! Each section's `numbytes` header field is the TOTAL block length INCLUDING the
 //! 8-byte header (so a STATE block is `96 + num_rams*6` bytes, matching the parser
@@ -61,7 +61,7 @@ struct UpstreamState {
     sr: u32,
     pc: u32,
     prefetch: [u32; 2],
-    /// RAM as BYTE pairs: [byte_addr, byte_value].
+    /// RAM as BYTE pairs: [`byte_addr`, `byte_value`].
     ram: Vec<[i64; 2]>,
 }
 
@@ -141,8 +141,8 @@ fn pack_ram_with_prefetch(ram: &[[i64; 2]], inject: Option<(u32, [u32; 2])>) -> 
     evens
         .into_iter()
         .map(|e| {
-            let hi = *bytes.get(&e).unwrap_or(&0) as u16;
-            let lo = *bytes.get(&(e | 1)).unwrap_or(&0) as u16;
+            let hi = u16::from(*bytes.get(&e).unwrap_or(&0));
+            let lo = u16::from(*bytes.get(&(e | 1)).unwrap_or(&0));
             (e, (hi << 8) | lo)
         })
         .collect()

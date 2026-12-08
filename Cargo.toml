@@ -15,3 +15,40 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.cpal]
 opt-level = 2
+
+# Lint policy: clippy pedantic + nursery for every crate (each crate opts in
+# with `[lints] workspace = true`; CI runs clippy with `-D warnings`).
+# The allows below are workspace-wide decisions, not debt; see
+# docs/adr/0004-clippy-pedantic-nursery.md for the reasoning.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# Emulating 8/16/32-bit hardware means deliberate width-truncating and
+# sign-reinterpreting casts on every bus access and ALU result.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# Sample counters, cycle counts and ratios are far below 2^23; f32/f64 math on
+# them is intentional.
+cast_precision_loss = "allow"
+# `mul_add` rounds differently from `a * b + c`; applying it would change audio
+# output and break the bit-exact audio goldens.
+suboptimal_flops = "allow"
+imprecise_flops = "allow"
+# `f32::midpoint` computes in f64 and rounds once; `(a + b) * 0.5` rounds
+# twice, so the rewrite would also change audio output.
+manual_midpoint = "allow"
+# Hardware names come in families (d0/d1, ch1/ch2, op1/op2, lhs/rhs).
+similar_names = "allow"
+# Opcode dispatch tables and table-driven tests are long by nature.
+too_many_lines = "allow"
+# Structs mirror hardware status registers made of independent flag bits.
+struct_excessive_bools = "allow"
+# Genesis docs write 24-bit addresses as six hex digits (0xA11100, 0xC00004);
+# `0x00A1_1100` would no longer match the documentation or grep.
+unreadable_literal = "allow"
+# Decode, cycle-count and VDP tables keep one arm per hardware encoding, each
+# with its own comment, even when two encodings happen to share a result.
+match_same_arms = "allow"
+# Fractional resamplers step with `while phase >= 1.0 { phase -= 1.0; ... }`.
+while_float = "allow"
