@@ -9,6 +9,7 @@ use crate::cpu::execute::Bus;
 use crate::cpu::{self, Cpu};
 use crate::eeprom::Eeprom;
 use crate::io::ControllerPort;
+use crate::open_bus::OpenBus;
 use crate::psg;
 use crate::rewind;
 use crate::rom::{self, RomHeader, SramLayout};
@@ -2716,6 +2717,7 @@ impl GenesisCore {
             scanline,
             master_tick,
             version_reg,
+            prefetch_addr: self.cpu.pc,
             interrupt_mask,
         };
 
@@ -2988,6 +2990,7 @@ impl GenesisCore {
                     // Interrupt delivery only pushes to RAM / reads the vector;
                     // it issues no VDP writes, so mid-line recording never
                     // consults this. Tag it as a level-4 (video) context anyway.
+                    prefetch_addr: self.cpu.pc,
                     interrupt_mask: 4,
                 };
                 let cycles = cpu::deliver_interrupt(&mut self.cpu, &mut bus, 4);
@@ -3062,6 +3065,7 @@ impl GenesisCore {
                     version_reg,
                     // See the level-4 delivery bus above: no VDP writes occur
                     // here, so this value is inert; tag it as a level-6 context.
+                    prefetch_addr: self.cpu.pc,
                     interrupt_mask: 6,
                 };
                 let cycles = cpu::deliver_interrupt(&mut self.cpu, &mut bus, 6);
@@ -3478,9 +3482,10 @@ impl GenesisCore {
                 // 0x1100..=0x1101) so this debug bus reports the real arbitration
                 // state instead of a fixed value, sampled at the Z80's position.
                 let reg = addr & 0xFFFF;
+                let status = self.z80_arbiter.busreq_status_bit(self.z80_tick);
                 match reg {
-                    0x1100..=0x1101 => self.z80_arbiter.busreq_status_bit(self.z80_tick),
-                    _ => 0x00,
+                    0x1100..=0x1101 => self.open_bus().busack_byte(addr, status),
+                    _ => self.open_bus().byte(addr),
                 }
             }
             bus::BusRegion::Vdp => {
@@ -3501,8 +3506,24 @@ impl GenesisCore {
                     _ => 0,
                 }
             }
-            _ => 0,
+            bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => {
+                self.open_bus().byte(addr)
+            }
+            bus::BusRegion::Z80Area => 0,
         }
+    }
+
+    /// The value floating on an undriven data bus: the word the 68000
+    /// prefetched from its current program counter.
+    fn open_bus(&self) -> OpenBus {
+        prefetched_word(
+            self.cpu.pc,
+            &self.rom,
+            &self.mapper,
+            &self.sram,
+            &self.eeprom,
+            &self.work_ram,
+        )
     }
 
     /// Writes a byte to the bus.
@@ -3725,7 +3746,15 @@ fn read_68k_byte(
     ym2612: &ym2612::Ym2612,
     z80_busreq_status: u8,
     version_reg: u8,
+    prefetch_addr: Option<u32>,
 ) -> u8 {
+    // Undriven data lines float to the 68000's last prefetched word (see
+    // `open_bus`). The Z80's banked window has no prefetch to see, so its
+    // undriven reads float high (0xFF), as on hardware.
+    let open_bus = || match prefetch_addr {
+        Some(pc) => prefetched_word(pc, rom, mapper, sram, eeprom, work_ram),
+        None => OpenBus::new(0xFFFF),
+    };
     match bus::map_region(addr) {
         bus::BusRegion::CartridgeRom => {
             // A serial EEPROM's SDA-out line overlaps the cartridge-ROM region;
@@ -3774,8 +3803,9 @@ fn read_68k_byte(
             match reg {
                 // BUSREQ status (bit 0): 0 = bus granted to the 68000, 1 = Z80
                 // still owns the bus (including the BUSACK latency window).
-                0x1100..=0x1101 => z80_busreq_status,
-                _ => 0x00,
+                // Only that bit is driven; the rest is open bus (Time Killers).
+                0x1100..=0x1101 => open_bus().busack_byte(addr, z80_busreq_status),
+                _ => open_bus().byte(addr),
             }
         }
         bus::BusRegion::Vdp => {
@@ -3792,8 +3822,40 @@ fn read_68k_byte(
                 _ => 0,
             }
         }
-        _ => 0,
+        bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => open_bus().byte(addr),
     }
+}
+
+/// The word the 68000 prefetched from `pc`: the value floating on an undriven
+/// data bus (see [`OpenBus`]).
+///
+/// Reads without side effects. Code only runs from cartridge space or work
+/// RAM; any other `pc` yields `0`, the core's value before open bus was
+/// modelled.
+fn prefetched_word(
+    pc: u32,
+    rom: &[u8],
+    mapper: &Mapper,
+    sram: &CartSram,
+    eeprom: &Eeprom,
+    work_ram: &[u8; 0x10000],
+) -> OpenBus {
+    let pc = pc & 0x00FF_FFFE;
+    let cart_byte = |a: u32| {
+        eeprom
+            .read(a)
+            .or_else(|| sram.read(a))
+            .unwrap_or_else(|| rom_read_byte(rom, mapper, a))
+    };
+    let word = match bus::map_region(pc) {
+        bus::BusRegion::CartridgeRom => u16::from_be_bytes([cart_byte(pc), cart_byte(pc | 1)]),
+        bus::BusRegion::WorkRam => {
+            let offset = (pc & 0xFFFF) as usize;
+            u16::from_be_bytes([work_ram[offset], work_ram[offset | 1]])
+        }
+        _ => 0,
+    };
+    OpenBus::new(word)
 }
 
 /// Shifts one bit into the Z80 sound-ROM bank register.
@@ -3955,6 +4017,10 @@ struct CoreBus<'a> {
     master_tick: u64,
     /// Region-aware value returned by the 0xA10001 version register.
     version_reg: u8,
+    /// Address of the 68000's next prefetch: the program counter after the
+    /// instruction words fetched so far. Undriven reads return the word there
+    /// (see [`OpenBus`]).
+    prefetch_addr: u32,
     /// 68000 interrupt mask (SR bits 8-10) at the time this bus was built.
     ///
     /// Used to gate mid-line VDP raster recording: a VDP write issued while the
@@ -3970,6 +4036,19 @@ struct CoreBus<'a> {
 }
 
 impl CoreBus<'_> {
+    /// The value floating on the data bus for a read no device drives: the
+    /// word the 68000 prefetched from [`CoreBus::prefetch_addr`].
+    fn open_bus(&self) -> OpenBus {
+        prefetched_word(
+            self.prefetch_addr,
+            self.rom,
+            self.mapper,
+            self.sram,
+            self.eeprom,
+            self.work_ram,
+        )
+    }
+
     /// Counts a 68000 access to the Z80 address space (`0xA00000..=0xA0FFFF`),
     /// which costs a [`z80_arbiter::M68K_Z80_AREA_WAIT`] wait state.
     fn note_z80_area_access(&mut self, addr: u32) {
@@ -4009,7 +4088,14 @@ impl Bus for CoreBus<'_> {
             self.ym2612,
             self.z80_arbiter.busreq_status_bit(self.master_tick),
             self.version_reg,
+            Some(self.prefetch_addr),
         )
+    }
+
+    fn fetch_word(&mut self, addr: u32) -> u16 {
+        let word = self.read_word(addr);
+        self.prefetch_addr = addr.wrapping_add(2);
+        word
     }
 
     fn read_word(&mut self, addr: u32) -> u16 {
@@ -4076,10 +4162,10 @@ impl Bus for CoreBus<'_> {
                 // status always read "granted/taken" and SGDK hung on release.
                 let reg = addr & 0xFFFF;
                 match reg {
-                    0x1100..=0x1101 => {
-                        u16::from(self.z80_arbiter.busreq_status_bit(self.master_tick)) << 8
-                    }
-                    _ => 0x0000,
+                    0x1100..=0x1101 => self
+                        .open_bus()
+                        .busack_word(self.z80_arbiter.busreq_status_bit(self.master_tick)),
+                    _ => self.open_bus().word(),
                 }
             }
             bus::BusRegion::Vdp => {
@@ -4106,7 +4192,7 @@ impl Bus for CoreBus<'_> {
                     _ => 0,
                 }
             }
-            _ => 0,
+            bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => self.open_bus().word(),
         }
     }
 
@@ -4352,6 +4438,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.ym2612,
                     self.z80_arbiter.busreq_status_bit(self.master_tick),
                     self.version_reg,
+                    None,
                 )
             }
             _ => 0xFF,
@@ -4429,6 +4516,7 @@ impl Default for GenesisCore {
 #[cfg(test)]
 mod tests {
     mod arbitration;
+    mod open_bus;
     use super::*;
     use crate::z80::execute::Bus as _;
 
@@ -4460,6 +4548,7 @@ mod tests {
             scanline,
             master_tick,
             version_reg,
+            prefetch_addr: core.cpu.pc,
             interrupt_mask: core.cpu.sr.interrupt_mask(),
         }
     }

@@ -27,6 +27,14 @@ pub trait Bus {
     fn write_byte(&mut self, addr: u32, val: u8);
     /// Writes a big-endian 16-bit word to the given address.
     fn write_word(&mut self, addr: u32, val: u16);
+
+    /// Fetches an instruction-stream word (an opcode or extension word).
+    ///
+    /// Behaves like [`Bus::read_word`]; buses that model the 68000 prefetch
+    /// (for open-bus reads) override it to note where the next prefetch is.
+    fn fetch_word(&mut self, addr: u32) -> u16 {
+        self.read_word(addr)
+    }
 }
 
 // ── Size helpers ─────────────────────────────────────────────────────────
@@ -86,7 +94,7 @@ fn sign_extend(val: u32, size: InstructionSize) -> u32 {
 /// Fetches the next word from the instruction stream and advances PC by 2.
 fn fetch_word(cpu: &mut Cpu, bus: &mut dyn Bus) -> u16 {
     let addr = cpu.pc & 0x00FF_FFFF;
-    let val = bus.read_word(addr);
+    let val = bus.fetch_word(addr);
     cpu.pc = cpu.pc.wrapping_add(2);
     val
 }

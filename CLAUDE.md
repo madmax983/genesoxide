@@ -35,6 +35,9 @@ audio is generated, not silent.
   and at each line end) and only while it owns its bus. BUSACK latency is
   modeled (≤ 5 Z80 T-states); banked-window and Z80-area accesses cost wait
   states. See `docs/adr/0001-z80-bus-arbitration.md`.
+- Open bus (`open_bus.rs`): undriven 68000 reads return the last prefetched
+  word (the word at the PC after the current instruction's words), as in
+  Genesis Plus GX. See `docs/adr/0002-open-bus-reads.md`.
 - YM2612 FM synth and SN76489 PSG are present and wired (owned/tuned by a
   separate audio workstream — avoid editing `ym2612.rs` / `psg.rs` blindly).
 
@@ -45,16 +48,16 @@ audio is generated, not silent.
 - Snapshot-based save states via serde Serialize/Deserialize
 - Verus specs live in `verus/` (one file per runtime module, mirroring its code)
   and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
-  `verus/z80_arbiter.rs` (Z80 bus arbitration). Bus mapping, 68000 decoder and VDP
+  `verus/z80_arbiter.rs` (Z80 bus arbitration) and `verus/open_bus.rs` (open-bus reads). Bus mapping, 68000 decoder and VDP
   command parser specs are still aspirational.
-- Proptests: `z80_arbiter` has property tests of the arbitration invariants.
+- Proptests: `z80_arbiter` and `open_bus` have property tests of their invariants.
   Proptests on CPU instruction semantics are still aspirational.
 
 ## Key Constants
 
 - Frame: 320x224 RGBA (NTSC), 59.92 Hz
 - CPU: ~7.67 MHz, 1 CPU cycle ≈ 2 VDP cycles
-- Memory: 24-bit address space (16MB), 64KB work RAM mirrored at 0xFF0000
+- Memory: 24-bit address space (16MB), 64KB work RAM at 0xFF0000, mirrored across 0xE00000-0xFFFFFF
 
 ## Commands
 

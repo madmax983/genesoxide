@@ -8,7 +8,8 @@
 pub enum BusRegion {
     /// Cartridge ROM (0x000000..=0x3FFFFF). Up to 4MB.
     CartridgeRom,
-    /// Extended cartridge space (0x400000..=0x7FFFFF). Used by some mappers.
+    /// Extended cartridge space (0x400000..=0x7FFFFF). Used by some mappers;
+    /// with no device there, reads return open bus.
     CartridgeExtended,
     /// Z80 address space window (0xA00000..=0xA0FFFF). 64KB banked.
     Z80Area,
@@ -18,7 +19,8 @@ pub enum BusRegion {
     ControlRegisters,
     /// VDP ports (0xC00000..=0xC0001F). Data, control, HV counter.
     Vdp,
-    /// 68K work RAM (0xFF0000..=0xFFFFFF). 64KB, mirrored.
+    /// 68K work RAM. 64KB at 0xFF0000, mirrored every 64KB across
+    /// 0xE00000..=0xFFFFFF (the RAM ignores address lines A16-A20).
     WorkRam,
     /// Unmapped address. Reads return open bus, writes are ignored.
     Unmapped,
@@ -47,7 +49,7 @@ pub fn map_region(addr: u32) -> BusRegion {
         0xA10000..=0xA1001F => BusRegion::IoRegisters,
         0xA11100..=0xA11201 => BusRegion::ControlRegisters,
         0xC00000..=0xC0001F => BusRegion::Vdp,
-        0xFF0000..=0xFFFFFF => BusRegion::WorkRam,
+        0xE00000..=0xFFFFFF => BusRegion::WorkRam,
         _ => BusRegion::Unmapped,
     }
 }
@@ -70,6 +72,13 @@ mod tests {
     }
 
     #[test]
+    fn work_ram_mirrors_from_e00000() {
+        assert_eq!(map_region(0xE00000), BusRegion::WorkRam);
+        assert_eq!(map_region(0xE0FFFF), BusRegion::WorkRam);
+        assert_eq!(map_region(0xFE1234), BusRegion::WorkRam);
+    }
+
+    #[test]
     fn vdp_region() {
         assert_eq!(map_region(0xC00000), BusRegion::Vdp);
         assert_eq!(map_region(0xC00004), BusRegion::Vdp);
@@ -85,7 +94,8 @@ mod tests {
     #[test]
     fn unmapped_returns_unmapped() {
         assert_eq!(map_region(0x800000), BusRegion::Unmapped);
-        assert_eq!(map_region(0xE00000), BusRegion::Unmapped);
+        assert_eq!(map_region(0xD00000), BusRegion::Unmapped);
+        assert_eq!(map_region(0xDFFFFF), BusRegion::Unmapped);
     }
 
     #[test]
