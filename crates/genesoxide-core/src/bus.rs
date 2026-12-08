@@ -103,4 +103,65 @@ mod tests {
         // Bit 24+ should be ignored
         assert_eq!(map_region(0xFF_FF0000), BusRegion::WorkRam);
     }
+
+    /// Reference memory map: inclusive 24-bit ranges, checked in order.
+    const MAP: &[(u32, u32, BusRegion)] = &[
+        (0x00_0000, 0x3F_FFFF, BusRegion::CartridgeRom),
+        (0x40_0000, 0x7F_FFFF, BusRegion::CartridgeExtended),
+        (0xA0_0000, 0xA0_FFFF, BusRegion::Z80Area),
+        (0xA1_0000, 0xA1_001F, BusRegion::IoRegisters),
+        (0xA1_1100, 0xA1_1201, BusRegion::ControlRegisters),
+        (0xC0_0000, 0xC0_001F, BusRegion::Vdp),
+        (0xE0_0000, 0xFF_FFFF, BusRegion::WorkRam),
+    ];
+
+    fn reference_region(addr: u32) -> BusRegion {
+        let a = addr & 0x00FF_FFFF;
+        MAP.iter()
+            .find(|&&(lo, hi, _)| (lo..=hi).contains(&a))
+            .map_or(BusRegion::Unmapped, |&(_, _, r)| r)
+    }
+
+    #[test]
+    fn reference_map_ranges_are_disjoint_and_ordered() {
+        for pair in MAP.windows(2) {
+            assert!(pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn region_boundaries_match_reference() {
+        for &(lo, hi, region) in MAP {
+            assert_eq!(map_region(lo), region);
+            assert_eq!(map_region(hi), region);
+            if lo > 0 {
+                assert_eq!(map_region(lo - 1), reference_region(lo - 1));
+            }
+            assert_eq!(
+                map_region(hi.wrapping_add(1)),
+                reference_region(hi.wrapping_add(1))
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// `map_region` agrees with the reference memory map everywhere.
+        #[test]
+        fn map_region_matches_reference(addr: u32) {
+            proptest::prop_assert_eq!(map_region(addr), reference_region(addr));
+        }
+
+        /// Only the low 24 address bits are decoded.
+        #[test]
+        fn upper_address_byte_is_ignored(addr: u32, upper: u8) {
+            let aliased = (addr & 0x00FF_FFFF) | (u32::from(upper) << 24);
+            proptest::prop_assert_eq!(map_region(addr), map_region(aliased));
+        }
+
+        /// Work RAM repeats every 64 KB from 0xE00000.
+        #[test]
+        fn work_ram_mirror_is_every_64k(offset in 0u32..0x1_0000, bank in 0u32..0x20) {
+            proptest::prop_assert_eq!(map_region(0xE0_0000 + bank * 0x1_0000 + offset), BusRegion::WorkRam);
+        }
+    }
 }

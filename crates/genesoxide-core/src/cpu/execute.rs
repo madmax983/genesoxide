@@ -945,8 +945,16 @@ pub fn execute_instruction(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32
 
         // ── Traps / Illegal ──────────────────────────────────────
         Instruction::LineA | Instruction::LineF | Instruction::Illegal => {
-            // Trigger illegal instruction exception (vector 4)
-            exec_exception(cpu, bus, 4);
+            // Illegal instruction (vector 4), line 1010 emulator (vector 10)
+            // or line 1111 emulator (vector 11). These exceptions stack the
+            // address of the offending opcode, not of the next instruction.
+            let vector = match instr {
+                Instruction::LineA => 10,
+                Instruction::LineF => 11,
+                _ => 4,
+            };
+            cpu.pc = cpu.pc.wrapping_sub(2);
+            exec_exception(cpu, bus, vector);
             34
         }
     }
@@ -3140,6 +3148,37 @@ mod tests {
         cpu.pc = 0x1000;
         cpu.ssp = 0xFFFE;
         cpu
+    }
+
+    /// Runs `opcode` as the instruction at 0x0FFE (PC already past it) and
+    /// returns (new PC, stacked PC, cycles).
+    fn run_exception_opcode(opcode: u16) -> (u32, u32, u32) {
+        let mut cpu = make_cpu();
+        let mut bus = TestBus::new();
+        for vector in 0..16u32 {
+            bus.poke_long(vector * 4, 0x2000 + vector * 0x10);
+        }
+        let cycles = execute_instruction(&mut cpu, opcode, &mut bus);
+        let sp = cpu.sp();
+        let stacked = (u32::from(bus.read_word(sp + 2)) << 16) | u32::from(bus.read_word(sp + 4));
+        (cpu.pc, stacked, cycles)
+    }
+
+    #[test]
+    fn illegal_opcode_uses_vector_4_and_stacks_its_address() {
+        // 0x4AFC is the official ILLEGAL instruction.
+        assert_eq!(run_exception_opcode(0x4AFC), (0x2040, 0x0FFE, 34));
+    }
+
+    #[test]
+    fn line_a_uses_vector_10() {
+        // Regression: line 1010 used to take the illegal-instruction vector.
+        assert_eq!(run_exception_opcode(0xA123), (0x20A0, 0x0FFE, 34));
+    }
+
+    #[test]
+    fn line_f_uses_vector_11() {
+        assert_eq!(run_exception_opcode(0xF000), (0x20B0, 0x0FFE, 34));
     }
 
     // ── MOVEQ ────────────────────────────────────────────────────────

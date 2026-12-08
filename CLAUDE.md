@@ -48,10 +48,17 @@ audio is generated, not silent.
 - Snapshot-based save states via serde Serialize/Deserialize
 - Verus specs live in `verus/` (one file per runtime module, mirroring its code)
   and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
-  `verus/z80_arbiter.rs` (Z80 bus arbitration) and `verus/open_bus.rs` (open-bus reads). Bus mapping, 68000 decoder and VDP
-  command parser specs are still aspirational.
-- Proptests: `z80_arbiter` and `open_bus` have property tests of their invariants.
-  Proptests on CPU instruction semantics are still aspirational.
+  `verus/z80_arbiter.rs` (Z80 bus arbitration), `verus/open_bus.rs` (open-bus
+  reads), `verus/bus.rs` (68000 memory map) and `verus/decode.rs` (68000
+  decoder: addressing-mode legality, size fields, fixed opcodes). The VDP
+  command parser spec is still aspirational.
+- Proptests: `z80_arbiter`, `open_bus`, `bus` and `cpu::decode` have property
+  tests of their invariants; the decoder is also checked exhaustively over all
+  65,536 opcodes (`opcode_map_matches_reference_counts`). Proptests on CPU
+  instruction semantics are still aspirational.
+- The 68000 decoder returns `Illegal` for every opcode the real CPU traps,
+  including known instructions with a disallowed addressing mode (see
+  `docs/adr/0003-decoder-addressing-mode-legality.md`).
 
 ## Key Constants
 

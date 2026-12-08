@@ -242,34 +242,168 @@ pub enum Instruction {
     Illegal,
 }
 
-// ── Helpers for extracting fields from opcode ──────────────────────────
+// ── Effective addresses ────────────────────────────────────────────────
 
-/// Decode the standard 6-bit effective address field (mode:3, reg:3).
+/// Decodes a 6-bit effective-address field (mode:3, reg:3).
+///
+/// Returns `None` for mode 7 with register 5-7 (and for out-of-range
+/// inputs): those encodings name no addressing mode, so an opcode that
+/// contains one is illegal.
 #[must_use]
-pub fn decode_ea(mode: u8, reg: u8) -> AddressingMode {
+pub const fn ea_mode(mode: u8, reg: u8) -> Option<AddressingMode> {
+    if reg > 7 {
+        return None;
+    }
     match mode {
-        0 => AddressingMode::DataDirect(reg),
-        1 => AddressingMode::AddrDirect(reg),
-        2 => AddressingMode::AddrIndirect(reg),
-        3 => AddressingMode::AddrPostInc(reg),
-        4 => AddressingMode::AddrPreDec(reg),
-        5 => AddressingMode::AddrDisp(reg),
-        6 => AddressingMode::AddrIndex(reg),
+        0 => Some(AddressingMode::DataDirect(reg)),
+        1 => Some(AddressingMode::AddrDirect(reg)),
+        2 => Some(AddressingMode::AddrIndirect(reg)),
+        3 => Some(AddressingMode::AddrPostInc(reg)),
+        4 => Some(AddressingMode::AddrPreDec(reg)),
+        5 => Some(AddressingMode::AddrDisp(reg)),
+        6 => Some(AddressingMode::AddrIndex(reg)),
         7 => match reg {
-            0 => AddressingMode::AbsShort,
-            1 => AddressingMode::AbsLong,
-            2 => AddressingMode::PcDisp,
-            3 => AddressingMode::PcIndex,
-            4 => AddressingMode::Immediate,
-            _ => AddressingMode::DataDirect(0), // invalid, will be caught elsewhere
+            0 => Some(AddressingMode::AbsShort),
+            1 => Some(AddressingMode::AbsLong),
+            2 => Some(AddressingMode::PcDisp),
+            3 => Some(AddressingMode::PcIndex),
+            4 => Some(AddressingMode::Immediate),
+            _ => None,
         },
-        _ => AddressingMode::DataDirect(0),
+        _ => None,
     }
 }
 
+/// Decodes the standard 6-bit effective address field (mode:3, reg:3).
+///
+/// Total version of [`ea_mode`] for the executor. [`decode`] rejects every
+/// opcode whose EA field is invalid, so an instruction it accepted never
+/// reaches the `DataDirect(0)` fallback.
+#[must_use]
+pub const fn decode_ea(mode: u8, reg: u8) -> AddressingMode {
+    match ea_mode(mode, reg) {
+        Some(m) => m,
+        None => AddressingMode::DataDirect(0),
+    }
+}
+
+/// Addressing-mode categories of the M68000 Programmer's Reference Manual
+/// (section 2.2.1), plus the two MOVEM-specific sets. Each instruction
+/// accepts only the modes in its category; any other mode is illegal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EaClass {
+    /// Every addressing mode.
+    All,
+    /// Every mode except `An`.
+    Data,
+    /// Data modes except `#imm` (static `BTST #n,<ea>`).
+    DataNoImmediate,
+    /// `(An)`, `d16(An)`, `d8(An,Xn)`, absolute, and PC-relative modes.
+    Control,
+    /// Every mode except PC-relative and `#imm`.
+    Alterable,
+    /// Data and alterable.
+    DataAlterable,
+    /// Memory (not `Dn`/`An`) and alterable.
+    MemoryAlterable,
+    /// MOVEM registers to memory: control alterable or `-(An)`.
+    MovemToMemory,
+    /// MOVEM memory to registers: control or `(An)+`.
+    MovemFromMemory,
+}
+
+/// True for data modes (every mode except `An`).
+#[must_use]
+pub const fn is_data_mode(m: AddressingMode) -> bool {
+    !matches!(m, AddressingMode::AddrDirect(_))
+}
+
+/// True for memory modes (every mode except `Dn` and `An`).
+#[must_use]
+pub const fn is_memory_mode(m: AddressingMode) -> bool {
+    !matches!(
+        m,
+        AddressingMode::DataDirect(_) | AddressingMode::AddrDirect(_)
+    )
+}
+
+/// True for control modes (memory modes with no implicit size effect).
+#[must_use]
+pub const fn is_control_mode(m: AddressingMode) -> bool {
+    matches!(
+        m,
+        AddressingMode::AddrIndirect(_)
+            | AddressingMode::AddrDisp(_)
+            | AddressingMode::AddrIndex(_)
+            | AddressingMode::AbsShort
+            | AddressingMode::AbsLong
+            | AddressingMode::PcDisp
+            | AddressingMode::PcIndex
+    )
+}
+
+/// True for alterable modes (every mode except PC-relative and `#imm`).
+#[must_use]
+pub const fn is_alterable_mode(m: AddressingMode) -> bool {
+    !matches!(
+        m,
+        AddressingMode::PcDisp | AddressingMode::PcIndex | AddressingMode::Immediate
+    )
+}
+
+impl EaClass {
+    /// True if the category contains addressing mode `m`.
+    #[must_use]
+    pub const fn allows(self, m: AddressingMode) -> bool {
+        match self {
+            Self::All => true,
+            Self::Data => is_data_mode(m),
+            Self::DataNoImmediate => is_data_mode(m) && !matches!(m, AddressingMode::Immediate),
+            Self::Control => is_control_mode(m),
+            Self::Alterable => is_alterable_mode(m),
+            Self::DataAlterable => is_data_mode(m) && is_alterable_mode(m),
+            Self::MemoryAlterable => is_memory_mode(m) && is_alterable_mode(m),
+            Self::MovemToMemory => {
+                (is_control_mode(m) && is_alterable_mode(m))
+                    || matches!(m, AddressingMode::AddrPreDec(_))
+            }
+            Self::MovemFromMemory => {
+                is_control_mode(m) || matches!(m, AddressingMode::AddrPostInc(_))
+            }
+        }
+    }
+}
+
+/// True if the opcode's source EA field (bits 5-0) is in `class`.
+#[must_use]
+const fn src_in(opcode: u16, class: EaClass) -> bool {
+    match ea_mode(((opcode >> 3) & 7) as u8, (opcode & 7) as u8) {
+        Some(m) => class.allows(m),
+        None => false,
+    }
+}
+
+/// `instr` if the opcode's source EA field is in `class`, else `Illegal`.
+#[must_use]
+const fn if_src_in(opcode: u16, class: EaClass, instr: Instruction) -> Instruction {
+    if src_in(opcode, class) {
+        instr
+    } else {
+        Instruction::Illegal
+    }
+}
+
+/// True if the source EA field is `An` (mode 001).
+#[must_use]
+const fn src_is_addr_reg(opcode: u16) -> bool {
+    ((opcode >> 3) & 7) as u8 == 1
+}
+
+// ── Size fields ────────────────────────────────────────────────────────
+
 /// Decode a 2-bit size field (00=byte, 01=word, 10=long).
 #[must_use]
-pub fn decode_size(bits: u8) -> Option<InstructionSize> {
+pub const fn decode_size(bits: u8) -> Option<InstructionSize> {
     match bits {
         0 => Some(InstructionSize::Byte),
         1 => Some(InstructionSize::Word),
@@ -280,7 +414,7 @@ pub fn decode_size(bits: u8) -> Option<InstructionSize> {
 
 /// Decode a 2-bit size field for MOVE (01=byte, 11=word, 10=long).
 #[must_use]
-fn decode_move_size(bits: u8) -> Option<InstructionSize> {
+const fn decode_move_size(bits: u8) -> Option<InstructionSize> {
     match bits {
         1 => Some(InstructionSize::Byte),
         3 => Some(InstructionSize::Word),
@@ -289,12 +423,28 @@ fn decode_move_size(bits: u8) -> Option<InstructionSize> {
     }
 }
 
+/// Size of a sized operation on a data-alterable operand (`ORI`, `ANDI`,
+/// `SUBI`, `ADDI`, `EORI`, `CMPI`, `NEGX`, `CLR`, `NEG`, `NOT`, `TST`):
+/// the size field in bits 7-6, or `None` if that field is `11` or the
+/// operand is not data alterable.
+#[must_use]
+const fn data_alterable_size(opcode: u16) -> Option<InstructionSize> {
+    match decode_size(((opcode >> 6) & 3) as u8) {
+        Some(size) if src_in(opcode, EaClass::DataAlterable) => Some(size),
+        _ => None,
+    }
+}
+
 // ── Main decoder ───────────────────────────────────────────────────────
 
 /// Decodes a 68000 instruction from its first opcode word.
 ///
-/// Returns the [`Instruction`] variant. Extension words (immediates,
-/// displacements) are not consumed here — they're read during execution.
+/// Returns the [`Instruction`] variant, or [`Instruction::Illegal`] for
+/// every word that is not a 68000 instruction, including a known opcode
+/// with an addressing mode the instruction does not accept (for example
+/// `0x4AFC`, the official `ILLEGAL` instruction, which has the shape of
+/// `TAS #imm`). Extension words (immediates, displacements) are not
+/// consumed here; they're read during execution.
 ///
 /// # Examples
 ///
@@ -307,6 +457,8 @@ fn decode_move_size(bits: u8) -> Option<InstructionSize> {
 /// assert_eq!(decode(0x4E75), Instruction::Rts);
 /// // MOVEQ #0, D0 = 0x7000
 /// assert_eq!(decode(0x7000), Instruction::MoveQ);
+/// // ILLEGAL = 0x4AFC
+/// assert_eq!(decode(0x4AFC), Instruction::Illegal);
 /// ```
 #[must_use]
 pub fn decode(opcode: u16) -> Instruction {
@@ -335,17 +487,24 @@ pub fn decode(opcode: u16) -> Instruction {
     }
 }
 
+/// Bit operation selected by bits 7-6: `BTST`, `BCHG`, `BCLR`, `BSET`.
+/// `BTST` only reads its operand, so it takes `btst_class`; the others
+/// write it back and need a data-alterable operand.
+const fn bit_op(opcode: u16, btst_class: EaClass) -> Instruction {
+    match (opcode >> 6) & 3 {
+        0 => if_src_in(opcode, btst_class, Instruction::BTst),
+        1 => if_src_in(opcode, EaClass::DataAlterable, Instruction::BChg),
+        2 => if_src_in(opcode, EaClass::DataAlterable, Instruction::BClr),
+        _ => if_src_in(opcode, EaClass::DataAlterable, Instruction::BSet),
+    }
+}
+
 /// Group 0 (0000): Bit manipulation / MOVEP / Immediate operations.
 fn decode_group0(opcode: u16) -> Instruction {
-    let hi_reg = ((opcode >> 9) & 7) as u8;
-
     // If bit 8 is set, this is a dynamic bit operation or MOVEP
     if opcode & 0x0100 != 0 {
-        let mode = ((opcode >> 3) & 7) as u8;
-        let _ea_reg = (opcode & 7) as u8;
-
         // MOVEP: mode == 001 (address register direct)
-        if mode == 1 {
+        if src_is_addr_reg(opcode) {
             let size = if opcode & 0x0040 != 0 {
                 InstructionSize::Long
             } else {
@@ -353,124 +512,87 @@ fn decode_group0(opcode: u16) -> Instruction {
             };
             return Instruction::MoveP(size);
         }
-
-        // Dynamic bit operations (bit number in register)
-        return match (opcode >> 6) & 3 {
-            0 => Instruction::BTst,
-            1 => Instruction::BChg,
-            2 => Instruction::BClr,
-            3 => Instruction::BSet,
-            _ => Instruction::Illegal,
-        };
+        // Dynamic bit operations (bit number in a data register). BTST Dn
+        // may test an immediate operand.
+        return bit_op(opcode, EaClass::Data);
     }
 
     // Bit 8 is clear: immediate operations or static bit operations
-    match hi_reg {
-        0 => {
-            // ORI
-            let _mode = ((opcode >> 3) & 7) as u8;
-            let _ea_reg = (opcode & 7) as u8;
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            // ORI to CCR: 0000 0000 0011 1100
-            if opcode == 0x003C {
-                return Instruction::OriCcr;
-            }
-            // ORI to SR: 0000 0000 0111 1100
-            if opcode == 0x007C {
-                return Instruction::OriSr;
-            }
-            match decode_size(size_bits) {
+    match (opcode >> 9) & 7 {
+        0 => match opcode {
+            0x003C => Instruction::OriCcr,
+            0x007C => Instruction::OriSr,
+            _ => match data_alterable_size(opcode) {
                 Some(size) => Instruction::OrI(size),
                 None => Instruction::Illegal,
-            }
-        }
-        1 => {
-            // ANDI
-            if opcode == 0x023C {
-                return Instruction::AndiCcr;
-            }
-            if opcode == 0x027C {
-                return Instruction::AndiSr;
-            }
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            match decode_size(size_bits) {
+            },
+        },
+        1 => match opcode {
+            0x023C => Instruction::AndiCcr,
+            0x027C => Instruction::AndiSr,
+            _ => match data_alterable_size(opcode) {
                 Some(size) => Instruction::AndI(size),
                 None => Instruction::Illegal,
-            }
-        }
-        2 => {
-            // SUBI
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            match decode_size(size_bits) {
-                Some(size) => Instruction::SubI(size),
-                None => Instruction::Illegal,
-            }
-        }
-        3 => {
-            // ADDI
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            match decode_size(size_bits) {
-                Some(size) => Instruction::AddI(size),
-                None => Instruction::Illegal,
-            }
-        }
-        4 => {
-            // Static bit operations (bit number is immediate)
-            match (opcode >> 6) & 3 {
-                0 => Instruction::BTst,
-                1 => Instruction::BChg,
-                2 => Instruction::BClr,
-                3 => Instruction::BSet,
-                _ => Instruction::Illegal,
-            }
-        }
-        5 => {
-            // EORI
-            if opcode == 0x0A3C {
-                return Instruction::EoriCcr;
-            }
-            if opcode == 0x0A7C {
-                return Instruction::EoriSr;
-            }
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            match decode_size(size_bits) {
+            },
+        },
+        2 => match data_alterable_size(opcode) {
+            Some(size) => Instruction::SubI(size),
+            None => Instruction::Illegal,
+        },
+        3 => match data_alterable_size(opcode) {
+            Some(size) => Instruction::AddI(size),
+            None => Instruction::Illegal,
+        },
+        // Static bit operations (bit number is immediate)
+        4 => bit_op(opcode, EaClass::DataNoImmediate),
+        5 => match opcode {
+            0x0A3C => Instruction::EoriCcr,
+            0x0A7C => Instruction::EoriSr,
+            _ => match data_alterable_size(opcode) {
                 Some(size) => Instruction::EorI(size),
                 None => Instruction::Illegal,
-            }
-        }
-        6 => {
-            // CMPI
-            let size_bits = ((opcode >> 6) & 3) as u8;
-            match decode_size(size_bits) {
-                Some(size) => Instruction::CmpI(size),
-                None => Instruction::Illegal,
-            }
-        }
+            },
+        },
+        6 => match data_alterable_size(opcode) {
+            Some(size) => Instruction::CmpI(size),
+            None => Instruction::Illegal,
+        },
         _ => Instruction::Illegal,
     }
 }
 
 /// Groups 1-3 (0001, 0010, 0011): MOVE / MOVEA.
 fn decode_move(opcode: u16) -> Instruction {
-    let size_bits = ((opcode >> 12) & 3) as u8;
-    let size = match decode_move_size(size_bits) {
+    let size = match decode_move_size(((opcode >> 12) & 3) as u8) {
         Some(s) => s,
         None => return Instruction::Illegal,
     };
-
-    // Destination mode is bits 8-6
-    let dst_mode = ((opcode >> 6) & 7) as u8;
-
-    // MOVEA: destination mode == 001 (address register direct)
-    // Only valid for word and long
-    if dst_mode == 1 {
-        match size {
-            InstructionSize::Byte => return Instruction::Illegal,
-            _ => return Instruction::MoveA(size),
-        }
+    // A byte cannot be read from an address register.
+    let src_class = match size {
+        InstructionSize::Byte => EaClass::Data,
+        _ => EaClass::All,
+    };
+    if !src_in(opcode, src_class) {
+        return Instruction::Illegal;
     }
 
-    Instruction::Move(size)
+    // Destination is mode bits 8-6, register bits 11-9.
+    let dst_mode = ((opcode >> 6) & 7) as u8;
+    let dst_reg = ((opcode >> 9) & 7) as u8;
+
+    // MOVEA: destination mode == 001 (address register direct). Word and
+    // long only.
+    if dst_mode == 1 {
+        return match size {
+            InstructionSize::Byte => Instruction::Illegal,
+            _ => Instruction::MoveA(size),
+        };
+    }
+
+    match ea_mode(dst_mode, dst_reg) {
+        Some(dst) if EaClass::DataAlterable.allows(dst) => Instruction::Move(size),
+        _ => Instruction::Illegal,
+    }
 }
 
 /// Group 4 (0100): Miscellaneous.
@@ -487,10 +609,7 @@ fn decode_group4(opcode: u16) -> Instruction {
         _ => {}
     }
 
-    let _bits_11_8 = (opcode >> 8) & 0xF;
     let bits_7_6 = (opcode >> 6) & 3;
-    let ea_mode = ((opcode >> 3) & 7) as u8;
-    let _ea_reg = (opcode & 7) as u8;
 
     // TRAP: 0100 1110 0100 vvvv
     if opcode & 0xFFF0 == 0x4E40 {
@@ -517,9 +636,9 @@ fn decode_group4(opcode: u16) -> Instruction {
         return Instruction::Swap;
     }
 
-    // PEA: 0100 1000 01mm mrrr (mode != 000)
-    if opcode & 0xFFC0 == 0x4840 && ea_mode != 0 {
-        return Instruction::Pea;
+    // PEA: 0100 1000 01mm mrrr (mode != 000, which is SWAP)
+    if opcode & 0xFFC0 == 0x4840 {
+        return if_src_in(opcode, EaClass::Control, Instruction::Pea);
     }
 
     // EXT.W: 0100 1000 1000 0rrr
@@ -532,50 +651,54 @@ fn decode_group4(opcode: u16) -> Instruction {
         return Instruction::Ext(InstructionSize::Long);
     }
 
-    // MOVEM: 0100 1d00 1smm mrrr
+    // MOVEM: 0100 1d00 1smm mrrr (d = 0: registers to memory)
     if opcode & 0xFB80 == 0x4880 {
         let size = if opcode & 0x0040 != 0 {
             InstructionSize::Long
         } else {
             InstructionSize::Word
         };
-        return Instruction::Movem(size);
+        let class = if opcode & 0x0400 == 0 {
+            EaClass::MovemToMemory
+        } else {
+            EaClass::MovemFromMemory
+        };
+        return if_src_in(opcode, class, Instruction::Movem(size));
     }
 
     // LEA: 0100 rrr1 11mm mrrr
     if opcode & 0xF1C0 == 0x41C0 {
-        return Instruction::Lea;
+        return if_src_in(opcode, EaClass::Control, Instruction::Lea);
     }
 
     // JSR: 0100 1110 10mm mrrr
     if opcode & 0xFFC0 == 0x4E80 {
-        return Instruction::Jsr;
+        return if_src_in(opcode, EaClass::Control, Instruction::Jsr);
     }
 
     // JMP: 0100 1110 11mm mrrr
     if opcode & 0xFFC0 == 0x4EC0 {
-        return Instruction::Jmp;
+        return if_src_in(opcode, EaClass::Control, Instruction::Jmp);
     }
 
     // MOVE from SR: 0100 0000 11mm mrrr
     if opcode & 0xFFC0 == 0x40C0 {
-        return Instruction::MoveFromSr;
+        return if_src_in(opcode, EaClass::DataAlterable, Instruction::MoveFromSr);
     }
 
     // MOVE to CCR: 0100 0100 11mm mrrr
     if opcode & 0xFFC0 == 0x44C0 {
-        return Instruction::MoveToCcr;
+        return if_src_in(opcode, EaClass::Data, Instruction::MoveToCcr);
     }
 
     // MOVE to SR: 0100 0110 11mm mrrr
     if opcode & 0xFFC0 == 0x46C0 {
-        return Instruction::MoveToSr;
+        return if_src_in(opcode, EaClass::Data, Instruction::MoveToSr);
     }
 
     // NEG: 0100 0100 ssmm mrrr
     if opcode & 0xFF00 == 0x4400 && bits_7_6 != 3 {
-        let size_bits = ((opcode >> 6) & 3) as u8;
-        return match decode_size(size_bits) {
+        return match data_alterable_size(opcode) {
             Some(size) => Instruction::Neg(size),
             None => Instruction::Illegal,
         };
@@ -583,8 +706,7 @@ fn decode_group4(opcode: u16) -> Instruction {
 
     // NEGX: 0100 0000 ssmm mrrr
     if opcode & 0xFF00 == 0x4000 && bits_7_6 != 3 {
-        let size_bits = ((opcode >> 6) & 3) as u8;
-        return match decode_size(size_bits) {
+        return match data_alterable_size(opcode) {
             Some(size) => Instruction::NegX(size),
             None => Instruction::Illegal,
         };
@@ -592,8 +714,7 @@ fn decode_group4(opcode: u16) -> Instruction {
 
     // CLR: 0100 0010 ssmm mrrr
     if opcode & 0xFF00 == 0x4200 && bits_7_6 != 3 {
-        let size_bits = ((opcode >> 6) & 3) as u8;
-        return match decode_size(size_bits) {
+        return match data_alterable_size(opcode) {
             Some(size) => Instruction::Clr(size),
             None => Instruction::Illegal,
         };
@@ -601,22 +722,20 @@ fn decode_group4(opcode: u16) -> Instruction {
 
     // NOT: 0100 0110 ssmm mrrr
     if opcode & 0xFF00 == 0x4600 && bits_7_6 != 3 {
-        let size_bits = ((opcode >> 6) & 3) as u8;
-        return match decode_size(size_bits) {
+        return match data_alterable_size(opcode) {
             Some(size) => Instruction::Not(size),
             None => Instruction::Illegal,
         };
     }
 
-    // TAS: 0100 1010 11mm mrrr
+    // TAS: 0100 1010 11mm mrrr. TAS #imm (0x4AFC) is the ILLEGAL opcode.
     if opcode & 0xFFC0 == 0x4AC0 {
-        return Instruction::Tas;
+        return if_src_in(opcode, EaClass::DataAlterable, Instruction::Tas);
     }
 
     // TST: 0100 1010 ssmm mrrr
     if opcode & 0xFF00 == 0x4A00 {
-        let size_bits = ((opcode >> 6) & 3) as u8;
-        return match decode_size(size_bits) {
+        return match data_alterable_size(opcode) {
             Some(size) => Instruction::Tst(size),
             None => Instruction::Illegal,
         };
@@ -624,12 +743,12 @@ fn decode_group4(opcode: u16) -> Instruction {
 
     // NBCD: 0100 1000 00mm mrrr
     if opcode & 0xFFC0 == 0x4800 {
-        return Instruction::Nbcd;
+        return if_src_in(opcode, EaClass::DataAlterable, Instruction::Nbcd);
     }
 
     // CHK: 0100 rrr1 10mm mrrr
     if opcode & 0xF1C0 == 0x4180 {
-        return Instruction::Chk;
+        return if_src_in(opcode, EaClass::Data, Instruction::Chk);
     }
 
     Instruction::Illegal
@@ -641,227 +760,307 @@ fn decode_group5(opcode: u16) -> Instruction {
 
     // Scc / DBcc: size field = 11
     if size_bits == 3 {
-        let ea_mode = ((opcode >> 3) & 7) as u8;
-        let _ea_reg = (opcode & 7) as u8;
         // DBcc: mode = 001 (data register, but encoded specially)
-        if ea_mode == 1 {
+        if src_is_addr_reg(opcode) {
             return Instruction::DBcc;
         }
-        return Instruction::Scc;
+        return if_src_in(opcode, EaClass::DataAlterable, Instruction::Scc);
     }
 
     let size = match decode_size(size_bits) {
         Some(s) => s,
         None => return Instruction::Illegal,
     };
+    // ADDQ/SUBQ to an address register is word or long only.
+    if matches!(size, InstructionSize::Byte) && src_is_addr_reg(opcode) {
+        return Instruction::Illegal;
+    }
 
     // Bit 8: 0 = ADDQ, 1 = SUBQ
-    if opcode & 0x0100 == 0 {
+    let instr = if opcode & 0x0100 == 0 {
         Instruction::AddQ(size)
     } else {
         Instruction::SubQ(size)
-    }
+    };
+    if_src_in(opcode, EaClass::Alterable, instr)
 }
 
 /// Group 6 (0110): Bcc / BRA / BSR.
 fn decode_group6(opcode: u16) -> Instruction {
-    let condition = ((opcode >> 8) & 0xF) as u8;
-    match condition {
-        0 => Instruction::Bcc, // BRA (condition = 0000 = True)
-        1 => Instruction::Bsr, // BSR (condition = 0001)
-        _ => Instruction::Bcc, // All other Bcc
+    // Condition 0001 is BSR; every other condition (0000 = BRA) is Bcc.
+    if (opcode >> 8) & 0xF == 1 {
+        Instruction::Bsr
+    } else {
+        Instruction::Bcc
     }
+}
+
+/// `<ea>,Dn` form of ADD/SUB/CMP: any source, but a byte cannot be read
+/// from an address register.
+const fn ea_to_dn(opcode: u16, size: InstructionSize, instr: Instruction) -> Instruction {
+    let class = match size {
+        InstructionSize::Byte => EaClass::Data,
+        _ => EaClass::All,
+    };
+    if_src_in(opcode, class, instr)
 }
 
 /// Group 8 (1000): OR / DIVU / DIVS / SBCD.
 fn decode_group8(opcode: u16) -> Instruction {
-    let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
-    match opmode {
+    match (opcode >> 6) & 7 {
         // OR <ea>, Dn (byte/word/long)
-        0 => Instruction::Or(InstructionSize::Byte),
-        1 => Instruction::Or(InstructionSize::Word),
-        2 => Instruction::Or(InstructionSize::Long),
+        0 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::Or(InstructionSize::Byte),
+        ),
+        1 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::Or(InstructionSize::Word),
+        ),
+        2 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::Or(InstructionSize::Long),
+        ),
         // DIVU: 1000 rrr0 11mm mrrr
-        3 => Instruction::DivU,
+        3 => if_src_in(opcode, EaClass::Data, Instruction::DivU),
         // OR Dn, <ea> / SBCD
         4 => {
             if ea_mode == 0 || ea_mode == 1 {
                 // SBCD: 1000 rrr1 0000 mrrr (m=0: Dy,Dx  m=1: -(Ay),-(Ax))
                 Instruction::Sbcd
             } else {
-                Instruction::Or(InstructionSize::Byte)
+                if_src_in(
+                    opcode,
+                    EaClass::MemoryAlterable,
+                    Instruction::Or(InstructionSize::Byte),
+                )
             }
         }
-        5 => Instruction::Or(InstructionSize::Word),
-        6 => Instruction::Or(InstructionSize::Long),
+        5 => if_src_in(
+            opcode,
+            EaClass::MemoryAlterable,
+            Instruction::Or(InstructionSize::Word),
+        ),
+        6 => if_src_in(
+            opcode,
+            EaClass::MemoryAlterable,
+            Instruction::Or(InstructionSize::Long),
+        ),
         // DIVS: 1000 rrr1 11mm mrrr
-        7 => Instruction::DivS,
-        _ => Instruction::Illegal,
+        _ => if_src_in(opcode, EaClass::Data, Instruction::DivS),
     }
 }
 
 /// Group 9 (1001): SUB / SUBA / SUBX.
 fn decode_group9(opcode: u16) -> Instruction {
-    let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
-
-    match opmode {
+    match (opcode >> 6) & 7 {
         // SUB <ea>, Dn
-        0 => Instruction::Sub(InstructionSize::Byte),
-        1 => Instruction::Sub(InstructionSize::Word),
-        2 => Instruction::Sub(InstructionSize::Long),
-        // SUBA.W
-        3 => Instruction::SubA(InstructionSize::Word),
+        0 => ea_to_dn(
+            opcode,
+            InstructionSize::Byte,
+            Instruction::Sub(InstructionSize::Byte),
+        ),
+        1 => ea_to_dn(
+            opcode,
+            InstructionSize::Word,
+            Instruction::Sub(InstructionSize::Word),
+        ),
+        2 => ea_to_dn(
+            opcode,
+            InstructionSize::Long,
+            Instruction::Sub(InstructionSize::Long),
+        ),
+        // SUBA.W / SUBA.L <ea>, An
+        3 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::SubA(InstructionSize::Word),
+        ),
+        7 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::SubA(InstructionSize::Long),
+        ),
         // SUB Dn, <ea> / SUBX
-        4 => {
+        opmode => {
+            let size = match opmode {
+                4 => InstructionSize::Byte,
+                5 => InstructionSize::Word,
+                _ => InstructionSize::Long,
+            };
             if ea_mode == 0 || ea_mode == 1 {
-                Instruction::SubX(InstructionSize::Byte)
+                Instruction::SubX(size)
             } else {
-                Instruction::Sub(InstructionSize::Byte)
+                if_src_in(opcode, EaClass::MemoryAlterable, Instruction::Sub(size))
             }
         }
-        5 => {
-            if ea_mode == 0 || ea_mode == 1 {
-                Instruction::SubX(InstructionSize::Word)
-            } else {
-                Instruction::Sub(InstructionSize::Word)
-            }
-        }
-        6 => {
-            if ea_mode == 0 || ea_mode == 1 {
-                Instruction::SubX(InstructionSize::Long)
-            } else {
-                Instruction::Sub(InstructionSize::Long)
-            }
-        }
-        // SUBA.L
-        7 => Instruction::SubA(InstructionSize::Long),
-        _ => Instruction::Illegal,
     }
 }
 
 /// Group B (1011): CMP / CMPA / EOR / CMPM.
 fn decode_group_b(opcode: u16) -> Instruction {
-    let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
+    let opmode = (opcode >> 6) & 7;
 
     match opmode {
         // CMP <ea>, Dn
-        0 => Instruction::Cmp(InstructionSize::Byte),
-        1 => Instruction::Cmp(InstructionSize::Word),
-        2 => Instruction::Cmp(InstructionSize::Long),
-        // CMPA.W
-        3 => Instruction::CmpA(InstructionSize::Word),
+        0 => ea_to_dn(
+            opcode,
+            InstructionSize::Byte,
+            Instruction::Cmp(InstructionSize::Byte),
+        ),
+        1 => ea_to_dn(
+            opcode,
+            InstructionSize::Word,
+            Instruction::Cmp(InstructionSize::Word),
+        ),
+        2 => ea_to_dn(
+            opcode,
+            InstructionSize::Long,
+            Instruction::Cmp(InstructionSize::Long),
+        ),
+        // CMPA.W / CMPA.L
+        3 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::CmpA(InstructionSize::Word),
+        ),
+        7 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::CmpA(InstructionSize::Long),
+        ),
         // EOR Dn, <ea> / CMPM
-        4 => {
+        _ => {
+            let size = match opmode {
+                4 => InstructionSize::Byte,
+                5 => InstructionSize::Word,
+                _ => InstructionSize::Long,
+            };
             if ea_mode == 1 {
-                Instruction::CmpM(InstructionSize::Byte)
+                Instruction::CmpM(size)
             } else {
-                Instruction::Eor(InstructionSize::Byte)
+                if_src_in(opcode, EaClass::DataAlterable, Instruction::Eor(size))
             }
         }
-        5 => {
-            if ea_mode == 1 {
-                Instruction::CmpM(InstructionSize::Word)
-            } else {
-                Instruction::Eor(InstructionSize::Word)
-            }
-        }
-        6 => {
-            if ea_mode == 1 {
-                Instruction::CmpM(InstructionSize::Long)
-            } else {
-                Instruction::Eor(InstructionSize::Long)
-            }
-        }
-        // CMPA.L
-        7 => Instruction::CmpA(InstructionSize::Long),
-        _ => Instruction::Illegal,
     }
 }
 
 /// Group C (1100): AND / MULU / MULS / EXG / ABCD.
 fn decode_group_c(opcode: u16) -> Instruction {
-    let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
-    match opmode {
+    match (opcode >> 6) & 7 {
         // AND <ea>, Dn
-        0 => Instruction::And(InstructionSize::Byte),
-        1 => Instruction::And(InstructionSize::Word),
-        2 => Instruction::And(InstructionSize::Long),
+        0 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::And(InstructionSize::Byte),
+        ),
+        1 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::And(InstructionSize::Word),
+        ),
+        2 => if_src_in(
+            opcode,
+            EaClass::Data,
+            Instruction::And(InstructionSize::Long),
+        ),
         // MULU
-        3 => Instruction::MulU,
-        // AND Dn, <ea> / ABCD / EXG
+        3 => if_src_in(opcode, EaClass::Data, Instruction::MulU),
+        // AND Dn, <ea> / ABCD
         4 => {
             if ea_mode == 0 || ea_mode == 1 {
                 // ABCD: 1100 rrr1 0000 mrrr (m=0: Dy,Dx  m=1: -(Ay),-(Ax))
                 Instruction::Abcd
             } else {
-                Instruction::And(InstructionSize::Byte)
+                if_src_in(
+                    opcode,
+                    EaClass::MemoryAlterable,
+                    Instruction::And(InstructionSize::Byte),
+                )
             }
         }
+        // AND Dn, <ea> / EXG Dx,Dy / EXG Ax,Ay
         5 => {
             if ea_mode == 0 || ea_mode == 1 {
-                // EXG
                 Instruction::Exg
             } else {
-                Instruction::And(InstructionSize::Word)
+                if_src_in(
+                    opcode,
+                    EaClass::MemoryAlterable,
+                    Instruction::And(InstructionSize::Word),
+                )
             }
         }
+        // AND Dn, <ea> / EXG Dx,Ay
         6 => {
             if ea_mode == 1 {
-                // EXG Dn, An
                 Instruction::Exg
             } else {
-                Instruction::And(InstructionSize::Long)
+                if_src_in(
+                    opcode,
+                    EaClass::MemoryAlterable,
+                    Instruction::And(InstructionSize::Long),
+                )
             }
         }
         // MULS
-        7 => Instruction::MulS,
-        _ => Instruction::Illegal,
+        _ => if_src_in(opcode, EaClass::Data, Instruction::MulS),
     }
 }
 
 /// Group D (1101): ADD / ADDA / ADDX.
 fn decode_group_d(opcode: u16) -> Instruction {
-    let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
-
-    match opmode {
+    match (opcode >> 6) & 7 {
         // ADD <ea>, Dn
-        0 => Instruction::Add(InstructionSize::Byte),
-        1 => Instruction::Add(InstructionSize::Word),
-        2 => Instruction::Add(InstructionSize::Long),
-        // ADDA.W
-        3 => Instruction::AddA(InstructionSize::Word),
+        0 => ea_to_dn(
+            opcode,
+            InstructionSize::Byte,
+            Instruction::Add(InstructionSize::Byte),
+        ),
+        1 => ea_to_dn(
+            opcode,
+            InstructionSize::Word,
+            Instruction::Add(InstructionSize::Word),
+        ),
+        2 => ea_to_dn(
+            opcode,
+            InstructionSize::Long,
+            Instruction::Add(InstructionSize::Long),
+        ),
+        // ADDA.W / ADDA.L <ea>, An
+        3 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::AddA(InstructionSize::Word),
+        ),
+        7 => if_src_in(
+            opcode,
+            EaClass::All,
+            Instruction::AddA(InstructionSize::Long),
+        ),
         // ADD Dn, <ea> / ADDX
-        4 => {
+        opmode => {
+            let size = match opmode {
+                4 => InstructionSize::Byte,
+                5 => InstructionSize::Word,
+                _ => InstructionSize::Long,
+            };
             if ea_mode == 0 || ea_mode == 1 {
-                Instruction::AddX(InstructionSize::Byte)
+                Instruction::AddX(size)
             } else {
-                Instruction::Add(InstructionSize::Byte)
+                if_src_in(opcode, EaClass::MemoryAlterable, Instruction::Add(size))
             }
         }
-        5 => {
-            if ea_mode == 0 || ea_mode == 1 {
-                Instruction::AddX(InstructionSize::Word)
-            } else {
-                Instruction::Add(InstructionSize::Word)
-            }
-        }
-        6 => {
-            if ea_mode == 0 || ea_mode == 1 {
-                Instruction::AddX(InstructionSize::Long)
-            } else {
-                Instruction::Add(InstructionSize::Long)
-            }
-        }
-        // ADDA.L
-        7 => Instruction::AddA(InstructionSize::Long),
-        _ => Instruction::Illegal,
     }
 }
 
@@ -869,9 +1068,13 @@ fn decode_group_d(opcode: u16) -> Instruction {
 fn decode_group_e(opcode: u16) -> Instruction {
     let size_bits = ((opcode >> 6) & 3) as u8;
 
-    // Memory shifts: size == 11, single word ea
+    // Memory shifts: size == 11, one-bit shift of a memory word. Bit 11 must
+    // be 0 (the 68000 has no bit-field instructions).
     if size_bits == 3 {
-        return Instruction::ShiftMem;
+        if opcode & 0x0800 != 0 {
+            return Instruction::Illegal;
+        }
+        return if_src_in(opcode, EaClass::MemoryAlterable, Instruction::ShiftMem);
     }
 
     let size = match decode_size(size_bits) {
@@ -880,13 +1083,11 @@ fn decode_group_e(opcode: u16) -> Instruction {
     };
 
     // Register shifts: type is bits 4-3
-    let shift_type = ((opcode >> 3) & 3) as u8;
-    match shift_type {
+    match (opcode >> 3) & 3 {
         0 => Instruction::Asd(size),
         1 => Instruction::Lsd(size),
         2 => Instruction::Roxd(size),
-        3 => Instruction::Rod(size),
-        _ => Instruction::Illegal,
+        _ => Instruction::Rod(size),
     }
 }
 
@@ -1209,6 +1410,334 @@ mod tests {
     fn all_opcodes_decode_without_panic() {
         for opcode in 0u16..=0xFFFF {
             let _ = decode(opcode);
+        }
+    }
+
+    // === Exhaustive opcode-map checks ===
+
+    /// Number of opcodes that decode to each instruction, over all 65,536
+    /// words. Cross-checked opcode by opcode against the 68000 table of
+    /// Genesis Plus GX's Musashi core: the two agree on which words are
+    /// legal, on the instruction, and on its size for every opcode.
+    const OPCODE_COUNTS: &[(&str, usize)] = &[
+        ("Abcd", 128),
+        ("Add(Byte)", 760),
+        ("Add(Long)", 824),
+        ("Add(Word)", 824),
+        ("AddA(Long)", 488),
+        ("AddA(Word)", 488),
+        ("AddI(Byte)", 50),
+        ("AddI(Long)", 50),
+        ("AddI(Word)", 50),
+        ("AddQ(Byte)", 400),
+        ("AddQ(Long)", 464),
+        ("AddQ(Word)", 464),
+        ("AddX(Byte)", 128),
+        ("AddX(Long)", 128),
+        ("AddX(Word)", 128),
+        ("And(Byte)", 760),
+        ("And(Long)", 760),
+        ("And(Word)", 760),
+        ("AndI(Byte)", 50),
+        ("AndI(Long)", 50),
+        ("AndI(Word)", 50),
+        ("AndiCcr", 1),
+        ("AndiSr", 1),
+        ("Asd(Byte)", 256),
+        ("Asd(Long)", 256),
+        ("Asd(Word)", 256),
+        ("BChg", 450),
+        ("BClr", 450),
+        ("BSet", 450),
+        ("BTst", 476),
+        ("Bcc", 3840),
+        ("Bsr", 256),
+        ("Chk", 424),
+        ("Clr(Byte)", 50),
+        ("Clr(Long)", 50),
+        ("Clr(Word)", 50),
+        ("Cmp(Byte)", 424),
+        ("Cmp(Long)", 488),
+        ("Cmp(Word)", 488),
+        ("CmpA(Long)", 488),
+        ("CmpA(Word)", 488),
+        ("CmpI(Byte)", 50),
+        ("CmpI(Long)", 50),
+        ("CmpI(Word)", 50),
+        ("CmpM(Byte)", 64),
+        ("CmpM(Long)", 64),
+        ("CmpM(Word)", 64),
+        ("DBcc", 128),
+        ("DivS", 424),
+        ("DivU", 424),
+        ("Eor(Byte)", 400),
+        ("Eor(Long)", 400),
+        ("Eor(Word)", 400),
+        ("EorI(Byte)", 50),
+        ("EorI(Long)", 50),
+        ("EorI(Word)", 50),
+        ("EoriCcr", 1),
+        ("EoriSr", 1),
+        ("Exg", 192),
+        ("Ext(Long)", 8),
+        ("Ext(Word)", 8),
+        ("Illegal", 11529),
+        ("Jmp", 28),
+        ("Jsr", 28),
+        ("Lea", 224),
+        ("LineA", 4096),
+        ("LineF", 4096),
+        ("Link", 8),
+        ("Lsd(Byte)", 256),
+        ("Lsd(Long)", 256),
+        ("Lsd(Word)", 256),
+        ("Move(Byte)", 2650),
+        ("Move(Long)", 3050),
+        ("Move(Word)", 3050),
+        ("MoveA(Long)", 488),
+        ("MoveA(Word)", 488),
+        ("MoveFromSr", 50),
+        ("MoveP(Long)", 128),
+        ("MoveP(Word)", 128),
+        ("MoveQ", 2048),
+        ("MoveToCcr", 53),
+        ("MoveToSr", 53),
+        ("MoveUsp", 16),
+        ("Movem(Long)", 70),
+        ("Movem(Word)", 70),
+        ("MulS", 424),
+        ("MulU", 424),
+        ("Nbcd", 50),
+        ("Neg(Byte)", 50),
+        ("Neg(Long)", 50),
+        ("Neg(Word)", 50),
+        ("NegX(Byte)", 50),
+        ("NegX(Long)", 50),
+        ("NegX(Word)", 50),
+        ("Nop", 1),
+        ("Not(Byte)", 50),
+        ("Not(Long)", 50),
+        ("Not(Word)", 50),
+        ("Or(Byte)", 760),
+        ("Or(Long)", 760),
+        ("Or(Word)", 760),
+        ("OrI(Byte)", 50),
+        ("OrI(Long)", 50),
+        ("OrI(Word)", 50),
+        ("OriCcr", 1),
+        ("OriSr", 1),
+        ("Pea", 28),
+        ("ResetInstr", 1),
+        ("Rod(Byte)", 256),
+        ("Rod(Long)", 256),
+        ("Rod(Word)", 256),
+        ("Roxd(Byte)", 256),
+        ("Roxd(Long)", 256),
+        ("Roxd(Word)", 256),
+        ("Rte", 1),
+        ("Rtr", 1),
+        ("Rts", 1),
+        ("Sbcd", 128),
+        ("Scc", 800),
+        ("ShiftMem", 336),
+        ("Stop", 1),
+        ("Sub(Byte)", 760),
+        ("Sub(Long)", 824),
+        ("Sub(Word)", 824),
+        ("SubA(Long)", 488),
+        ("SubA(Word)", 488),
+        ("SubI(Byte)", 50),
+        ("SubI(Long)", 50),
+        ("SubI(Word)", 50),
+        ("SubQ(Byte)", 400),
+        ("SubQ(Long)", 464),
+        ("SubQ(Word)", 464),
+        ("SubX(Byte)", 128),
+        ("SubX(Long)", 128),
+        ("SubX(Word)", 128),
+        ("Swap", 8),
+        ("Tas", 50),
+        ("Trap", 16),
+        ("TrapV", 1),
+        ("Tst(Byte)", 50),
+        ("Tst(Long)", 50),
+        ("Tst(Word)", 50),
+        ("Unlk", 8),
+    ];
+
+    #[test]
+    fn opcode_map_matches_reference_counts() {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for opcode in 0u16..=0xFFFF {
+            *counts.entry(format!("{:?}", decode(opcode))).or_default() += 1;
+        }
+        let expected: std::collections::BTreeMap<String, usize> = OPCODE_COUNTS
+            .iter()
+            .map(|&(name, n)| (name.to_string(), n))
+            .collect();
+        assert_eq!(counts, expected);
+    }
+
+    /// Every accepted opcode's source EA field names a real addressing mode
+    /// wherever the instruction has one, so the executor's `decode_ea`
+    /// fallback is unreachable.
+    #[test]
+    fn accepted_opcodes_have_valid_ea_fields() {
+        for opcode in 0u16..=0xFFFF {
+            let instr = decode(opcode);
+            let has_src_ea = matches!(
+                instr,
+                Instruction::Move(_)
+                    | Instruction::MoveA(_)
+                    | Instruction::Lea
+                    | Instruction::Pea
+                    | Instruction::Jmp
+                    | Instruction::Jsr
+                    | Instruction::Tst(_)
+                    | Instruction::Tas
+                    | Instruction::Clr(_)
+                    | Instruction::Neg(_)
+                    | Instruction::NegX(_)
+                    | Instruction::Not(_)
+                    | Instruction::Nbcd
+                    | Instruction::Chk
+                    | Instruction::MulU
+                    | Instruction::MulS
+                    | Instruction::DivU
+                    | Instruction::DivS
+                    | Instruction::Scc
+                    | Instruction::ShiftMem
+                    | Instruction::Movem(_)
+                    | Instruction::MoveToSr
+                    | Instruction::MoveFromSr
+                    | Instruction::MoveToCcr
+                    | Instruction::OrI(_)
+                    | Instruction::AndI(_)
+                    | Instruction::SubI(_)
+                    | Instruction::AddI(_)
+                    | Instruction::EorI(_)
+                    | Instruction::CmpI(_)
+            );
+            if has_src_ea {
+                let mode = ((opcode >> 3) & 7) as u8;
+                let reg = (opcode & 7) as u8;
+                assert!(ea_mode(mode, reg).is_some(), "{opcode:#06X} {instr:?}");
+            }
+            if let Instruction::Move(_) = instr {
+                let mode = ((opcode >> 6) & 7) as u8;
+                let reg = ((opcode >> 9) & 7) as u8;
+                let dst = ea_mode(mode, reg);
+                assert!(
+                    dst.is_some_and(|m| EaClass::DataAlterable.allows(m)),
+                    "{opcode:#06X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_a_and_line_f_are_exactly_their_nibbles() {
+        for opcode in 0u16..=0xFFFF {
+            assert_eq!(decode(opcode) == Instruction::LineA, opcode >> 12 == 0xA);
+            assert_eq!(decode(opcode) == Instruction::LineF, opcode >> 12 == 0xF);
+        }
+    }
+
+    #[test]
+    fn byte_operations_never_touch_address_registers() {
+        for opcode in 0u16..=0xFFFF {
+            let byte_sized = matches!(
+                decode(opcode),
+                Instruction::Move(InstructionSize::Byte)
+                    | Instruction::AddQ(InstructionSize::Byte)
+                    | Instruction::SubQ(InstructionSize::Byte)
+                    | Instruction::Add(InstructionSize::Byte)
+                    | Instruction::Sub(InstructionSize::Byte)
+                    | Instruction::Cmp(InstructionSize::Byte)
+            );
+            if byte_sized {
+                assert_ne!((opcode >> 3) & 7, 1, "{opcode:#06X}");
+            }
+            assert!(
+                !matches!(decode(opcode), Instruction::MoveA(InstructionSize::Byte)),
+                "{opcode:#06X}"
+            );
+        }
+    }
+
+    // Regressions: opcodes the decoder used to accept with an addressing
+    // mode the 68000 rejects.
+    #[test]
+    fn invalid_addressing_modes_are_illegal() {
+        for (opcode, what) in [
+            (0x4AFC, "ILLEGAL (TAS #imm shape)"),
+            (0x4EC0, "JMP D0"),
+            (0x41C8, "LEA A0,A0"),
+            (0x11C0 | 0x0E00 | 0x0040, "MOVE.B D0,<mode 7 reg 7>"),
+            (0x1008, "MOVE.B A0,D0"),
+            (0x5008, "ADDQ.B #8,A0"),
+            (0x0008 | 0x0040, "ORI.W #imm,A0"),
+            (0x003D, "ORI.B #imm,<mode 7 reg 5>"),
+            (0xE0C0, "ASR.W D0 (memory shift of a register)"),
+            (0xE8D0, "memory shift with bit 11 set"),
+            (0xC180, "AND.L D0,D0 in the Dn,<ea> form"),
+            (0x4280 | 0x003A, "CLR.L d16(PC)"),
+        ] {
+            assert_eq!(decode(opcode), Instruction::Illegal, "{opcode:#06X} {what}");
+        }
+        // Positive controls: PC-relative is a valid MOVE source, and
+        // -(An) is a valid MOVEM register-to-memory destination.
+        assert_eq!(decode(0x13FA), Instruction::Move(InstructionSize::Byte));
+        assert_eq!(decode(0x48E7), Instruction::Movem(InstructionSize::Long));
+    }
+
+    #[test]
+    fn ea_mode_rejects_reserved_mode_7_registers() {
+        for reg in 5..=7 {
+            assert_eq!(ea_mode(7, reg), None);
+        }
+        assert_eq!(ea_mode(8, 0), None);
+        assert_eq!(ea_mode(0, 8), None);
+        assert_eq!(ea_mode(7, 4), Some(AddressingMode::Immediate));
+    }
+
+    proptest::proptest! {
+        /// `ea_mode` round-trips with the encoding of every addressing mode.
+        #[test]
+        fn ea_mode_round_trips(mode in 0u8..8, reg in 0u8..8) {
+            if let Some(m) = ea_mode(mode, reg) {
+                let (m2, r2) = match m {
+                    AddressingMode::DataDirect(r) => (0, r),
+                    AddressingMode::AddrDirect(r) => (1, r),
+                    AddressingMode::AddrIndirect(r) => (2, r),
+                    AddressingMode::AddrPostInc(r) => (3, r),
+                    AddressingMode::AddrPreDec(r) => (4, r),
+                    AddressingMode::AddrDisp(r) => (5, r),
+                    AddressingMode::AddrIndex(r) => (6, r),
+                    AddressingMode::AbsShort => (7, 0),
+                    AddressingMode::AbsLong => (7, 1),
+                    AddressingMode::PcDisp => (7, 2),
+                    AddressingMode::PcIndex => (7, 3),
+                    AddressingMode::Immediate => (7, 4),
+                };
+                proptest::prop_assert_eq!((m2, r2), (mode, reg));
+            } else {
+                proptest::prop_assert!(mode == 7 && reg >= 5);
+            }
+        }
+
+        /// The EA categories nest as the PRM defines them.
+        #[test]
+        fn ea_classes_nest(mode in 0u8..8, reg in 0u8..5) {
+            if let Some(m) = ea_mode(mode, reg) {
+                let c = |class: EaClass| class.allows(m);
+                proptest::prop_assert!(c(EaClass::All));
+                if c(EaClass::DataAlterable) { proptest::prop_assert!(c(EaClass::Data) && c(EaClass::Alterable)); }
+                if c(EaClass::MemoryAlterable) { proptest::prop_assert!(c(EaClass::DataAlterable)); }
+                if c(EaClass::Control) { proptest::prop_assert!(c(EaClass::DataNoImmediate) && c(EaClass::MovemFromMemory)); }
+                if c(EaClass::DataNoImmediate) { proptest::prop_assert!(c(EaClass::Data)); }
+                if c(EaClass::MovemToMemory) { proptest::prop_assert!(c(EaClass::MemoryAlterable)); }
+            }
         }
     }
 }
