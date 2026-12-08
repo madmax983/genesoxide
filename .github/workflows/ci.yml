@@ -83,6 +83,10 @@ jobs:
         # Pinned: Verus syntax changes between releases (e.g. `final(self)`).
         run: scripts/install-verus.sh "$RUNNER_TEMP/verus" release/0.2026.12.06.d8ac11a
 
+      # verus/decode.rs mirrors cpu/decode.rs; a stale mirror proves old code.
+      - name: Check decoder mirror is current
+        run: python3 scripts/mirror-verus-decode.py --check
+
       - name: Verify
         run: |
           for f in verus/*.rs; do

@@ -944,15 +944,31 @@ pub fn execute_instruction(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32
         Instruction::MoveUsp => exec_move_usp(cpu, opcode),
 
         // ── Traps / Illegal ──────────────────────────────────────
-        Instruction::LineA | Instruction::LineF | Instruction::Illegal => {
-            // Trigger illegal instruction exception (vector 4)
-            exec_exception(cpu, bus, 4);
-            34
-        }
+        Instruction::LineA => exec_illegal(cpu, bus, VECTOR_LINE_A),
+        Instruction::LineF => exec_illegal(cpu, bus, VECTOR_LINE_F),
+        Instruction::Illegal => exec_illegal(cpu, bus, VECTOR_ILLEGAL),
     }
 }
 
 // ── Exception processing ─────────────────────────────────────────────────
+
+/// Illegal-instruction exception vector (also invalid effective addresses).
+const VECTOR_ILLEGAL: u8 = 4;
+/// Line 1010 emulator exception vector (opcodes 0xAxxx).
+const VECTOR_LINE_A: u8 = 10;
+/// Line 1111 emulator exception vector (opcodes 0xFxxx).
+const VECTOR_LINE_F: u8 = 11;
+
+/// Takes an illegal-instruction-class exception for the opcode just fetched.
+///
+/// Unlike TRAP, these stack the address of the offending opcode itself, not
+/// the next instruction (MC68000 UM 6.3.6, 6.3.7). No extension words have
+/// been fetched, so that is the current PC minus the opcode word.
+fn exec_illegal(cpu: &mut Cpu, bus: &mut dyn Bus, vector: u8) -> u32 {
+    cpu.pc = cpu.pc.wrapping_sub(2);
+    exec_exception(cpu, bus, vector);
+    34
+}
 
 /// Processes a 68000 exception: pushes PC and SR, reads vector, jumps.
 fn exec_exception(cpu: &mut Cpu, bus: &mut dyn Bus, vector: u8) {
@@ -3107,7 +3123,6 @@ mod tests {
         }
 
         /// Write a big-endian u32 at the given address.
-        #[allow(dead_code)]
         fn poke_long(&mut self, addr: u32, val: u32) {
             self.poke_word(addr, (val >> 16) as u16);
             self.poke_word(addr + 2, val as u16);
@@ -3140,6 +3155,56 @@ mod tests {
         cpu.pc = 0x1000;
         cpu.ssp = 0xFFFE;
         cpu
+    }
+
+    // ── Illegal / unimplemented-opcode exceptions ────────────────────
+
+    /// Runs `opcode` as if fetched from 0x0FFE (PC already advanced to
+    /// 0x1000) with every exception vector pointing at a distinct handler.
+    fn run_trap(opcode: u16) -> (Cpu, TestBus, u32) {
+        let mut cpu = make_cpu();
+        let mut bus = TestBus::new();
+        for v in 0..16u32 {
+            bus.poke_long(v * 4, 0x2000 + v * 0x10);
+        }
+        let cycles = execute_instruction(&mut cpu, opcode, &mut bus);
+        (cpu, bus, cycles)
+    }
+
+    fn stacked_pc(cpu: &Cpu, bus: &mut TestBus) -> u32 {
+        read_long(bus, cpu.sp().wrapping_add(2))
+    }
+
+    #[test]
+    fn illegal_opcode_uses_vector_4_and_stacks_its_own_address() {
+        let (cpu, mut bus, cycles) = run_trap(0x4AFC); // ILLEGAL
+        assert_eq!(cpu.pc, 0x2040);
+        assert_eq!(stacked_pc(&cpu, &mut bus), 0x0FFE);
+        assert_eq!(cycles, 34);
+    }
+
+    #[test]
+    fn line_a_uses_vector_10() {
+        let (cpu, mut bus, cycles) = run_trap(0xA123);
+        assert_eq!(cpu.pc, 0x20A0);
+        assert_eq!(stacked_pc(&cpu, &mut bus), 0x0FFE);
+        assert_eq!(cycles, 34);
+    }
+
+    #[test]
+    fn line_f_uses_vector_11() {
+        let (cpu, mut bus, cycles) = run_trap(0xF000);
+        assert_eq!(cpu.pc, 0x20B0);
+        assert_eq!(stacked_pc(&cpu, &mut bus), 0x0FFE);
+        assert_eq!(cycles, 34);
+    }
+
+    #[test]
+    fn invalid_effective_address_raises_illegal_instruction() {
+        // CLR.W #imm: decodes, but the EA is not data-alterable.
+        let (cpu, mut bus, _) = run_trap(0x427C);
+        assert_eq!(cpu.pc, 0x2040);
+        assert_eq!(stacked_pc(&cpu, &mut bus), 0x0FFE);
     }
 
     // ── MOVEQ ────────────────────────────────────────────────────────

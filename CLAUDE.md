@@ -48,10 +48,17 @@ audio is generated, not silent.
 - Snapshot-based save states via serde Serialize/Deserialize
 - Verus specs live in `verus/` (one file per runtime module, mirroring its code)
   and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
-  `verus/z80_arbiter.rs` (Z80 bus arbitration) and `verus/open_bus.rs` (open-bus reads). Bus mapping, 68000 decoder and VDP
-  command parser specs are still aspirational.
-- Proptests: `z80_arbiter` and `open_bus` have property tests of their invariants.
-  Proptests on CPU instruction semantics are still aspirational.
+  `verus/z80_arbiter.rs` (Z80 bus arbitration), `verus/open_bus.rs` (open-bus reads),
+  `verus/bus.rs` (68000 memory map: exact disjoint regions, A24-A31 ignored, work-RAM
+  mirroring) and `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
+  effective-address categories). The VDP command parser spec is still aspirational.
+- `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
+  decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
+- Decoder rejects invalid effective addresses: an opcode whose EA is outside its
+  instruction's PRM category decodes as `Illegal` (vector 4). Line A/F use vectors 10/11;
+  all three stack the opcode's own address. See `docs/adr/0003-decoder-ea-validation.md`.
+- Proptests: `z80_arbiter`, `open_bus`, `bus` and `cpu::decode` have property tests of
+  their invariants. Proptests on CPU instruction semantics are still aspirational.
 
 ## Key Constants
 
