@@ -3423,7 +3423,7 @@ impl GenesisCore {
                     (hi << 8) | lo
                 }
                 bus::BusRegion::WorkRam => {
-                    let offset = (addr & 0xFFFF) as usize;
+                    let offset = bus::work_ram_offset(addr);
                     let hi = u16::from(work_ram[offset]);
                     let lo = u16::from(work_ram[offset | 1]);
                     (hi << 8) | lo
@@ -3461,7 +3461,7 @@ impl GenesisCore {
                 rom_read_byte(&self.rom, &self.mapper, addr)
             }
             bus::BusRegion::WorkRam => {
-                let offset = (addr & 0xFFFF) as usize;
+                let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset]
             }
             bus::BusRegion::IoRegisters => {
@@ -3540,7 +3540,7 @@ impl GenesisCore {
                 }
             }
             bus::BusRegion::WorkRam => {
-                let offset = (addr & 0xFFFF) as usize;
+                let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = val;
             }
             bus::BusRegion::IoRegisters => {
@@ -3587,7 +3587,7 @@ impl GenesisCore {
                 }
             }
             bus::BusRegion::WorkRam => {
-                let offset = (addr & 0xFFFF) as usize;
+                let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = (val >> 8) as u8;
                 self.work_ram[offset | 1] = val as u8;
             }
@@ -3769,7 +3769,7 @@ fn read_68k_byte(
             rom_read_byte(rom, mapper, addr)
         }
         bus::BusRegion::WorkRam => {
-            let offset = (addr & 0xFFFF) as usize;
+            let offset = bus::work_ram_offset(addr);
             work_ram[offset]
         }
         bus::BusRegion::IoRegisters => {
@@ -3850,7 +3850,7 @@ fn prefetched_word(
     let word = match bus::map_region(pc) {
         bus::BusRegion::CartridgeRom => u16::from_be_bytes([cart_byte(pc), cart_byte(pc | 1)]),
         bus::BusRegion::WorkRam => {
-            let offset = (pc & 0xFFFF) as usize;
+            let offset = bus::work_ram_offset(pc);
             u16::from_be_bytes([work_ram[offset], work_ram[offset | 1]])
         }
         _ => 0,
@@ -3923,7 +3923,7 @@ fn write_68k_byte(
             let _ = sram.write(addr, val);
         }
         bus::BusRegion::WorkRam => {
-            let offset = (addr & 0xFFFF) as usize;
+            let offset = bus::work_ram_offset(addr);
             work_ram[offset] = val;
         }
         bus::BusRegion::IoRegisters => {
@@ -4117,7 +4117,7 @@ impl Bus for CoreBus<'_> {
                 (u16::from(hi) << 8) | u16::from(lo)
             }
             bus::BusRegion::WorkRam => {
-                let offset = (addr & 0xFFFF) as usize;
+                let offset = bus::work_ram_offset(addr);
                 let hi = u16::from(self.work_ram[offset]);
                 let lo = u16::from(self.work_ram[offset | 1]);
                 (hi << 8) | lo
@@ -4256,7 +4256,7 @@ impl Bus for CoreBus<'_> {
                 }
             }
             bus::BusRegion::WorkRam => {
-                let offset = (addr & 0xFFFF) as usize;
+                let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = (val >> 8) as u8;
                 self.work_ram[offset | 1] = val as u8;
             }
