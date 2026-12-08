@@ -82,6 +82,93 @@ pub const fn work_ram_offset(addr: u32) -> usize {
     (addr & 0xFFFF) as usize
 }
 
+/// What a byte access to a Z80-side address reaches.
+///
+/// The 68000 sees the whole 64KB Z80 address space through its
+/// [`BusRegion::Z80Area`] window (`0xA00000 + z80_addr`), and the Z80 sees it
+/// directly; both decode it with [`z80_window_target`], so a write lands on the
+/// same device whichever CPU issues it. `verus/bus.rs` proves the ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Z80WindowTarget {
+    /// Z80 RAM byte at this offset (8KB at `0x0000`, mirrored at `0x2000`).
+    Ram(u16),
+    /// YM2612 address latch of this port (`0x4000` port 0, `0x4002` port 1).
+    YmAddress(u8),
+    /// YM2612 data register of this port (`0x4001` port 0, `0x4003` port 1).
+    YmData(u8),
+    /// Sound-ROM bank shift register (`0x6000..=0x60FF`); see
+    /// [`shift_z80_bank_bit`].
+    BankRegister,
+    /// SN76489 PSG (`0x7F00..=0x7FFF`; the Z80-side VDP window, where only
+    /// the PSG is emulated).
+    Psg,
+    /// The Z80's banked window into 68000 space (`0x8000..=0xFFFF`). Only the
+    /// Z80 can use it; a 68000 access through `0xA08000` does nothing.
+    BankedWindow,
+    /// Nothing is decoded here (`0x4004..=0x5FFF`, `0x6100..=0x7EFF`).
+    Unused,
+}
+
+/// Decodes a Z80-side address (see [`Z80WindowTarget`]).
+///
+/// # Examples
+///
+/// ```
+/// use genesoxide_core::bus::{z80_window_target, Z80WindowTarget};
+///
+/// assert_eq!(z80_window_target(0x2010), Z80WindowTarget::Ram(0x0010));
+/// assert_eq!(z80_window_target(0x6000), Z80WindowTarget::BankRegister);
+/// assert_eq!(z80_window_target(0x7F11), Z80WindowTarget::Psg);
+/// ```
+#[must_use]
+#[allow(clippy::manual_range_contains)] // `RangeInclusive::contains` is not const.
+pub const fn z80_window_target(z80_addr: u16) -> Z80WindowTarget {
+    // An if-chain rather than range patterns so `verus/bus.rs` can mirror it.
+    if z80_addr <= 0x3FFF {
+        Z80WindowTarget::Ram(z80_addr & 0x1FFF)
+    } else if z80_addr == 0x4000 {
+        Z80WindowTarget::YmAddress(0)
+    } else if z80_addr == 0x4001 {
+        Z80WindowTarget::YmData(0)
+    } else if z80_addr == 0x4002 {
+        Z80WindowTarget::YmAddress(1)
+    } else if z80_addr == 0x4003 {
+        Z80WindowTarget::YmData(1)
+    } else if z80_addr >= 0x6000 && z80_addr <= 0x60FF {
+        Z80WindowTarget::BankRegister
+    } else if z80_addr >= 0x7F00 && z80_addr <= 0x7FFF {
+        Z80WindowTarget::Psg
+    } else if z80_addr >= 0x8000 {
+        Z80WindowTarget::BankedWindow
+    } else {
+        Z80WindowTarget::Unused
+    }
+}
+
+/// Shifts one bit into the Z80 sound-ROM bank register.
+///
+/// The bank register is a 9-bit serial shift register: each write feeds bit 0
+/// of `val` in as the new top bit (ROM address bit 23) and shifts the prior
+/// contents down, dropping the old bit 15. It supplies address bits 15-23 of
+/// the Z80's `0x8000-0xFFFF` banked window, so the result only ever has bits
+/// in `0xFF8000` (`verus/bus.rs` proves this and the shift).
+#[must_use]
+pub fn shift_z80_bank_bit(bank: u32, val: u8) -> u32 {
+    // Mask the old value first: stray bits above A23 (e.g. from a hand-edited
+    // snapshot) must not shift down into A23.
+    (((bank & 0xFF_8000) >> 1) | ((u32::from(val) & 1) << 23)) & 0xFF_8000
+}
+
+/// The byte a 68000 *word* write puts on the Z80's 8-bit data bus.
+///
+/// The Z80 area is 8 bits wide: a word write reaches its device with the
+/// even-address (high) byte, as in Genesis Plus GX. Used for the bank register
+/// and PSG, which take one byte per access.
+#[must_use]
+pub const fn z80_window_word_byte(val: u16) -> u8 {
+    (val >> 8) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +244,71 @@ mod tests {
     }
 
     /// Reference memory map: inclusive 24-bit ranges, first match wins.
+    #[test]
+    fn z80_window_targets() {
+        assert_eq!(z80_window_target(0x0000), Z80WindowTarget::Ram(0));
+        assert_eq!(z80_window_target(0x1FFF), Z80WindowTarget::Ram(0x1FFF));
+        assert_eq!(z80_window_target(0x3FFF), Z80WindowTarget::Ram(0x1FFF));
+        assert_eq!(z80_window_target(0x4000), Z80WindowTarget::YmAddress(0));
+        assert_eq!(z80_window_target(0x4001), Z80WindowTarget::YmData(0));
+        assert_eq!(z80_window_target(0x4002), Z80WindowTarget::YmAddress(1));
+        assert_eq!(z80_window_target(0x4003), Z80WindowTarget::YmData(1));
+        assert_eq!(z80_window_target(0x4004), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x5FFF), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x6000), Z80WindowTarget::BankRegister);
+        assert_eq!(z80_window_target(0x60FF), Z80WindowTarget::BankRegister);
+        assert_eq!(z80_window_target(0x6100), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x7EFF), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x7F00), Z80WindowTarget::Psg);
+        assert_eq!(z80_window_target(0x7F11), Z80WindowTarget::Psg);
+        assert_eq!(z80_window_target(0x7FFF), Z80WindowTarget::Psg);
+        assert_eq!(z80_window_target(0x8000), Z80WindowTarget::BankedWindow);
+        assert_eq!(z80_window_target(0xFFFF), Z80WindowTarget::BankedWindow);
+    }
+
+    #[test]
+    fn nine_bank_writes_load_a_full_bank() {
+        // Program bank 0x1FF8000 >> 15 = bank number 0b1_0110_0101 (A15 first).
+        let bank_number: u32 = 0b1_0110_0101;
+        let mut bank = 0xFF_8000; // all-ones garbage from earlier writes
+        for bit in 0..9 {
+            bank = shift_z80_bank_bit(bank, ((bank_number >> bit) & 1) as u8 | 0xFE);
+        }
+        assert_eq!(bank, bank_number << 15);
+    }
+
+    #[test]
+    fn word_write_drives_high_byte_onto_z80_bus() {
+        assert_eq!(z80_window_word_byte(0x9F00), 0x9F);
+        assert_eq!(z80_window_word_byte(0x0001), 0x00);
+    }
+
+    /// Reference Z80-space decode, written independently of the if-chain.
+    fn z80_reference(a: u16) -> Z80WindowTarget {
+        match a {
+            0x0000..=0x3FFF => Z80WindowTarget::Ram(a % 0x2000),
+            0x4000..=0x4003 => {
+                let port = u8::from(a >= 0x4002);
+                if a.is_multiple_of(2) {
+                    Z80WindowTarget::YmAddress(port)
+                } else {
+                    Z80WindowTarget::YmData(port)
+                }
+            }
+            0x6000..=0x60FF => Z80WindowTarget::BankRegister,
+            0x7F00..=0x7FFF => Z80WindowTarget::Psg,
+            0x8000..=0xFFFF => Z80WindowTarget::BankedWindow,
+            _ => Z80WindowTarget::Unused,
+        }
+    }
+
+    #[test]
+    fn z80_window_target_matches_reference_for_every_address() {
+        for a in 0..=u16::MAX {
+            assert_eq!(z80_window_target(a), z80_reference(a), "{a:#06X}");
+        }
+    }
+
     const MAP: [(u32, u32, BusRegion); 7] = [
         (0x00_0000, 0x3F_FFFF, BusRegion::CartridgeRom),
         (0x40_0000, 0x7F_FFFF, BusRegion::CartridgeExtended),
@@ -215,6 +367,16 @@ mod tests {
             let odd_partner = off | 1;
             prop_assert!(odd_partner < WORK_RAM_SIZE);
             prop_assert_eq!(off, work_ram_offset(0xFF_0000 | addr));
+        }
+
+        /// A bank write keeps only A15-A23, puts bit 0 of the value in A23,
+        /// and shifts the old A16-A23 down to A15-A22.
+        #[test]
+        fn bank_shift_register(bank: u32, val: u8) {
+            let r = shift_z80_bank_bit(bank, val);
+            prop_assert_eq!(r & !0xFF_8000, 0);
+            prop_assert_eq!((r >> 23) & 1, u32::from(val & 1));
+            prop_assert_eq!((r >> 15) & 0xFF, (bank >> 16) & 0xFF);
         }
     }
 }

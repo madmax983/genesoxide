@@ -3873,19 +3873,6 @@ fn prefetched_word(
     OpenBus::new(word)
 }
 
-/// Shifts one bit into the Z80 sound-ROM bank register.
-///
-/// The bank register (Z80-side `0x6000-0x60FF`, and the same location the 68000
-/// sees through its `0xA06000` Z80-area window) is a 9-bit serial shift
-/// register: each write feeds bit 0 of `val` in as the new top bit (ROM address
-/// bit 23) and shifts the prior contents down. It supplies address bits 15-23
-/// of the Z80's `0x8000-0xFFFF` banked window. Shared by the Z80's own bus path
-/// and the 68000 window so both program the bank identically.
-#[must_use]
-fn shift_z80_bank_bit(bank: u32, val: u8) -> u32 {
-    ((bank >> 1) | ((u32::from(val) & 1) << 23)) & 0xFF8000
-}
-
 /// Writes one byte to the 68000's 24-bit address space.
 ///
 /// The write-side counterpart to [`read_68k_byte`] and the single source of
@@ -3952,9 +3939,13 @@ fn write_68k_byte(
             }
         }
         bus::BusRegion::Z80Area => {
-            let z80_addr = addr & 0xFFFF;
-            match z80_addr {
-                0x0000..=0x1FFF => {
+            let z80_addr = (addr & 0xFFFF) as u16;
+            // Decoded exactly as the Z80's own bus decodes it, so a 68000 poking
+            // 0xA06000 (bank) or 0xA07F11 (PSG) has the same effect as the Z80
+            // writing 0x6000 / 0x7F11. Some games poke the PSG through this
+            // window before the Z80 driver is running.
+            match bus::z80_window_target(z80_addr) {
+                bus::Z80WindowTarget::Ram(offset) => {
                     if z80_addr == 0x1FFF && z80_cmd_trace.len() < 100 {
                         z80_cmd_trace.push((trace.frame_count, val));
                     }
@@ -3962,21 +3953,15 @@ fn write_68k_byte(
                         *z80_driver_write_count += 1;
                         *z80_driver_last_write_frame = trace.frame_count;
                     }
-                    z80_ram[z80_addr as usize] = val;
+                    z80_ram[usize::from(offset)] = val;
                 }
-                0x2000..=0x3FFF => z80_ram[(z80_addr & 0x1FFF) as usize] = val,
-                0x4000 => ym2612.write_address(0, val),
-                0x4001 => trace.record_ym2612(ym2612, 0, val),
-                0x4002 => ym2612.write_address(1, val),
-                0x4003 => trace.record_ym2612(ym2612, 1, val),
-                // Sound-ROM bank register. A 68000 poking 0xA06000 programs the
-                // Z80's bank exactly as a Z80-side write to 0x6000 would.
-                0x6000..=0x60FF => *z80_bank = shift_z80_bank_bit(*z80_bank, val),
-                // PSG (SN76489) at Z80-side 0x7F11; the whole 0x7F00-0x7FFF VDP
-                // window routes here, matching the Z80's own bus. Some games poke
-                // the PSG through this window before the Z80 driver is running.
-                0x7F00..=0x7FFF => trace.record_psg(psg, val),
-                _ => {}
+                bus::Z80WindowTarget::YmAddress(port) => ym2612.write_address(port, val),
+                bus::Z80WindowTarget::YmData(port) => trace.record_ym2612(ym2612, port, val),
+                bus::Z80WindowTarget::BankRegister => {
+                    *z80_bank = bus::shift_z80_bank_bit(*z80_bank, val);
+                }
+                bus::Z80WindowTarget::Psg => trace.record_psg(psg, val),
+                bus::Z80WindowTarget::BankedWindow | bus::Z80WindowTarget::Unused => {}
             }
         }
         bus::BusRegion::ControlRegisters => {
@@ -4083,6 +4068,18 @@ impl CoreBus<'_> {
             value,
         });
         self.ym2612.write_data(port, value);
+    }
+
+    /// Writes the PSG and records it in the timed trace the audio renderer
+    /// replays (an untraced write changes the PSG state but is never heard).
+    fn write_psg(&mut self, value: u8) {
+        self.psg_timed_write_trace.push(TimedPsgWrite {
+            master_tick: self.master_tick,
+            frame: self.frame_count,
+            scanline: self.scanline,
+            value,
+        });
+        self.psg.write(value);
     }
 }
 
@@ -4300,8 +4297,9 @@ impl Bus for CoreBus<'_> {
                     }
                     0x04 | 0x06 => self.vdp.write_control(val, dot),
                     0x10 | 0x12 | 0x14 | 0x16 => {
-                        // PSG port (write low byte)
-                        self.psg.write(val as u8);
+                        // PSG port (write low byte). Recorded in the timed trace
+                        // like a byte write, or the audio renderer never hears it.
+                        self.write_psg(val as u8);
                     }
                     _ => {}
                 }
@@ -4318,32 +4316,34 @@ impl Bus for CoreBus<'_> {
                 }
             }
             bus::BusRegion::Z80Area => {
-                let z80_addr = addr & 0xFFFF;
+                let z80_addr = (addr & 0xFFFF) as u16;
                 let hi = (val >> 8) as u8;
                 let lo = val as u8;
-                match z80_addr {
-                    0x0000..=0x1FFF => {
+                match bus::z80_window_target(z80_addr) {
+                    bus::Z80WindowTarget::Ram(offset) => {
                         if z80_addr <= 0x00FF {
                             *self.z80_driver_write_count += 2;
                             *self.z80_driver_last_write_frame = self.frame_count;
                         }
-                        self.z80_ram[z80_addr as usize] = hi;
-                        self.z80_ram[((z80_addr + 1) & 0x1FFF) as usize] = lo;
-                    }
-                    0x2000..=0x3FFF => {
-                        let off = (z80_addr & 0x1FFF) as usize;
+                        let off = usize::from(offset);
                         self.z80_ram[off] = hi;
                         self.z80_ram[(off + 1) & 0x1FFF] = lo;
                     }
-                    0x4000 => {
-                        self.ym2612.write_address(0, hi);
-                        self.write_ym2612_data(0, lo);
+                    bus::Z80WindowTarget::YmAddress(port) => {
+                        self.ym2612.write_address(port, hi);
+                        self.write_ym2612_data(port, lo);
                     }
-                    0x4002 => {
-                        self.ym2612.write_address(1, hi);
-                        self.write_ym2612_data(1, lo);
+                    // Word writes are even-aligned, so 0x4001/0x4003 are never
+                    // the base of one; decode them as the 8-bit bus would.
+                    bus::Z80WindowTarget::YmData(port) => self.write_ym2612_data(port, hi),
+                    // The bank register and PSG take one byte per access: the
+                    // even (high) byte that the 8-bit Z80 bus carries (F27).
+                    bus::Z80WindowTarget::BankRegister => {
+                        *self.z80_bank =
+                            bus::shift_z80_bank_bit(*self.z80_bank, bus::z80_window_word_byte(val));
                     }
-                    _ => {}
+                    bus::Z80WindowTarget::Psg => self.write_psg(bus::z80_window_word_byte(val)),
+                    bus::Z80WindowTarget::BankedWindow | bus::Z80WindowTarget::Unused => {}
                 }
             }
             bus::BusRegion::ControlRegisters => {
@@ -4461,20 +4461,17 @@ impl z80::execute::Bus for Z80Bus<'_> {
     }
 
     fn write_byte(&mut self, addr: u16, val: u8) {
-        match addr {
-            0x0000..=0x1FFF => self.z80_ram[addr as usize] = val,
-            0x2000..=0x3FFF => self.z80_ram[(addr & 0x1FFF) as usize] = val,
-            0x4000 => self.ym2612.write_address(0, val),
-            0x4001 => self.write_ym2612_data(0, val),
-            0x4002 => self.ym2612.write_address(1, val),
-            0x4003 => self.write_ym2612_data(1, val),
-            0x6000..=0x60FF => {
+        match bus::z80_window_target(addr) {
+            bus::Z80WindowTarget::Ram(offset) => self.z80_ram[usize::from(offset)] = val,
+            bus::Z80WindowTarget::YmAddress(port) => self.ym2612.write_address(port, val),
+            bus::Z80WindowTarget::YmData(port) => self.write_ym2612_data(port, val),
+            bus::Z80WindowTarget::BankRegister => {
                 // Bank register: shift in one bit at a time (bit 0 of val),
                 // 9 bits forming bits 15-23 of the ROM address.
-                *self.z80_bank = shift_z80_bank_bit(*self.z80_bank, val);
+                *self.z80_bank = bus::shift_z80_bank_bit(*self.z80_bank, val);
             }
-            0x7F00..=0x7FFF => self.write_psg(val),
-            0x8000..=0xFFFF => {
+            bus::Z80WindowTarget::Psg => self.write_psg(val),
+            bus::Z80WindowTarget::BankedWindow => {
                 self.arbitration_waits += 1;
                 // Banked window into the full 68000 24-bit address space. Writes
                 // reach work RAM, VDP/PSG, I/O and Z80 control regs just like a
@@ -4511,7 +4508,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     &mut trace,
                 );
             }
-            _ => {}
+            bus::Z80WindowTarget::Unused => {}
         }
     }
 
@@ -6485,6 +6482,102 @@ mod tests {
             via_window.z80_bank, 0,
             "window bank write must reach the bank register"
         );
+    }
+
+    #[test]
+    fn psg_word_write_through_68k_z80_window_matches_direct_z80_write() {
+        // F27 (word path): `move.w #$9F00,$A07F10`. The Z80 bus is 8 bits wide,
+        // so the PSG receives the even (high) byte, as from a Z80 byte write.
+        let mut via_window = GenesisCore::new();
+        {
+            let mut bus = core_bus_with_master_tick(&mut via_window, 0);
+            bus.write_word(0xA0_7F10, 0x9F00);
+        }
+        let mut via_z80 = GenesisCore::new();
+        {
+            let mut bus = z80_bus_with_master_tick(&mut via_z80, 0);
+            bus.write_byte(0x7F11, 0x9F);
+        }
+        assert_ne!(via_window.psg, GenesisCore::new().psg);
+        assert_eq!(via_window.psg, via_z80.psg);
+        // The audio renderer replays the timed trace, so the write must be in it.
+        let values: Vec<u8> = via_window
+            .psg_timed_write_trace
+            .iter()
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(values, [0x9F]);
+    }
+
+    #[test]
+    fn bank_register_word_write_through_68k_z80_window_matches_direct_z80_write() {
+        // F27 (word path): each `move.w` to 0xA06000 shifts in bit 0 of the
+        // high byte (the byte on the 8-bit Z80 bus); the low byte is ignored.
+        let bits = [1u8, 0, 1, 1, 0, 0, 1, 0, 1];
+
+        let mut via_window = GenesisCore::new();
+        {
+            let mut bus = core_bus_with_master_tick(&mut via_window, 0);
+            for &b in &bits {
+                // Low byte deliberately has the opposite bit 0.
+                bus.write_word(0xA0_6000, (u16::from(b) << 8) | u16::from(b ^ 1));
+            }
+        }
+        let mut via_z80 = GenesisCore::new();
+        {
+            let mut bus = z80_bus_with_master_tick(&mut via_z80, 0);
+            for &b in &bits {
+                bus.write_byte(0x6000, b);
+            }
+        }
+        assert_ne!(via_window.z80_bank, 0);
+        assert_eq!(via_window.z80_bank, via_z80.z80_bank);
+    }
+
+    #[test]
+    fn z80_window_banked_area_ignores_68000_writes() {
+        // 0xA08000-0xA0FFFF is the Z80's own banked window; the 68000 reaches
+        // nothing there (and must not loop back into 68000 space).
+        let mut core = GenesisCore::new();
+        {
+            let mut bus = core_bus_with_master_tick(&mut core, 0);
+            bus.write_byte(0xA0_8000, 0x12);
+            bus.write_word(0xA0_FFFE, 0x3456);
+        }
+        let fresh = GenesisCore::new();
+        assert_eq!(core.z80_bank, fresh.z80_bank);
+        assert_eq!(core.z80_ram[..], fresh.z80_ram[..]);
+        assert_eq!(core.work_ram[..], fresh.work_ram[..]);
+    }
+
+    #[test]
+    fn vdp_port_psg_word_write_is_audible() {
+        // Regression: a word write to the PSG port (0xC00010) changed the PSG
+        // but skipped the timed trace the audio renderer replays, so it was
+        // never heard. It must match a byte write to 0xC00011.
+        let mut by_word = GenesisCore::new();
+        {
+            let mut bus = core_bus_with_master_tick(&mut by_word, 0);
+            bus.write_word(0xC0_0010, 0x009F);
+        }
+        let mut by_byte = GenesisCore::new();
+        {
+            let mut bus = core_bus_with_master_tick(&mut by_byte, 0);
+            bus.write_byte(0xC0_0011, 0x9F);
+        }
+        assert_eq!(by_word.psg, by_byte.psg);
+        let word_trace: Vec<u8> = by_word
+            .psg_timed_write_trace
+            .iter()
+            .map(|w| w.value)
+            .collect();
+        let byte_trace: Vec<u8> = by_byte
+            .psg_timed_write_trace
+            .iter()
+            .map(|w| w.value)
+            .collect();
+        assert_eq!(word_trace, [0x9F]);
+        assert_eq!(word_trace, byte_trace);
     }
 
     #[test]
