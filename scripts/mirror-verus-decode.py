@@ -67,6 +67,8 @@ code=code.replace('''    let reg = (opcode & 7) as u8;
     match ea_class(&instr, opcode) {''')
 sig('fn decode_fields(opcode: u16) -> Instruction {',
 '''    ensures
+        (r == Instruction::LineA) <==> opcode >> 12u16 == 0xA,
+        (r == Instruction::LineF) <==> opcode >> 12u16 == 0xF,
         in_group(r, opcode >> 12u16),
         move_dst_ok(r, opcode),''')
 code=code.replace('fn decode_fields(opcode: u16) -> Instruction\n','fn decode_fields(opcode: u16) -> (r: Instruction)\n')

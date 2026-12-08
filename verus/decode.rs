@@ -500,6 +500,8 @@ pub fn decode(opcode: u16) -> (r: Instruction)
 
 fn decode_fields(opcode: u16) -> (r: Instruction)
     ensures
+        (r == Instruction::LineA) <==> opcode >> 12u16 == 0xA,
+        (r == Instruction::LineF) <==> opcode >> 12u16 == 0xF,
         in_group(r, opcode >> 12u16),
         move_dst_ok(r, opcode),
 {
