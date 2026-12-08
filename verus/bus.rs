@@ -216,6 +216,10 @@ pub fn shift_z80_bank_bit(bank: u32, val: u8) -> (r: u32)
     let v: u32 = val as u32;
     let b: u32 = bank & 0xFF_8000u32;
     assert(b == bank & 0xFF_8000u32);
+    assert(b == b & 0xFF_8000u32) by (bit_vector)
+        requires
+            b == bank & 0xFF_8000u32,
+    ;
     assert(((b >> 1u32) | ((v & 1u32) << 23u32)) & 0xFF_8000u32 & 0xFF_8000u32 == ((b >> 1u32)
         | ((v & 1u32) << 23u32)) & 0xFF_8000u32) by (bit_vector);
     assert(((((b >> 1u32) | ((v & 1u32) << 23u32)) & 0xFF_8000u32) >> 23u32) & 1u32 == v & 1u32)
