@@ -125,7 +125,7 @@ BUSREQ (0xA11100) just sets a boolean with no BUSACK latency (`api.rs:2996-3002`
 **F20 · No cartridge SRAM / battery save · High · Fix M · STATUS (re-audit 2026-07-09): VERIFIED FIXED**
 No SRAM array exists anywhere in the core. SRAM at 0x200000–0x20FFFF is classified as `CartridgeRom` by `map_region` (`bus.rs:44`); reads return ROM/0 and writes hit the `_ => {}` arm (`api.rs:2955`) — silently dropped. The 0xA130F1 enable register maps to `Unmapped`. `rom.rs:118-119` parses the header RAM range but nothing consumes it. Battery saves are impossible; SRAM does not even hold values within a session. *Fix:* add a cart-SRAM byte array over the header RAM range (default 0x200000–0x20FFFF), gate on the 0xA130F1 latch, expose for host persistence. (Correction to recon: SRAM lands in the `CartridgeRom` region, not `CartridgeExtended`.)
 
-**F21 · No serial EEPROM support · Medium · Fix M · STATUS (re-audit 2026-07-09): OPEN**
+**F21 · No serial EEPROM support · Medium · Fix M · STATUS (2026-12-08): FIXED (PR #17)** — `eeprom.rs` implements a 24Cxx I²C state machine with a per-title mapping table, wired into the 68000 bus, snapshots, rewind and `.eep` saves in the desktop frontend. The 2026-07-09 re-audit predates that merge.
 No EEPROM/I²C state machine (grep → none); same silent-drop write path as SRAM. Affects Wonder Boy in Monster World, Mega Man: The Wily Wars, NBA Jam / T.E., NFL Quarterback Club, Greatest Heavyweights, Evander Holyfield Boxing. *Fix:* add a 24Cxx serial-EEPROM machine at the cart's EEPROM addresses with a per-title mapping table.
 
 **F22 · No SSF2 / >4MB bank mapper (0xA130xx) · Medium · Fix M · STATUS (re-audit 2026-07-09): VERIFIED FIXED**
@@ -140,7 +140,7 @@ Returned as a constant `0xA0` in three places (`api.rs:2677/2836/2900`). 0xA0 = 
 **F25 · Reset leaves 68000 interrupt mask at 0 instead of 7 · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (deferred)**
 `Cpu::new()` and `reset()` set SR to 0x2000 (S=1, mask 0); real 68000 reset sets 0x2700 (mask 7). A game (or test ROM) enabling the display/VInt before raising the mask could take a spurious early interrupt. Mitigated in practice because VDP registers reset to 0 (VInt disabled) and games set SR early. *Fix:* initialize reset SR to 0x2700. **(Safe, tiny fix — deferred to keep this audit diagnosis-only.)**
 
-**F26 · Unmapped reads return 0 instead of open-bus · Low · Fix M · STATUS (re-audit 2026-07-09): OPEN**
+**F26 · Unmapped reads return 0 instead of open-bus · Low · Fix M · STATUS (2026-12-08): FIXED** — undriven reads (unmapped space, 0x400000-0x7FFFFF without a device, unused 0xA111xx/0xA112xx control registers) return the 68000's last prefetched word; the BUSACK register drives only its status bit and the rest is open bus. Z80 banked-window reads of undriven space float to 0xFF. Work RAM is now also mirrored across 0xE00000-0xFFFFFF (it was unmapped below 0xFF0000). See ADR 0002 and `verus/open_bus.rs`.
 Every bus read path ends `_ => 0` (`api.rs:2706/2879/2951`), contradicting the `bus.rs:23` doc comment ("Reads return open bus"); undefined Z80-area sub-addresses return a fixed 0xFF. A few copy-protection/edge-case titles rely on the floating (last-prefetch) value. *Fix:* track the last word on the 68000 bus and return it for unmapped reads.
 
 **F27 · 68000→Z80 window drops bank-register and PSG writes · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (quick-win)**
@@ -212,12 +212,12 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F18 | Z80/68000 bus arbitration not cycle-modeled | **FIXED (2026-12-07)** | Lockstep Z80 sync per 68000 instruction; scanline workaround removed; cross-bus wait states. |
 | F19 | 6-button pad extras (X/Y/Z/Mode) never decoded | **VERIFIED FIXED** | Real decode + byte-exact core unit tests. |
 | F20 | No cartridge SRAM / battery save | **VERIFIED FIXED** | Full `CartSram`, 11 passing round-trip / banking / snapshot tests. |
-| F21 | No serial EEPROM support | **OPEN** | No 24Cxx/I²C state machine. |
+| F21 | No serial EEPROM support | **FIXED (PR #17)** | 24Cxx/I²C state machine + per-title mapping (`eeprom.rs`), `.eep` persistence in desktop. |
 | F22 | No SSF2 / >4 MB bank mapper | **VERIFIED FIXED** | Bank-switch remaps reads across >4 MB, upper banks reachable (`mapper_ssf2_*` tests). |
 | F23 | No PAL / 50 Hz support | **VERIFIED FIXED** | Region constants (313 lines, 53.2 MHz master, ~49.7 Hz), 320x240 geometry, V30 gated to PAL (`video_golden::pal_v30_240_lines`). |
 | F24 | Version/region reg (0xA10001) hardwired 0xA0 | **VERIFIED FIXED** | Region-aware (`io_version_register_returns_region`). |
 | F25 | Reset leaves 68000 mask 0 not 7 | **OPEN (deferred)** | SR still resets to 0 (HW = 7 / 0x2700). Deferred. |
-| F26 | Unmapped reads return 0 not open-bus | **OPEN** | Still `_ => 0`; no open-bus / last-bus. |
+| F26 | Unmapped reads return 0 not open-bus | **FIXED (2026-12-08)** | Prefetched-word open bus (`open_bus.rs`, `api/tests/open_bus.rs`); Verus-proved lane/BUSACK rules. |
 | F27 | 68000→Z80 window drops bank-reg & PSG writes | **OPEN (quick-win)** | PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window still land on a no-op (the Z80's own bus path handles 0x6000). Small, high-value quick-win. |
 | F28 | TMSS security register ignored (benign) | **OPEN (benign — no action)** | Intentional/benign; no action. |
 | F29 | BUSREQ grant instantaneous | **FIXED (2026-12-07)** | BUSACK latency modeled (≤ 5 Z80 T-states); Verus-proved arbiter state machine. |

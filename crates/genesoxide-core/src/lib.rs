@@ -8,6 +8,7 @@ pub mod bus;
 pub mod cpu;
 pub mod eeprom;
 pub mod io;
+pub mod open_bus;
 pub mod psg;
 pub mod rewind;
 pub mod rom;
