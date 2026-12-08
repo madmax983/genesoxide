@@ -114,7 +114,7 @@ Reg 0x0C bits 1–2 (LSM0/LSM1) are never read; the only interlace state is an `
 **F17 · V-int-pending status bit (0x80) absent; VBlank timing coarse · Medium · Fix S · STATUS (re-audit 2026-07-09): VERIFIED FIXED**
 (See also F9.) `read_status` never sets bit 7; the VINT is delivered at scanline==224 and the vblank flag is set there and cleared at frame start. Games/BIOS polling status bit 7 to detect/ack a pending VBlank IRQ never see it. Z80 /INT is asserted ~1 line, which is functional. *Fix:* set 0x80 on VINT, clear on status read/ack.
 
-**F18 · Z80/68000 bus arbitration not cycle-modeled · Low · Fix M · STATUS (re-audit 2026-07-09): OPEN**
+**F18 · Z80/68000 bus arbitration not cycle-modeled · Low · Fix M · STATUS (2026-12-07): FIXED** — the Z80 now runs in lockstep with the 68000 (caught up before every 68000 instruction), executes only while it owns its bus, and banked-window / Z80-area accesses charge wait states to both CPUs. See `z80_arbiter.rs`, `GenesisCore::sync_z80_to` and `docs/adr/0001-z80-bus-arbitration.md`.
 BUSREQ (0xA11100) just sets a boolean with no BUSACK latency (`api.rs:2996-3002`); the Z80 gets a fixed +228 T-states/scanline gated by a per-scanline boolean; bank-register writes cost nothing. A scanline-granular `z80_bus_released_this_scanline` workaround exists to avoid SMPS handshake deadlock. Tight handshake loops mistime. *Fix:* model BUSREQ/BUSACK acquisition latency and stall the 68000 on Z80-bus access while the Z80 runs; interleave finer than per-scanline.
 
 ### I/O · Mappers · System
@@ -149,7 +149,7 @@ Every bus read path ends `_ => 0` (`api.rs:2706/2879/2951`), contradicting the `
 **F28 · TMSS security register ignored (benign) · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (benign — no action)**
 0xA14000/0xA14101 fall outside all defined regions → `Unmapped`; the SEGA write and VDP-lock latch are neither stored nor enforced. Ignoring TMSS is the safe choice (TMSS games boot); listed only for completeness.
 
-**F29 · BUSREQ grant is instantaneous · Low · Fix M · STATUS (re-audit 2026-07-09): OPEN**
+**F29 · BUSREQ grant is instantaneous · Low · Fix M · STATUS (2026-12-07): FIXED** — BUSACK asserts when the Z80 finishes its current machine cycle (bounded by 5 T-states); `0xA11100` reads 1 until then. Requests made while the Z80 is in reset are granted at once.
 The Z80 bus request is granted with zero latency and the grant bit is derived purely from the request flag (`api.rs:2856-2940`); there is no BUSREQ-during-Z80-instruction delay. Most games tolerate instant grant. *Fix:* model a short grant latency, reflecting bit 0 = 1 until the Z80 reaches an instruction boundary.
 
 ## Capability gaps & breadth (feature-absent, not bugs)
@@ -209,7 +209,7 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F15 | No VDP FIFO — FIFO-empty hardcoded, no back-pressure | **OPEN** | FIFO-empty still hardcoded; no depth / back-pressure / FIFO-full bit. |
 | F16 | HV counter is a stub | **VERIFIED FIXED** | Full intra-line H counter with mid-line jump + region-correct V wrap (was a 2-value stub); per-68000-instruction granularity (documented). |
 | F17 | V-int-pending 0x80 absent; coarse VBlank | **VERIFIED FIXED** | `vdp::tests::vint_pending_latch_shows_in_status_bit_7` + API integration tests. Nuance: VIP clears on interrupt ack, not on control-port read (minor HW deviation). |
-| F18 | Z80/68000 bus arbitration not cycle-modeled | **OPEN** | BUSREQ is still a bool; scanline-granular workaround present. |
+| F18 | Z80/68000 bus arbitration not cycle-modeled | **FIXED (2026-12-07)** | Lockstep Z80 sync per 68000 instruction; scanline workaround removed; cross-bus wait states. |
 | F19 | 6-button pad extras (X/Y/Z/Mode) never decoded | **VERIFIED FIXED** | Real decode + byte-exact core unit tests. |
 | F20 | No cartridge SRAM / battery save | **VERIFIED FIXED** | Full `CartSram`, 11 passing round-trip / banking / snapshot tests. |
 | F21 | No serial EEPROM support | **OPEN** | No 24Cxx/I²C state machine. |
@@ -220,7 +220,7 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F26 | Unmapped reads return 0 not open-bus | **OPEN** | Still `_ => 0`; no open-bus / last-bus. |
 | F27 | 68000→Z80 window drops bank-reg & PSG writes | **OPEN (quick-win)** | PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window still land on a no-op (the Z80's own bus path handles 0x6000). Small, high-value quick-win. |
 | F28 | TMSS security register ignored (benign) | **OPEN (benign — no action)** | Intentional/benign; no action. |
-| F29 | BUSREQ grant instantaneous | **OPEN** | Grant still instantaneous; no BUSACK acquisition latency. |
+| F29 | BUSREQ grant instantaneous | **FIXED (2026-12-07)** | BUSACK latency modeled (≤ 5 Z80 T-states); Verus-proved arbiter state machine. |
 
 **Reconciliation notes.** The coordinator verdict set explicitly graded 26 findings (13 fixed, 2 partial, 1 unverifiable, 10 backlog). Three findings not named in that set were reconciled here from doc + test-map evidence: **F3** (H32 centring) is marked VERIFIED FIXED on the strength of the `h32_centered` + `mode_switch_sequence` goldens; **F8** (VRAM→VRAM copy) is marked OPEN as no test or code change addresses it; **F9** (composite status-register bits) is marked PARTIAL because its 0x80/0x01 sub-bits closed via F17/F23 while its 0x20/0x100 sub-bits stay open under F4/F15. Tally: 14 VERIFIED (incl. F10 informational), 3 PARTIAL (F4, F9, F13), 1 UNVERIFIABLE (F1), 11 OPEN.
 
@@ -246,7 +246,7 @@ Coverage that DID run: core 306 (307 after the REG-1 rewind test), config 8, `vi
 1. **Restore audit confidence / make F1 testable** — vendor headless probe ROMs into the repo (an SGDK/gentest black-screen probe + a headless Sonic boot ROM) and fetch the m68k + z80 SingleStepTests corpora in CI, so the green suite stops being partly hollow and F1 becomes verifiable.
 2. **F27 quick-win** — route PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window (small; the Z80's own bus already handles 0x6000).
 3. **True mid-line / sub-instruction raster splits** — HINT beam-crossing delivery (completes F13).
-4. **Z80/68000 bus arbitration** — sub-scanline BUSREQ/BUSACK granularity + acquisition latency (F18/F29).
+4. ~~**Z80/68000 bus arbitration** — sub-scanline BUSREQ/BUSACK granularity + acquisition latency (F18/F29).~~ Done 2026-12-07.
 5. **Sprite overflow (0x20) + collision (0x40) status bits** and a per-line pixel-dot budget (completes F4/F9).
 6. **X=0 sprite masking** (F5).
 7. **VDP FIFO** depth, back-pressure, FIFO-full bit with write stalls (F15).

@@ -30,6 +30,11 @@ audio is generated, not silent.
 - Z80 CPU: full instruction set, validated per-opcode against the
   SingleStepTests/z80 suite (see `genesoxide-test-harness --test z80_suite`).
   VBlank /INT is asserted to the Z80 for one scanline per frame.
+- Z80/68000 bus arbitration (`z80_arbiter.rs`): the Z80 runs in lockstep with
+  the 68000 (`GenesisCore::sync_z80_to`, called before every 68000 instruction
+  and at each line end) and only while it owns its bus. BUSACK latency is
+  modeled (≤ 5 Z80 T-states); banked-window and Z80-area accesses cost wait
+  states. See `docs/adr/0001-z80-bus-arbitration.md`.
 - YM2612 FM synth and SN76489 PSG are present and wired (owned/tuned by a
   separate audio workstream — avoid editing `ym2612.rs` / `psg.rs` blindly).
 
@@ -38,9 +43,12 @@ audio is generated, not silent.
 - Same Command/CoreQuery API as NES emulator
 - Concrete types, no trait objects. Enum dispatch for mappers.
 - Snapshot-based save states via serde Serialize/Deserialize
-- Verus specs on bus mapping, 68000 decoder, VDP command parser
-- Proptest on CPU instruction semantics (aspirational — proptest is a dev-dependency
-  but no property tests are written yet)
+- Verus specs live in `verus/` (one file per runtime module, mirroring its code)
+  and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
+  `verus/z80_arbiter.rs` (Z80 bus arbitration). Bus mapping, 68000 decoder and VDP
+  command parser specs are still aspirational.
+- Proptests: `z80_arbiter` has property tests of the arbitration invariants.
+  Proptests on CPU instruction semantics are still aspirational.
 
 ## Key Constants
 

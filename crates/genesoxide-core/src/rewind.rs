@@ -213,7 +213,12 @@ pub struct ScalarState {
     pub z80_bus_requested: bool,
     pub z80_reset: bool,
     pub z80_reset_pending: bool,
-    pub z80_bus_released_this_scanline: bool,
+    #[serde(default)]
+    pub z80_busack_remaining: u64,
+    #[serde(default)]
+    pub z80_tick_lead: u64,
+    #[serde(default)]
+    pub m68k_bus_stall: u64,
     pub frame_count: u64,
     pub speed_permille: u16,
     pub paused: bool,
@@ -242,7 +247,9 @@ impl ScalarState {
             z80_bus_requested: s.z80_bus_requested,
             z80_reset: s.z80_reset,
             z80_reset_pending: s.z80_reset_pending,
-            z80_bus_released_this_scanline: s.z80_bus_released_this_scanline,
+            z80_busack_remaining: s.z80_busack_remaining,
+            z80_tick_lead: s.z80_tick_lead,
+            m68k_bus_stall: s.m68k_bus_stall,
             frame_count: s.frame_count,
             speed_permille: s.speed_permille,
             paused: s.paused,
@@ -266,7 +273,9 @@ impl ScalarState {
         s.z80_bus_requested = self.z80_bus_requested;
         s.z80_reset = self.z80_reset;
         s.z80_reset_pending = self.z80_reset_pending;
-        s.z80_bus_released_this_scanline = self.z80_bus_released_this_scanline;
+        s.z80_busack_remaining = self.z80_busack_remaining;
+        s.z80_tick_lead = self.z80_tick_lead;
+        s.m68k_bus_stall = self.m68k_bus_stall;
         s.frame_count = self.frame_count;
         s.speed_permille = self.speed_permille;
         s.paused = self.paused;

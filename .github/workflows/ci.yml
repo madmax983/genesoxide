@@ -67,6 +67,30 @@ jobs:
       - name: Coverage summary (honest skip report)
         run: cargo test -p genesoxide-test-harness --test coverage_summary -- --nocapture
 
+  # Formal verification: Verus proofs of the safety properties of small,
+  # critical state machines (see verus/). Each file mirrors a runtime module
+  # and proves its contracts; the runtime module's proptests cover the same
+  # properties against the production code.
+  verus:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Verus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Pinned: Verus syntax changes between releases (e.g. `final(self)`).
+        run: scripts/install-verus.sh "$RUNNER_TEMP/verus" release/0.2026.12.06.d8ac11a
+
+      - name: Verify
+        run: |
+          for f in verus/*.rs; do
+            echo "::group::verus $f"
+            "$RUNNER_TEMP/verus/verus" "$f"
+            echo "::endgroup::"
+          done
+
 # ── Opt-in: full SingleStepTests corpus ─────────────────────────────────────
 # The vendored subsets above give per-opcode CI signal. To validate against the
 # FULL upstream corpus (~300k cases per instruction, gitignored, not fetched by
