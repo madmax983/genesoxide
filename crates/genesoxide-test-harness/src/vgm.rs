@@ -40,9 +40,9 @@ pub struct VgmHeader {
     pub loop_offset: u32,
     /// Loop sample count.
     pub loop_samples: u32,
-    /// YM2612 clock frequency (0 = not used). NTSC Genesis = 7_670_453.
+    /// YM2612 clock frequency (0 = not used). NTSC Genesis = 7,670,453.
     pub ym2612_clock: u32,
-    /// SN76489 clock frequency (0 = not used). NTSC Genesis = 3_579_545.
+    /// SN76489 clock frequency (0 = not used). NTSC Genesis = 3,579,545.
     pub sn76489_clock: u32,
     /// Offset to VGM data (absolute byte position in the file).
     pub data_offset: usize,
@@ -85,6 +85,10 @@ pub struct Vgm {
 
 impl Vgm {
     /// Parse a VGM file from raw bytes. Handles both `.vgm` and `.vgz` (gzip).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the data is not a valid (optionally gzipped) VGM file.
     pub fn parse(data: &[u8]) -> Result<Self, String> {
         // Check for gzip magic bytes
         let data = if data.len() >= 2 && data[0] == 0x1F && data[1] == 0x8B {
@@ -147,7 +151,7 @@ impl Vgm {
         let mut dac_data = Vec::new();
         let commands = parse_commands(&data, data_offset, &mut dac_data);
 
-        Ok(Vgm {
+        Ok(Self {
             header,
             commands,
             dac_data,
@@ -155,6 +159,10 @@ impl Vgm {
     }
 
     /// Load and parse a VGM/VGZ file from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the file cannot be read or parsed.
     pub fn load(path: &Path) -> Result<Self, String> {
         let data =
             std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -162,8 +170,9 @@ impl Vgm {
     }
 
     /// Total duration in seconds.
+    #[must_use]
     pub fn duration_secs(&self) -> f64 {
-        self.header.total_samples as f64 / 44100.0
+        f64::from(self.header.total_samples) / 44100.0
     }
 }
 
@@ -179,6 +188,7 @@ fn master_ticks_from_output_samples(samples: u32) -> u64 {
 }
 
 /// Converts timed live YM2612 and PSG writes into a replayable VGM stream.
+#[must_use]
 pub fn vgm_from_timed_sound_writes(
     ym_writes: &[TimedYm2612Write],
     psg_writes: &[TimedPsgWrite],
@@ -224,7 +234,7 @@ pub fn vgm_from_timed_sound_writes(
         if wait > 0 {
             let mut remaining = wait;
             while remaining > 0 {
-                let chunk = remaining.min(u16::MAX as u32) as u16;
+                let chunk = remaining.min(u32::from(u16::MAX)) as u16;
                 commands.push(VgmCommand::Wait { samples: chunk });
                 remaining -= u32::from(chunk);
             }
@@ -239,7 +249,7 @@ pub fn vgm_from_timed_sound_writes(
     if tail_wait > 0 {
         let mut remaining = tail_wait;
         while remaining > 0 {
-            let chunk = remaining.min(u16::MAX as u32) as u16;
+            let chunk = remaining.min(u32::from(u16::MAX)) as u16;
             commands.push(VgmCommand::Wait { samples: chunk });
             remaining -= u32::from(chunk);
         }
@@ -262,6 +272,7 @@ pub fn vgm_from_timed_sound_writes(
 }
 
 /// Converts timed live YM2612 writes into a replayable VGM stream.
+#[must_use]
 pub fn vgm_from_timed_ym2612_writes(
     writes: &[TimedYm2612Write],
     start_tick: u64,
@@ -354,8 +365,7 @@ fn soundlog_document_from_vgm(vgm: &Vgm) -> Result<soundlog::VgmDocument, String
             VgmCommand::End => {}
             VgmCommand::DacWrite { .. } | VgmCommand::Unknown { .. } => {
                 return Err(format!(
-                    "soundlog document conversion does not support command {:?}",
-                    command
+                    "soundlog document conversion does not support command {command:?}"
                 ));
             }
         }
@@ -366,6 +376,10 @@ fn soundlog_document_from_vgm(vgm: &Vgm) -> Result<soundlog::VgmDocument, String
 
 /// Extract structured YM2612 musical events from timed live writes using the
 /// `soundlog` chip-state tracker.
+///
+/// # Errors
+///
+/// Returns a message if `soundlog` rejects the replayed write stream.
 pub fn extract_ym2612_state_events_from_timed_writes(
     writes: &[TimedYm2612Write],
     start_tick: u64,
@@ -499,7 +513,9 @@ fn parse_commands(data: &[u8], mut offset: usize, dac_data: &mut Vec<u8>) -> Vec
             // Short wait (1-16 samples)
             0x70..=0x7F => {
                 let n = (cmd & 0x0F) + 1;
-                commands.push(VgmCommand::Wait { samples: n as u16 });
+                commands.push(VgmCommand::Wait {
+                    samples: u16::from(n),
+                });
             }
             // YM2612 DAC write from data bank + wait 0-15 samples.
             // Reads one byte from the data bank at `dac_stream_offset` and
@@ -563,7 +579,7 @@ fn parse_commands(data: &[u8], mut offset: usize, dac_data: &mut Vec<u8>) -> Vec
     commands
 }
 
-fn read_u32_le(data: &[u8], offset: usize) -> u32 {
+const fn read_u32_le(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         data[offset],
         data[offset + 1],
@@ -593,13 +609,15 @@ pub struct VgmBuilder {
 }
 
 impl VgmBuilder {
-    pub fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             commands: Vec::new(),
         }
     }
 
     /// Write a YM2612 register. `port` is 0 (channels 1-3) or 1 (channels 4-6).
+    #[must_use]
     pub fn ym_write(mut self, port: u8, reg: u8, val: u8) -> Self {
         self.commands.push(match port {
             0 => VgmCommand::Ym2612Port0 { reg, val },
@@ -609,23 +627,26 @@ impl VgmBuilder {
     }
 
     /// Write to the PSG.
+    #[must_use]
     pub fn psg_write(mut self, val: u8) -> Self {
         self.commands.push(VgmCommand::Psg { val });
         self
     }
 
     /// Wait for `samples` samples at 44100 Hz.
+    #[must_use]
     pub fn wait(mut self, samples: u32) -> Self {
         let mut remaining = samples;
         while remaining > 0 {
-            let n = remaining.min(u16::MAX as u32) as u16;
+            let n = remaining.min(u32::from(u16::MAX)) as u16;
             self.commands.push(VgmCommand::Wait { samples: n });
-            remaining -= n as u32;
+            remaining -= u32::from(n);
         }
         self
     }
 
     /// Wait for `ms` milliseconds.
+    #[must_use]
     pub fn wait_ms(self, ms: u32) -> Self {
         self.wait((44100 * ms) / 1000)
     }
@@ -634,6 +655,7 @@ impl VgmBuilder {
     ///
     /// Sets algorithm 7 (all carriers), configures operator 1 (slot 0) with
     /// the given TL and AR, and keys on. Other operators are silenced (TL=127).
+    #[must_use]
     pub fn single_op_tone(self, fnum: u16, block: u8, tl: u8, ar: u8) -> Self {
         let fnum_hi = ((block & 7) << 3) | ((fnum >> 8) & 0x07) as u8;
         let fnum_lo = (fnum & 0xFF) as u8;
@@ -675,6 +697,7 @@ impl VgmBuilder {
     /// Register slot mapping: slot 0=op1(+0x00), slot 2=op2(+0x08),
     /// slot 1=op3(+0x04), slot 3=op4(+0x0C).
     #[allow(clippy::too_many_arguments)]
+    #[must_use]
     pub fn two_op_fm(
         self,
         fnum: u16,
@@ -720,6 +743,7 @@ impl VgmBuilder {
     }
 
     /// Finalize and produce a `Vgm` struct.
+    #[must_use]
     pub fn build(mut self) -> Vgm {
         // Ensure we have an End command
         if !self
@@ -734,7 +758,7 @@ impl VgmBuilder {
             .commands
             .iter()
             .map(|c| match c {
-                VgmCommand::Wait { samples } => *samples as u32,
+                VgmCommand::Wait { samples } => u32::from(*samples),
                 _ => 0,
             })
             .sum();
@@ -771,9 +795,9 @@ pub struct VgmRenderer {
     psg: Psg,
     /// Output sample rate (44100 Hz for VGM).
     output_rate: f64,
-    /// YM2612 native rate: master_clock / 144 (~53267 Hz).
+    /// YM2612 native rate: `master_clock` / 144 (~53267 Hz).
     ym_native_rate: f64,
-    /// PSG native rate: sn76489_clock / 16 (~223 kHz).
+    /// PSG native rate: `sn76489_clock` / 16 (~223 kHz).
     psg_native_rate: f64,
     /// Fractional YM sample accumulator for downsampling.
     ym_phase: f64,
@@ -784,22 +808,25 @@ pub struct VgmRenderer {
 }
 
 impl VgmRenderer {
+    #[must_use]
     pub fn new() -> Self {
         Self::with_clocks(7_670_453, 3_579_545)
     }
 
+    #[must_use]
     pub fn with_clock(ym_clock: u32) -> Self {
         Self::with_clocks(ym_clock, 3_579_545)
     }
 
+    #[must_use]
     pub fn with_clocks(ym_clock: u32, psg_clock: u32) -> Self {
         let ym_native_rate = if ym_clock > 0 {
-            ym_clock as f64 / 144.0
+            f64::from(ym_clock) / 144.0
         } else {
             53267.0
         };
         let psg_native_rate = if psg_clock > 0 {
-            psg_clock as f64 / 16.0
+            f64::from(psg_clock) / 16.0
         } else {
             223721.0
         };
@@ -841,11 +868,11 @@ impl VgmRenderer {
                         self.ym.write_data(0, byte);
                     }
                     if wait > 0 {
-                        self.render_samples(wait as u32, &mut output);
+                        self.render_samples(u32::from(wait), &mut output);
                     }
                 }
                 VgmCommand::Wait { samples } => {
-                    self.render_samples(samples as u32, &mut output);
+                    self.render_samples(u32::from(samples), &mut output);
                 }
                 VgmCommand::End => break,
                 VgmCommand::Unknown { .. } => {}
@@ -873,13 +900,16 @@ impl VgmRenderer {
             while self.ym_phase >= 1.0 {
                 self.ym_phase -= 1.0;
                 let (l, r) = self.ym.output_sample();
-                left_acc += l as f64;
-                right_acc += r as f64;
+                left_acc += f64::from(l);
+                right_acc += f64::from(r);
                 ym_count += 1;
             }
 
             let (ym_l, ym_r) = if ym_count > 0 {
-                (left_acc / ym_count as f64, right_acc / ym_count as f64)
+                (
+                    left_acc / f64::from(ym_count),
+                    right_acc / f64::from(ym_count),
+                )
             } else {
                 (0.0, 0.0)
             };
@@ -892,12 +922,12 @@ impl VgmRenderer {
             while self.psg_phase >= 1.0 {
                 self.psg_phase -= 1.0;
                 self.psg.clock_tick();
-                psg_acc += self.psg.sample() as f64;
+                psg_acc += f64::from(self.psg.sample());
                 psg_count += 1;
             }
 
             let psg_sample = if psg_count > 0 {
-                (psg_acc / psg_count as f64) * self.psg_mix
+                (psg_acc / f64::from(psg_count)) * self.psg_mix
             } else {
                 0.0
             };
@@ -909,12 +939,14 @@ impl VgmRenderer {
     }
 
     /// Access the underlying YM2612 (for inspection in tests).
-    pub fn ym(&self) -> &Ym2612 {
+    #[must_use]
+    pub const fn ym(&self) -> &Ym2612 {
         &self.ym
     }
 
     /// Access the underlying PSG (for inspection in tests).
-    pub fn psg(&self) -> &Psg {
+    #[must_use]
+    pub const fn psg(&self) -> &Psg {
         &self.psg
     }
 }
@@ -1079,7 +1111,7 @@ impl AudioFilterState {
         Self::Flat { last_output: 0.0 }
     }
 
-    fn from_spec(spec: AudioFilterSpec) -> Self {
+    const fn from_spec(spec: AudioFilterSpec) -> Self {
         match spec {
             AudioFilterSpec::Flat => Self::flat(),
             AudioFilterSpec::FirstOrder { b0, b1, a1 } => {
@@ -1169,7 +1201,7 @@ fn trigger_ym_channel_pan_edge_persistence(
     pan_masks[channel] = next_mask;
 }
 
-fn ym_key_channel_from_write(port: u8, addr: u8, value: u8) -> Option<usize> {
+const fn ym_key_channel_from_write(port: u8, addr: u8, value: u8) -> Option<usize> {
     if port != 0 || addr != 0x28 {
         return None;
     }
@@ -1302,6 +1334,7 @@ impl Default for CoreAudioRenderer {
 }
 
 impl CoreAudioRenderer {
+    #[must_use]
     pub fn new() -> Self {
         Self::with_clocks_and_audio_output_config(
             7_670_453,
@@ -1310,30 +1343,34 @@ impl CoreAudioRenderer {
         )
     }
 
+    #[must_use]
     pub fn with_audio_output_config(config: AudioOutputConfig) -> Self {
         Self::with_clocks_and_audio_output_config(7_670_453, 3_579_545, config)
     }
 
+    #[must_use]
     pub fn with_clock(ym_clock: u32) -> Self {
         Self::with_clocks(ym_clock, 3_579_545)
     }
 
+    #[must_use]
     pub fn with_clocks(ym_clock: u32, psg_clock: u32) -> Self {
         Self::with_clocks_and_audio_output_config(ym_clock, psg_clock, AudioOutputConfig::default())
     }
 
+    #[must_use]
     pub fn with_clocks_and_audio_output_config(
         ym_clock: u32,
         psg_clock: u32,
         config: AudioOutputConfig,
     ) -> Self {
         let ym_native_rate = if ym_clock > 0 {
-            ym_clock as f64 / 144.0
+            f64::from(ym_clock) / 144.0
         } else {
             7_670_454.0 / 144.0
         };
         let psg_native_rate = if psg_clock > 0 {
-            psg_clock as f64 / 16.0
+            f64::from(psg_clock) / 16.0
         } else {
             3_579_545.0 / 16.0
         };
@@ -1394,7 +1431,7 @@ impl CoreAudioRenderer {
     }
 
     #[must_use]
-    pub fn audio_output_config(&self) -> AudioOutputConfig {
+    pub const fn audio_output_config(&self) -> AudioOutputConfig {
         self.audio_output_config
     }
 
@@ -1493,11 +1530,11 @@ impl CoreAudioRenderer {
                         self.ym.write_data(0, byte);
                     }
                     if wait > 0 {
-                        self.render_samples(wait as u32, &mut output);
+                        self.render_samples(u32::from(wait), &mut output);
                     }
                 }
                 VgmCommand::Wait { samples } => {
-                    self.render_samples(samples as u32, &mut output);
+                    self.render_samples(u32::from(samples), &mut output);
                 }
                 VgmCommand::End => break,
                 VgmCommand::Unknown { .. } => {}
@@ -1507,7 +1544,7 @@ impl CoreAudioRenderer {
         output
     }
 
-    /// Render writes in the same scanline-batched order as GenesisCore::step_frame.
+    /// Render writes in the same scanline-batched order as `GenesisCore::step_frame`.
     pub fn render_scanline_batched_writes(
         &mut self,
         ym_writes: &[TimedYm2612Write],
@@ -1723,17 +1760,17 @@ impl CoreAudioRenderer {
             }
 
             let filtered_left = if ym_count > 0 {
-                (ym_left_acc / ym_count as f64) as f32
+                (ym_left_acc / f64::from(ym_count)) as f32
             } else {
                 self.ym_filter_left.last_output()
             };
             let filtered_right = if ym_count > 0 {
-                (ym_right_acc / ym_count as f64) as f32
+                (ym_right_acc / f64::from(ym_count)) as f32
             } else {
                 self.ym_filter_right.last_output()
             };
             let psg_out = if psg_count > 0 {
-                (psg_acc / psg_count as f64) as f32
+                (psg_acc / f64::from(psg_count)) as f32
             } else {
                 self.psg_filter.last_output()
             };
@@ -1774,12 +1811,12 @@ impl CoreAudioRenderer {
             }
 
             let filtered_left = if ym_count > 0 {
-                (ym_left_acc / ym_count as f64) as f32
+                (ym_left_acc / f64::from(ym_count)) as f32
             } else {
                 self.ym_filter_left.last_output()
             };
             let filtered_right = if ym_count > 0 {
-                (ym_right_acc / ym_count as f64) as f32
+                (ym_right_acc / f64::from(ym_count)) as f32
             } else {
                 self.ym_filter_right.last_output()
             };
@@ -1794,7 +1831,7 @@ impl CoreAudioRenderer {
                 psg_count += 1;
             }
             let psg_out = if psg_count > 0 {
-                (psg_acc / psg_count as f64) as f32
+                (psg_acc / f64::from(psg_count)) as f32
             } else {
                 self.psg_filter.last_output()
             };
@@ -1814,15 +1851,17 @@ impl Default for VgmRenderer {
 // ── Audio analysis utilities ────────────────────────────────────────────
 
 /// Compute RMS energy of a slice of samples.
+#[must_use]
 pub fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
 /// Count zero crossings in a mono signal. Useful for estimating frequency.
+#[must_use]
 pub fn zero_crossings(samples: &[f32]) -> u32 {
     samples
         .windows(2)
@@ -1832,6 +1871,7 @@ pub fn zero_crossings(samples: &[f32]) -> u32 {
 
 /// Estimate fundamental frequency from zero crossings.
 /// `sample_rate` is typically 44100.
+#[must_use]
 pub fn estimate_frequency(mono_samples: &[f32], sample_rate: u32) -> f32 {
     let crossings = zero_crossings(mono_samples);
     if mono_samples.len() < 2 {
@@ -1843,11 +1883,13 @@ pub fn estimate_frequency(mono_samples: &[f32], sample_rate: u32) -> f32 {
 }
 
 /// Extract the left channel from stereo interleaved samples.
+#[must_use]
 pub fn left_channel(stereo: &[f32]) -> Vec<f32> {
     stereo.iter().step_by(2).copied().collect()
 }
 
 /// Extract the right channel from stereo interleaved samples.
+#[must_use]
 pub fn right_channel(stereo: &[f32]) -> Vec<f32> {
     stereo.iter().skip(1).step_by(2).copied().collect()
 }
@@ -1858,21 +1900,22 @@ pub fn peak(samples: &[f32]) -> f32 {
 }
 
 /// Cross-correlation between two signals (Pearson coefficient, -1.0 to 1.0).
+#[must_use]
 pub fn cross_correlation(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     if n == 0 {
         return 0.0;
     }
-    let mean_a: f64 = a[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
-    let mean_b: f64 = b[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+    let mean_a: f64 = a[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+    let mean_b: f64 = b[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
 
     let mut cov = 0.0f64;
     let mut var_a = 0.0f64;
     let mut var_b = 0.0f64;
 
     for i in 0..n {
-        let da = a[i] as f64 - mean_a;
-        let db = b[i] as f64 - mean_b;
+        let da = f64::from(a[i]) - mean_a;
+        let db = f64::from(b[i]) - mean_b;
         cov += da * db;
         var_a += da * da;
         var_b += db * db;
@@ -1885,6 +1928,10 @@ pub fn cross_correlation(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Save stereo interleaved f32 samples to a 16-bit WAV file.
+///
+/// # Errors
+///
+/// Returns a message if the file cannot be created or written.
 pub fn save_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
     let spec = hound::WavSpec {
         channels: 2,
@@ -1907,6 +1954,10 @@ pub fn save_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), St
 }
 
 /// Load a WAV file as stereo interleaved f32 samples.
+///
+/// # Errors
+///
+/// Returns a message if the file cannot be opened or decoded.
 pub fn load_wav(path: &Path) -> Result<(u32, Vec<f32>), String> {
     let reader = hound::WavReader::open(path).map_err(|e| format!("WAV open failed: {e}"))?;
     let spec = reader.spec();
@@ -1916,13 +1967,13 @@ pub fn load_wav(path: &Path) -> Result<(u32, Vec<f32>), String> {
             let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .into_samples::<i32>()
-                .filter_map(|s| s.ok())
+                .filter_map(Result::ok)
                 .map(|s| s as f32 / max)
                 .collect()
         }
         hound::SampleFormat::Float => reader
             .into_samples::<f32>()
-            .filter_map(|s| s.ok())
+            .filter_map(Result::ok)
             .collect(),
     };
     Ok((rate, samples))

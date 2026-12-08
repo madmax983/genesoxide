@@ -28,7 +28,7 @@ pub trait Bus {
 
 /// Returns true if `val` has even parity.
 #[inline]
-fn parity(val: u8) -> bool {
+const fn parity(val: u8) -> bool {
     val.count_ones().is_multiple_of(2)
 }
 
@@ -43,9 +43,9 @@ fn fetch_byte(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
 /// Fetches a 16-bit little-endian word at PC and advances PC by 2.
 #[inline]
 fn fetch_word(cpu: &mut Z80, bus: &mut dyn Bus) -> u16 {
-    let lo = bus.read_byte(cpu.pc) as u16;
+    let lo = u16::from(bus.read_byte(cpu.pc));
     cpu.pc = cpu.pc.wrapping_add(1);
-    let hi = bus.read_byte(cpu.pc) as u16;
+    let hi = u16::from(bus.read_byte(cpu.pc));
     cpu.pc = cpu.pc.wrapping_add(1);
     (hi << 8) | lo
 }
@@ -134,9 +134,9 @@ fn push(cpu: &mut Z80, bus: &mut dyn Bus, val: u16) {
 /// Pops a 16-bit value from the stack (low byte at SP, high byte at SP+1).
 #[inline]
 fn pop(cpu: &mut Z80, bus: &mut dyn Bus) -> u16 {
-    let lo = bus.read_byte(cpu.sp) as u16;
+    let lo = u16::from(bus.read_byte(cpu.sp));
     cpu.sp = cpu.sp.wrapping_add(1);
-    let hi = bus.read_byte(cpu.sp) as u16;
+    let hi = u16::from(bus.read_byte(cpu.sp));
     cpu.sp = cpu.sp.wrapping_add(1);
     (hi << 8) | lo
 }
@@ -145,7 +145,7 @@ fn pop(cpu: &mut Z80, bus: &mut dyn Bus) -> u16 {
 
 /// Sets S, Z, X, Y flags from an 8-bit result. Does NOT touch other flags.
 #[inline]
-fn set_sz_xy(cpu: &mut Z80, result: u8) {
+const fn set_sz_xy(cpu: &mut Z80, result: u8) {
     cpu.set_flag(FLAG_S, result & 0x80 != 0);
     cpu.set_flag(FLAG_Z, result == 0);
     cpu.set_flag(FLAG_X, result & FLAG_X != 0);
@@ -164,7 +164,7 @@ fn set_sz_xy(cpu: &mut Z80, result: u8) {
 /// adjustment derived from the carry, the transferred byte's sign, and the
 /// post-decrement value of B.
 #[inline]
-fn block_io_repeat(cpu: &mut Z80, val: u8) {
+const fn block_io_repeat(cpu: &mut Z80, val: u8) {
     cpu.pc = cpu.pc.wrapping_sub(2);
     cpu.wz = cpu.pc.wrapping_add(1);
 
@@ -178,7 +178,7 @@ fn block_io_repeat(cpu: &mut Z80, val: u8) {
     let (hf, pv) = if cpu.flag(FLAG_C) {
         if val & 0x80 != 0 {
             (
-                b & 0x0F == 0x00,
+                b.trailing_zeros() >= 4,
                 base_pv ^ parity(b.wrapping_sub(1) & 7) ^ true,
             )
         } else {
@@ -198,7 +198,7 @@ fn block_io_repeat(cpu: &mut Z80, val: u8) {
 #[inline]
 fn alu_add(cpu: &mut Z80, val: u8) {
     let a = cpu.a;
-    let result16 = a as u16 + val as u16;
+    let result16 = u16::from(a) + u16::from(val);
     let result = result16 as u8;
     cpu.f = 0;
     set_sz_xy(cpu, result);
@@ -217,8 +217,8 @@ fn alu_add(cpu: &mut Z80, val: u8) {
 #[inline]
 fn alu_adc(cpu: &mut Z80, val: u8) {
     let a = cpu.a;
-    let carry = if cpu.flag(FLAG_C) { 1u16 } else { 0 };
-    let result16 = a as u16 + val as u16 + carry;
+    let carry = u16::from(cpu.flag(FLAG_C));
+    let result16 = u16::from(a) + u16::from(val) + carry;
     let result = result16 as u8;
     cpu.f = 0;
     set_sz_xy(cpu, result);
@@ -244,7 +244,7 @@ fn alu_sub(cpu: &mut Z80, val: u8) {
         FLAG_PV,
         ((a ^ val) & 0x80 != 0) && ((a ^ result) & 0x80 != 0),
     );
-    cpu.set_flag(FLAG_C, (a as u16) < (val as u16));
+    cpu.set_flag(FLAG_C, u16::from(a) < u16::from(val));
     cpu.a = result;
 }
 
@@ -252,8 +252,10 @@ fn alu_sub(cpu: &mut Z80, val: u8) {
 #[inline]
 fn alu_sbc(cpu: &mut Z80, val: u8) {
     let a = cpu.a;
-    let carry = if cpu.flag(FLAG_C) { 1u16 } else { 0 };
-    let result16 = (a as u16).wrapping_sub(val as u16).wrapping_sub(carry);
+    let carry = u16::from(cpu.flag(FLAG_C));
+    let result16 = u16::from(a)
+        .wrapping_sub(u16::from(val))
+        .wrapping_sub(carry);
     let result = result16 as u8;
     cpu.f = FLAG_N;
     set_sz_xy(cpu, result);
@@ -262,13 +264,13 @@ fn alu_sbc(cpu: &mut Z80, val: u8) {
         FLAG_PV,
         ((a ^ val) & 0x80 != 0) && ((a ^ result) & 0x80 != 0),
     );
-    cpu.set_flag(FLAG_C, (a as u16) < (val as u16) + carry);
+    cpu.set_flag(FLAG_C, u16::from(a) < u16::from(val) + carry);
     cpu.a = result;
 }
 
 /// AND val.
 #[inline]
-fn alu_and(cpu: &mut Z80, val: u8) {
+const fn alu_and(cpu: &mut Z80, val: u8) {
     cpu.a &= val;
     let result = cpu.a;
     cpu.f = FLAG_H; // H = 1, N = 0, C = 0
@@ -278,7 +280,7 @@ fn alu_and(cpu: &mut Z80, val: u8) {
 
 /// XOR val.
 #[inline]
-fn alu_xor(cpu: &mut Z80, val: u8) {
+const fn alu_xor(cpu: &mut Z80, val: u8) {
     cpu.a ^= val;
     let result = cpu.a;
     cpu.f = 0; // H = 0, N = 0, C = 0
@@ -288,7 +290,7 @@ fn alu_xor(cpu: &mut Z80, val: u8) {
 
 /// OR val.
 #[inline]
-fn alu_or(cpu: &mut Z80, val: u8) {
+const fn alu_or(cpu: &mut Z80, val: u8) {
     cpu.a |= val;
     let result = cpu.a;
     cpu.f = 0; // H = 0, N = 0, C = 0
@@ -312,12 +314,12 @@ fn alu_cp(cpu: &mut Z80, val: u8) {
         FLAG_PV,
         ((a ^ val) & 0x80 != 0) && ((a ^ result) & 0x80 != 0),
     );
-    cpu.set_flag(FLAG_C, (a as u16) < (val as u16));
+    cpu.set_flag(FLAG_C, u16::from(a) < u16::from(val));
 }
 
 /// INC val — returns new value, sets flags (C unchanged).
 #[inline]
-fn alu_inc(cpu: &mut Z80, val: u8) -> u8 {
+const fn alu_inc(cpu: &mut Z80, val: u8) -> u8 {
     let result = val.wrapping_add(1);
     // Preserve carry flag
     let old_c = cpu.flag(FLAG_C);
@@ -332,12 +334,12 @@ fn alu_inc(cpu: &mut Z80, val: u8) -> u8 {
 
 /// DEC val — returns new value, sets flags (C unchanged).
 #[inline]
-fn alu_dec(cpu: &mut Z80, val: u8) -> u8 {
+const fn alu_dec(cpu: &mut Z80, val: u8) -> u8 {
     let result = val.wrapping_sub(1);
     let old_c = cpu.flag(FLAG_C);
     cpu.f = FLAG_N;
     set_sz_xy(cpu, result);
-    cpu.set_flag(FLAG_H, val & 0x0F == 0);
+    cpu.set_flag(FLAG_H, val.trailing_zeros() >= 4);
     cpu.set_flag(FLAG_PV, val == 0x80);
     cpu.set_flag(FLAG_C, old_c);
     result
@@ -498,8 +500,8 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
         // 0x09: ADD HL,BC  0x19: ADD HL,DE  0x29: ADD HL,HL  0x39: ADD HL,SP
         0x09 | 0x19 | 0x29 | 0x39 => {
             let pair = (opcode >> 4) & 0x03;
-            let hl = cpu.hl() as u32;
-            let rr = read_reg16(cpu, pair) as u32;
+            let hl = u32::from(cpu.hl());
+            let rr = u32::from(read_reg16(cpu, pair));
             let result = hl + rr;
             cpu.set_hl(result as u16);
             // Preserve S, Z, PV
@@ -560,7 +562,7 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
 
         // ── RLA ───────────────────────────────────────────────────
         0x17 => {
-            let old_carry = if cpu.flag(FLAG_C) { 1u8 } else { 0 };
+            let old_carry = u8::from(cpu.flag(FLAG_C));
             let bit7 = (cpu.a >> 7) & 1;
             cpu.a = (cpu.a << 1) | old_carry;
             cpu.set_flag(FLAG_C, bit7 != 0);
@@ -1047,7 +1049,7 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
     // instruction that modified F, and 0 if F was left untouched. SCF/CCF read
     // it to reconstruct their undocumented X/Y flags. Prefixed instructions set
     // Q themselves (the DD/FD/ED/CB fetch resets it before the real opcode runs).
-    cpu.q = if cpu.f != f_before { cpu.f } else { 0 };
+    cpu.q = if cpu.f == f_before { 0 } else { cpu.f };
 
     cycles
 }
@@ -1089,7 +1091,7 @@ fn execute_cb(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
                 }
                 2 => {
                     // RL
-                    let old_c = if cpu.flag(FLAG_C) { 1u8 } else { 0 };
+                    let old_c = u8::from(cpu.flag(FLAG_C));
                     let bit7 = (val >> 7) & 1;
                     let r = (val << 1) | old_c;
                     cpu.f = 0;
@@ -1263,8 +1265,10 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             let pair = (sub >> 4) & 0x03;
             let hl = cpu.hl();
             let rr = read_reg16_ed(cpu, pair);
-            let carry = if cpu.flag(FLAG_C) { 1u32 } else { 0 };
-            let result32 = (hl as u32).wrapping_sub(rr as u32).wrapping_sub(carry);
+            let carry = u32::from(cpu.flag(FLAG_C));
+            let result32 = u32::from(hl)
+                .wrapping_sub(u32::from(rr))
+                .wrapping_sub(carry);
             let result = result32 as u16;
             cpu.set_hl(result);
 
@@ -1276,9 +1280,9 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             let hl_s = hl as i16;
             let rr_s = rr as i16;
             let c_s = carry as i16;
-            let expected = (hl_s as i32) - (rr_s as i32) - (c_s as i32);
+            let expected = i32::from(hl_s) - i32::from(rr_s) - i32::from(c_s);
             cpu.set_flag(FLAG_PV, !(-32768..=32767).contains(&expected));
-            cpu.set_flag(FLAG_C, (hl as u32) < (rr as u32) + carry);
+            cpu.set_flag(FLAG_C, u32::from(hl) < u32::from(rr) + carry);
             let high = (result >> 8) as u8;
             cpu.set_flag(FLAG_X, high & FLAG_X != 0);
             cpu.set_flag(FLAG_Y, high & FLAG_Y != 0);
@@ -1290,8 +1294,8 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             let pair = (sub >> 4) & 0x03;
             let hl = cpu.hl();
             let rr = read_reg16_ed(cpu, pair);
-            let carry = if cpu.flag(FLAG_C) { 1u32 } else { 0 };
-            let result32 = (hl as u32) + (rr as u32) + carry;
+            let carry = u32::from(cpu.flag(FLAG_C));
+            let result32 = u32::from(hl) + u32::from(rr) + carry;
             let result = result32 as u16;
             cpu.set_hl(result);
 
@@ -1302,7 +1306,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             let hl_s = hl as i16;
             let rr_s = rr as i16;
             let c_s = carry as i16;
-            let expected = (hl_s as i32) + (rr_s as i32) + (c_s as i32);
+            let expected = i32::from(hl_s) + i32::from(rr_s) + i32::from(c_s);
             cpu.set_flag(FLAG_PV, !(-32768..=32767).contains(&expected));
             cpu.set_flag(FLAG_C, result32 > 0xFFFF);
             let high = (result >> 8) as u8;
@@ -1490,7 +1494,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_flag(FLAG_H, hf);
             cpu.set_flag(FLAG_PV, cpu.bc() != 0);
             cpu.set_flag(FLAG_C, old_c);
-            let n = result.wrapping_sub(if hf { 1 } else { 0 });
+            let n = result.wrapping_sub(u8::from(hf));
             cpu.set_flag(FLAG_X, n & 0x08 != 0); // bit 3
             cpu.set_flag(FLAG_Y, n & 0x02 != 0); // bit 1
             16
@@ -1510,7 +1514,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_flag(FLAG_H, hf);
             cpu.set_flag(FLAG_PV, cpu.bc() != 0);
             cpu.set_flag(FLAG_C, old_c);
-            let n = result.wrapping_sub(if hf { 1 } else { 0 });
+            let n = result.wrapping_sub(u8::from(hf));
             cpu.set_flag(FLAG_X, n & 0x08 != 0);
             cpu.set_flag(FLAG_Y, n & 0x02 != 0);
             16
@@ -1528,7 +1532,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             // S, H, PV, C are "undefined" per Zilog but jsmoo expects specific values
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.c.wrapping_add(1) as u16;
+            let k = u16::from(val) + u16::from(cpu.c.wrapping_add(1));
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1544,7 +1548,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_sub(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.c.wrapping_sub(1) as u16;
+            let k = u16::from(val) + u16::from(cpu.c.wrapping_sub(1));
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1560,7 +1564,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_add(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.l as u16;
+            let k = u16::from(val) + u16::from(cpu.l);
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1576,7 +1580,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_sub(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.l as u16;
+            let k = u16::from(val) + u16::from(cpu.l);
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1660,7 +1664,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
                 cpu.set_flag(FLAG_Y, pch & FLAG_Y != 0);
                 21
             } else {
-                let n = result.wrapping_sub(if hf { 1 } else { 0 });
+                let n = result.wrapping_sub(u8::from(hf));
                 cpu.set_flag(FLAG_X, n & 0x08 != 0);
                 cpu.set_flag(FLAG_Y, n & 0x02 != 0);
                 16
@@ -1690,7 +1694,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
                 cpu.set_flag(FLAG_Y, pch & FLAG_Y != 0);
                 21
             } else {
-                let n = result.wrapping_sub(if hf { 1 } else { 0 });
+                let n = result.wrapping_sub(u8::from(hf));
                 cpu.set_flag(FLAG_X, n & 0x08 != 0);
                 cpu.set_flag(FLAG_Y, n & 0x02 != 0);
                 16
@@ -1706,7 +1710,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_add(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.c.wrapping_add(1) as u16;
+            let k = u16::from(val) + u16::from(cpu.c.wrapping_add(1));
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1727,7 +1731,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_sub(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.c.wrapping_sub(1) as u16;
+            let k = u16::from(val) + u16::from(cpu.c.wrapping_sub(1));
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1748,7 +1752,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_add(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.l as u16;
+            let k = u16::from(val) + u16::from(cpu.l);
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1769,7 +1773,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
             cpu.set_hl(cpu.hl().wrapping_sub(1));
             set_sz_xy(cpu, cpu.b);
             cpu.set_flag(FLAG_N, val & 0x80 != 0);
-            let k = val as u16 + cpu.l as u16;
+            let k = u16::from(val) + u16::from(cpu.l);
             cpu.set_flag(FLAG_H, k > 255);
             cpu.set_flag(FLAG_C, k > 255);
             cpu.set_flag(FLAG_PV, parity(((k & 7) as u8) ^ cpu.b));
@@ -1790,7 +1794,7 @@ fn execute_ed(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8) -> u8 {
 
 /// Reads the high byte of IX or IY.
 #[inline]
-fn index_high(cpu: &Z80, is_ix: bool) -> u8 {
+const fn index_high(cpu: &Z80, is_ix: bool) -> u8 {
     if is_ix {
         (cpu.ix >> 8) as u8
     } else {
@@ -1800,19 +1804,19 @@ fn index_high(cpu: &Z80, is_ix: bool) -> u8 {
 
 /// Reads the low byte of IX or IY.
 #[inline]
-fn index_low(cpu: &Z80, is_ix: bool) -> u8 {
+const fn index_low(cpu: &Z80, is_ix: bool) -> u8 {
     if is_ix { cpu.ix as u8 } else { cpu.iy as u8 }
 }
 
 /// Reads the full IX or IY register.
 #[inline]
-fn index_reg(cpu: &Z80, is_ix: bool) -> u16 {
+const fn index_reg(cpu: &Z80, is_ix: bool) -> u16 {
     if is_ix { cpu.ix } else { cpu.iy }
 }
 
 /// Sets the full IX or IY register.
 #[inline]
-fn set_index_reg(cpu: &mut Z80, is_ix: bool, val: u16) {
+const fn set_index_reg(cpu: &mut Z80, is_ix: bool, val: u16) {
     if is_ix {
         cpu.ix = val;
     } else {
@@ -1887,7 +1891,7 @@ fn read_reg16_indexed(cpu: &Z80, pair: u8, is_ix: bool) -> u16 {
     }
 }
 
-/// Executes a DD/FD-prefixed opcode. is_ix = true for DD (IX), false for FD (IY).
+/// Executes a DD/FD-prefixed opcode. `is_ix` = true for DD (IX), false for FD (IY).
 /// Returns total T-states for the prefixed instruction.
 fn execute_ddfd(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8, is_ix: bool) -> u8 {
     // The DD/FD prefix fetch does not modify F, so it resets Q to 0. A
@@ -2007,8 +2011,8 @@ fn execute_ddfd(cpu: &mut Z80, bus: &mut dyn Bus, sub: u8, is_ix: bool) -> u8 {
         // ── ADD IX/IY,rr — 0x09,0x19,0x29,0x39
         0x09 | 0x19 | 0x29 | 0x39 => {
             let pair = (sub >> 4) & 0x03;
-            let idx = index_reg(cpu, is_ix) as u32;
-            let rr = read_reg16_indexed(cpu, pair, is_ix) as u32;
+            let idx = u32::from(index_reg(cpu, is_ix));
+            let rr = u32::from(read_reg16_indexed(cpu, pair, is_ix));
             let result = idx + rr;
             set_index_reg(cpu, is_ix, result as u16);
             // Preserve S, Z, PV
@@ -2249,7 +2253,7 @@ fn execute_ddfd_cb(cpu: &mut Z80, bus: &mut dyn Bus, op: u8, addr: u16) -> u8 {
                 }
                 2 => {
                     // RL
-                    let old_c = if cpu.flag(FLAG_C) { 1u8 } else { 0 };
+                    let old_c = u8::from(cpu.flag(FLAG_C));
                     let bit7 = (val >> 7) & 1;
                     let r = (val << 1) | old_c;
                     cpu.f = 0;

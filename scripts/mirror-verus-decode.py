@@ -24,16 +24,17 @@ code=src[:src.index('#[cfg(test)]')]
 lines=[]
 for l in code.split('\n'):
     st=l.strip()
-    if st.startswith('//!') or st.startswith('///') or st.startswith('#['):
+    if st.startswith(('//!', '///', '#[', '#![')):
         continue
     lines.append(l)
 code='\n'.join(lines)
+# before the cuts below, which search for `pub fn decode_ea(`
+code=code.replace('const fn','fn')
 # drop AddressingMode enum and decode_ea (not part of the proof)
 a=code.index('pub enum AddressingMode'); b=code.index('}\n',a)+2
 code=code[:a]+code[b:]
 a=code.index('pub fn decode_ea('); b=code.index('\n}\n',a)+3
 code=code[:a]+code[b:]
-code=code.replace('const fn','fn')
 code=re.sub(r'>> (\d+)\b', r'>> \1u16', code)
 
 def sig(name_sig, extra):

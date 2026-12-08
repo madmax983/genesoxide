@@ -83,8 +83,8 @@ const fn mask_value(val: u32, size: InstructionSize) -> u32 {
 #[must_use]
 fn sign_extend(val: u32, size: InstructionSize) -> u32 {
     match size {
-        InstructionSize::Byte => (val as u8) as i8 as i32 as u32,
-        InstructionSize::Word => (val as u16) as i16 as i32 as u32,
+        InstructionSize::Byte => i32::from((val as u8) as i8) as u32,
+        InstructionSize::Word => i32::from((val as u16) as i16) as u32,
         InstructionSize::Long => val,
     }
 }
@@ -123,7 +123,7 @@ fn write_long(bus: &mut dyn Bus, addr: u32, val: u32) {
 
 /// Decodes the 6-bit EA from the opcode (source position: bits 5-3 = mode, bits 2-0 = reg).
 #[must_use]
-fn src_ea(opcode: u16) -> AddressingMode {
+const fn src_ea(opcode: u16) -> AddressingMode {
     let mode = ((opcode >> 3) & 7) as u8;
     let reg = (opcode & 7) as u8;
     decode::decode_ea(mode, reg)
@@ -131,7 +131,7 @@ fn src_ea(opcode: u16) -> AddressingMode {
 
 /// Decodes the destination EA for MOVE instructions (bits 11-9 = reg, bits 8-6 = mode).
 #[must_use]
-fn dst_ea_move(opcode: u16) -> AddressingMode {
+const fn dst_ea_move(opcode: u16) -> AddressingMode {
     let mode = ((opcode >> 6) & 7) as u8;
     let reg = ((opcode >> 9) & 7) as u8;
     decode::decode_ea(mode, reg)
@@ -227,7 +227,7 @@ fn ea_calc_cycles(mode: AddressingMode, size: InstructionSize) -> u32 {
 /// True for register-direct or immediate source operands, which incur the
 /// extra +2 clocks on long ALU-to-Dn/An operations (MC68000UM).
 #[must_use]
-fn is_reg_or_imm(mode: AddressingMode) -> bool {
+const fn is_reg_or_imm(mode: AddressingMode) -> bool {
     matches!(
         mode,
         AddressingMode::DataDirect(_) | AddressingMode::AddrDirect(_) | AddressingMode::Immediate
@@ -291,18 +291,11 @@ fn cmpa_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
 #[must_use]
 fn immediate_alu_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     let long = size == InstructionSize::Long;
-    match ea {
-        AddressingMode::DataDirect(_) => {
-            if long {
-                16
-            } else {
-                8
-            }
-        }
-        _ => {
-            let e = ea_calc_cycles(ea, size);
-            if long { 20 + e } else { 12 + e }
-        }
+    if let AddressingMode::DataDirect(_) = ea {
+        if long { 16 } else { 8 }
+    } else {
+        let e = ea_calc_cycles(ea, size);
+        if long { 20 + e } else { 12 + e }
     }
 }
 
@@ -311,18 +304,11 @@ fn immediate_alu_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
 #[must_use]
 fn cmpi_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
     let long = size == InstructionSize::Long;
-    match ea {
-        AddressingMode::DataDirect(_) => {
-            if long {
-                14
-            } else {
-                8
-            }
-        }
-        _ => {
-            let e = ea_calc_cycles(ea, size);
-            if long { 12 + e } else { 8 + e }
-        }
+    if let AddressingMode::DataDirect(_) = ea {
+        if long { 14 } else { 8 }
+    } else {
+        let e = ea_calc_cycles(ea, size);
+        if long { 12 + e } else { 8 + e }
     }
 }
 
@@ -350,7 +336,7 @@ fn unary_rmw_cycles(ea: AddressingMode, size: InstructionSize) -> u32 {
 /// EA calculation cost for LEA (MC68000UM). (An) = 4; (d16,An)/(xxx).W/
 /// (d16,PC) = 8; (d8,An,Xn)/(xxx).L/(d8,PC,Xn) = 12.
 #[must_use]
-fn lea_cycles(ea: AddressingMode) -> u32 {
+const fn lea_cycles(ea: AddressingMode) -> u32 {
     match ea {
         AddressingMode::AddrIndirect(_) => 4,
         AddressingMode::AddrDisp(_) | AddressingMode::AbsShort | AddressingMode::PcDisp => 8,
@@ -420,7 +406,7 @@ fn resolve_ea(cpu: &mut Cpu, ea: AddressingMode, size: InstructionSize, bus: &mu
             addr
         }
         AddressingMode::AddrDisp(reg) => {
-            let disp = fetch_word(cpu, bus) as i16 as i32;
+            let disp = i32::from(fetch_word(cpu, bus) as i16);
             (cpu.read_a(reg) as i32).wrapping_add(disp) as u32
         }
         AddressingMode::AddrIndex(reg) => {
@@ -430,12 +416,12 @@ fn resolve_ea(cpu: &mut Cpu, ea: AddressingMode, size: InstructionSize, bus: &mu
         }
         AddressingMode::AbsShort => {
             // Sign-extends 16-bit address to 32 bits
-            fetch_word(cpu, bus) as i16 as i32 as u32
+            i32::from(fetch_word(cpu, bus) as i16) as u32
         }
         AddressingMode::AbsLong => fetch_long(cpu, bus),
         AddressingMode::PcDisp => {
             let pc = cpu.pc; // PC of the extension word
-            let disp = fetch_word(cpu, bus) as i16 as i32;
+            let disp = i32::from(fetch_word(cpu, bus) as i16);
             (pc as i32).wrapping_add(disp) as u32
         }
         AddressingMode::PcIndex => {
@@ -453,7 +439,7 @@ fn resolve_ea(cpu: &mut Cpu, ea: AddressingMode, size: InstructionSize, bus: &mu
 /// Computes a brief extension word index EA.
 /// Extension word format: D/A | Reg(3) | W/L | 0 | disp(8)
 fn compute_index_ea(cpu: &Cpu, base: u32, ext: u16) -> u32 {
-    let disp = (ext & 0xFF) as i8 as i32;
+    let disp = i32::from((ext & 0xFF) as i8);
     let idx_reg = ((ext >> 12) & 7) as u8;
     let idx_val = if ext & 0x8000 != 0 {
         cpu.read_a(idx_reg)
@@ -464,7 +450,7 @@ fn compute_index_ea(cpu: &Cpu, base: u32, ext: u16) -> u32 {
         idx_val as i32
     } else {
         // Word index (sign-extended)
-        idx_val as i16 as i32
+        i32::from(idx_val as i16)
     };
     (base as i32).wrapping_add(disp).wrapping_add(idx_val) as u32
 }
@@ -563,7 +549,7 @@ fn read_ea_with_addr(
 // ── Flag computation ─────────────────────────────────────────────────────
 
 /// Sets N and Z flags based on a result value. Clears V and C.
-fn set_flags_nz(sr: &mut StatusRegister, result: u32, size: InstructionSize) {
+const fn set_flags_nz(sr: &mut StatusRegister, result: u32, size: InstructionSize) {
     let masked = mask_value(result, size);
     sr.set_flag(StatusRegister::N, masked & msb_mask(size) != 0);
     sr.set_flag(StatusRegister::Z, masked == 0);
@@ -589,13 +575,13 @@ fn set_flags_add(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size:
     let carry = match size {
         InstructionSize::Byte => (u32::from(s as u8) + u32::from(d as u8)) > 0xFF,
         InstructionSize::Word => (u32::from(s as u16) + u32::from(d as u16)) > 0xFFFF,
-        InstructionSize::Long => (s as u64 + d as u64) > 0xFFFF_FFFF,
+        InstructionSize::Long => (u64::from(s) + u64::from(d)) > 0xFFFF_FFFF,
     };
     sr.set_flag(StatusRegister::C, carry);
     sr.set_flag(StatusRegister::X, carry);
 }
 
-/// Sets X, N, V, C flags for an extended add (ADDX): dst + src + x_in.
+/// Sets X, N, V, C flags for an extended add (ADDX): dst + src + `x_in`.
 ///
 /// Z flag is NOT touched here — the caller handles sticky-Z semantics.
 fn set_flags_addx(
@@ -622,13 +608,13 @@ fn set_flags_addx(
     let carry = match size {
         InstructionSize::Byte => d + s + x_in > 0xFF,
         InstructionSize::Word => d + s + x_in > 0xFFFF,
-        InstructionSize::Long => (d as u64) + (s as u64) + (x_in as u64) > 0xFFFF_FFFF,
+        InstructionSize::Long => u64::from(d) + u64::from(s) + u64::from(x_in) > 0xFFFF_FFFF,
     };
     sr.set_flag(StatusRegister::C, carry);
     sr.set_flag(StatusRegister::X, carry);
 }
 
-/// Sets X, N, V, C flags for an extended sub (SUBX/NEGX): dst - src - x_in.
+/// Sets X, N, V, C flags for an extended sub (SUBX/NEGX): dst - src - `x_in`.
 ///
 /// Z flag is NOT touched here — the caller handles sticky-Z semantics.
 fn set_flags_subx(
@@ -652,13 +638,19 @@ fn set_flags_subx(
     sr.set_flag(StatusRegister::V, overflow);
 
     // Borrow: three-operand unsigned underflow
-    let borrow = (s as u64) + (x_in as u64) > (d as u64);
+    let borrow = u64::from(s) + u64::from(x_in) > u64::from(d);
     sr.set_flag(StatusRegister::C, borrow);
     sr.set_flag(StatusRegister::X, borrow);
 }
 
 /// Sets all flags (X, N, Z, V, C) for a SUB operation (dst - src).
-fn set_flags_sub(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size: InstructionSize) {
+const fn set_flags_sub(
+    sr: &mut StatusRegister,
+    src: u32,
+    dst: u32,
+    result: u32,
+    size: InstructionSize,
+) {
     let s = mask_value(src, size);
     let d = mask_value(dst, size);
     let r = mask_value(result, size);
@@ -678,7 +670,13 @@ fn set_flags_sub(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size:
 }
 
 /// Sets NZVC flags for a CMP operation (like SUB but no X flag change).
-fn set_flags_cmp(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size: InstructionSize) {
+const fn set_flags_cmp(
+    sr: &mut StatusRegister,
+    src: u32,
+    dst: u32,
+    result: u32,
+    size: InstructionSize,
+) {
     let s = mask_value(src, size);
     let d = mask_value(dst, size);
     let r = mask_value(result, size);
@@ -698,7 +696,7 @@ fn set_flags_cmp(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size:
 
 /// Evaluates a 68000 condition code (4-bit field from Bcc/DBcc/Scc).
 #[must_use]
-fn evaluate_condition(sr: &StatusRegister, condition: u8) -> bool {
+const fn evaluate_condition(sr: StatusRegister, condition: u8) -> bool {
     let c = sr.flag(StatusRegister::C);
     let v = sr.flag(StatusRegister::V);
     let z = sr.flag(StatusRegister::Z);
@@ -736,7 +734,7 @@ const SR_MASK: u16 = 0xA71F;
 /// On the real 68000, changing the S bit in the status register swaps the
 /// active stack pointer. We must snapshot the current SP *before* touching
 /// SR so we don't lose the old value. Unused bits are masked to 0.
-fn update_sr(cpu: &mut Cpu, new_sr: u16) {
+const fn update_sr(cpu: &mut Cpu, new_sr: u16) {
     let was_super = cpu.sr.supervisor();
     let old_sp = if was_super { cpu.ssp } else { cpu.usp };
     cpu.sr = StatusRegister::new(new_sr & SR_MASK);
@@ -1034,7 +1032,7 @@ fn exec_movea(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn B
 
 fn exec_moveq(cpu: &mut Cpu, opcode: u16) -> u32 {
     let reg = ((opcode >> 9) & 7) as usize;
-    let data = (opcode & 0xFF) as i8 as i32 as u32;
+    let data = i32::from((opcode & 0xFF) as i8) as u32;
     cpu.d[reg] = data;
     set_flags_nz(&mut cpu.sr, data, InstructionSize::Long);
     4
@@ -1064,92 +1062,86 @@ fn exec_movem(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn B
 
     if direction == 0 {
         // Register to memory
-        match ea {
-            AddressingMode::AddrPreDec(reg) => {
-                // Predecrement mode: the mask bits are REVERSED compared to
-                // other modes. Bit 0 = A7, bit 7 = A0, bit 8 = D7, bit 15 = D0.
-                // We iterate from bit 0 up: A7 stored first (at highest addr),
-                // D0 stored last (at lowest addr).
-                let mut addr = cpu.read_a(reg);
-                for i in 0..16u16 {
-                    if mask & (1 << i) != 0 {
-                        addr = addr.wrapping_sub(step);
-                        // Reversed mapping: bits 0-7 = A7..A0, bits 8-15 = D7..D0
-                        let val = if i < 8 {
-                            cpu.read_a(7 - i as u8)
-                        } else {
-                            cpu.d[(15 - i) as usize]
-                        };
-                        if size == InstructionSize::Long {
-                            write_long(bus, addr & 0x00FF_FFFF, val);
-                        } else {
-                            bus.write_word(addr & 0x00FF_FFFF, val as u16);
-                        }
+        if let AddressingMode::AddrPreDec(reg) = ea {
+            // Predecrement mode: the mask bits are REVERSED compared to
+            // other modes. Bit 0 = A7, bit 7 = A0, bit 8 = D7, bit 15 = D0.
+            // We iterate from bit 0 up: A7 stored first (at highest addr),
+            // D0 stored last (at lowest addr).
+            let mut addr = cpu.read_a(reg);
+            for i in 0..16u16 {
+                if mask & (1 << i) != 0 {
+                    addr = addr.wrapping_sub(step);
+                    // Reversed mapping: bits 0-7 = A7..A0, bits 8-15 = D7..D0
+                    let val = if i < 8 {
+                        cpu.read_a(7 - i as u8)
+                    } else {
+                        cpu.d[(15 - i) as usize]
+                    };
+                    if size == InstructionSize::Long {
+                        write_long(bus, addr & 0x00FF_FFFF, val);
+                    } else {
+                        bus.write_word(addr & 0x00FF_FFFF, val as u16);
                     }
                 }
-                cpu.write_a(reg, addr);
             }
-            _ => {
-                // Normal modes: registers stored D0..D7, A0..A7
-                let mut addr = resolve_ea(cpu, ea, size, bus);
-                for i in 0..16u16 {
-                    if mask & (1 << i) != 0 {
-                        let val = if i < 8 {
-                            cpu.d[i as usize]
-                        } else {
-                            cpu.read_a((i - 8) as u8)
-                        };
-                        if size == InstructionSize::Long {
-                            write_long(bus, addr & 0x00FF_FFFF, val);
-                        } else {
-                            bus.write_word(addr & 0x00FF_FFFF, val as u16);
-                        }
-                        addr = addr.wrapping_add(step);
+            cpu.write_a(reg, addr);
+        } else {
+            // Normal modes: registers stored D0..D7, A0..A7
+            let mut addr = resolve_ea(cpu, ea, size, bus);
+            for i in 0..16u16 {
+                if mask & (1 << i) != 0 {
+                    let val = if i < 8 {
+                        cpu.d[i as usize]
+                    } else {
+                        cpu.read_a((i - 8) as u8)
+                    };
+                    if size == InstructionSize::Long {
+                        write_long(bus, addr & 0x00FF_FFFF, val);
+                    } else {
+                        bus.write_word(addr & 0x00FF_FFFF, val as u16);
                     }
+                    addr = addr.wrapping_add(step);
                 }
             }
         }
     } else {
         // Memory to register
-        match ea {
-            AddressingMode::AddrPostInc(reg) => {
-                let mut addr = cpu.read_a(reg);
-                for i in 0..16u16 {
-                    if mask & (1 << i) != 0 {
-                        let val = if size == InstructionSize::Long {
-                            read_long(bus, addr & 0x00FF_FFFF)
-                        } else {
-                            let w = bus.read_word(addr & 0x00FF_FFFF);
-                            // Sign-extend word to long
-                            w as i16 as i32 as u32
-                        };
-                        if i < 8 {
-                            cpu.d[i as usize] = val;
-                        } else {
-                            cpu.write_a((i - 8) as u8, val);
-                        }
-                        addr = addr.wrapping_add(step);
+        if let AddressingMode::AddrPostInc(reg) = ea {
+            let mut addr = cpu.read_a(reg);
+            for i in 0..16u16 {
+                if mask & (1 << i) != 0 {
+                    let val = if size == InstructionSize::Long {
+                        read_long(bus, addr & 0x00FF_FFFF)
+                    } else {
+                        let w = bus.read_word(addr & 0x00FF_FFFF);
+                        // Sign-extend word to long
+                        i32::from(w as i16) as u32
+                    };
+                    if i < 8 {
+                        cpu.d[i as usize] = val;
+                    } else {
+                        cpu.write_a((i - 8) as u8, val);
                     }
+                    addr = addr.wrapping_add(step);
                 }
-                cpu.write_a(reg, addr);
             }
-            _ => {
-                let mut addr = resolve_ea(cpu, ea, size, bus);
-                for i in 0..16u16 {
-                    if mask & (1 << i) != 0 {
-                        let val = if size == InstructionSize::Long {
-                            read_long(bus, addr & 0x00FF_FFFF)
-                        } else {
-                            let w = bus.read_word(addr & 0x00FF_FFFF);
-                            w as i16 as i32 as u32
-                        };
-                        if i < 8 {
-                            cpu.d[i as usize] = val;
-                        } else {
-                            cpu.write_a((i - 8) as u8, val);
-                        }
-                        addr = addr.wrapping_add(step);
+            cpu.write_a(reg, addr);
+        } else {
+            let mut addr = resolve_ea(cpu, ea, size, bus);
+            for i in 0..16u16 {
+                if mask & (1 << i) != 0 {
+                    let val = if size == InstructionSize::Long {
+                        read_long(bus, addr & 0x00FF_FFFF)
+                    } else {
+                        let w = bus.read_word(addr & 0x00FF_FFFF);
+                        i32::from(w as i16) as u32
+                    };
+                    if i < 8 {
+                        cpu.d[i as usize] = val;
+                    } else {
+                        cpu.write_a((i - 8) as u8, val);
                     }
+                    addr = addr.wrapping_add(step);
                 }
             }
         }
@@ -1177,7 +1169,7 @@ fn exec_movem(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn B
 fn exec_movep(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
     let data_reg = ((opcode >> 9) & 7) as usize;
     let addr_reg = (opcode & 7) as u8;
-    let disp = fetch_word(cpu, bus) as i16 as i32;
+    let disp = i32::from(fetch_word(cpu, bus) as i16);
     let base = (cpu.read_a(addr_reg) as i32).wrapping_add(disp) as u32 & 0x00FF_FFFF;
     let direction = (opcode >> 7) & 1; // 0 = memory-to-register, 1 = register-to-memory
 
@@ -1242,10 +1234,10 @@ fn exec_add(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[r as usize] = result,
             },
@@ -1284,10 +1276,10 @@ fn exec_addi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1298,7 +1290,7 @@ fn exec_addi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
 }
 
 fn exec_addq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
-    let mut imm = ((opcode >> 9) & 7) as u32;
+    let mut imm = u32::from((opcode >> 9) & 7);
     if imm == 0 {
         imm = 8;
     }
@@ -1316,10 +1308,10 @@ fn exec_addq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
             set_flags_add(&mut cpu.sr, imm, dst, result, size);
             match size {
                 InstructionSize::Byte => {
-                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[reg as usize] = result,
             }
@@ -1338,7 +1330,7 @@ fn exec_addx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let rx = ((opcode >> 9) & 7) as u8;
     let ry = (opcode & 7) as u8;
     let rm = (opcode >> 3) & 1; // 0 = data reg, 1 = -(Ay), -(Ax)
-    let x_bit: u32 = if cpu.sr.flag(StatusRegister::X) { 1 } else { 0 };
+    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
 
     if rm == 0 {
         // Data register
@@ -1355,10 +1347,10 @@ fn exec_addx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         match size {
             InstructionSize::Byte => {
-                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[rx as usize] = result,
         }
@@ -1413,10 +1405,10 @@ fn exec_sub(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[r as usize] = result,
             },
@@ -1453,10 +1445,10 @@ fn exec_subi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1466,7 +1458,7 @@ fn exec_subi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
 }
 
 fn exec_subq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
-    let mut imm = ((opcode >> 9) & 7) as u32;
+    let mut imm = u32::from((opcode >> 9) & 7);
     if imm == 0 {
         imm = 8;
     }
@@ -1484,10 +1476,10 @@ fn exec_subq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
             set_flags_sub(&mut cpu.sr, imm, dst, result, size);
             match size {
                 InstructionSize::Byte => {
-                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[reg as usize] = result,
             }
@@ -1506,7 +1498,7 @@ fn exec_subx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let rx = ((opcode >> 9) & 7) as u8;
     let ry = (opcode & 7) as u8;
     let rm = (opcode >> 3) & 1;
-    let x_bit: u32 = if cpu.sr.flag(StatusRegister::X) { 1 } else { 0 };
+    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
 
     if rm == 0 {
         let src = mask_value(cpu.d[ry as usize], size);
@@ -1522,10 +1514,10 @@ fn exec_subx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         match size {
             InstructionSize::Byte => {
-                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[rx as usize] = result,
         }
@@ -1576,8 +1568,8 @@ fn exec_muls(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let reg = ((opcode >> 9) & 7) as usize;
     let ea = src_ea(opcode);
     let raw = read_ea(cpu, ea, InstructionSize::Word, bus) & 0xFFFF;
-    let src = raw as i16 as i32;
-    let dst = cpu.d[reg] as i16 as i32;
+    let src = i32::from(raw as i16);
+    let dst = i32::from(cpu.d[reg] as i16);
     let result = (src * dst) as u32;
     cpu.d[reg] = result;
 
@@ -1620,14 +1612,13 @@ fn exec_divu(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         // DIVU overflow vectors (initial N/Z == expected N/Z in every case;
         // the "undefined" N=1/Z=0 used by some emulators does NOT match silicon).
         cpu.sr.set_flag(StatusRegister::V, true);
-        cpu.sr.set_flag(StatusRegister::C, false);
     } else {
         cpu.d[reg] = (remainder << 16) | (quotient & 0xFFFF);
         cpu.sr.set_flag(StatusRegister::N, quotient & 0x8000 != 0);
         cpu.sr.set_flag(StatusRegister::Z, quotient == 0);
         cpu.sr.set_flag(StatusRegister::V, false);
-        cpu.sr.set_flag(StatusRegister::C, false);
     }
+    cpu.sr.set_flag(StatusRegister::C, false);
     // DIVU is data-dependent (~76-140). Documented worst-case constant plus
     // EA calculation time; approximated.
     140 + ea_calc_cycles(ea, InstructionSize::Word)
@@ -1636,7 +1627,7 @@ fn exec_divu(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 fn exec_divs(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let reg = ((opcode >> 9) & 7) as usize;
     let ea = src_ea(opcode);
-    let divisor = read_ea(cpu, ea, InstructionSize::Word, bus) as i16 as i32;
+    let divisor = i32::from(read_ea(cpu, ea, InstructionSize::Word, bus) as i16);
     let dividend = cpu.d[reg] as i32;
 
     if divisor == 0 {
@@ -1648,21 +1639,20 @@ fn exec_divs(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let quotient = dividend / divisor;
     let remainder = dividend % divisor;
 
-    if !(-0x8000..=0x7FFF).contains(&quotient) {
-        // Overflow: register unchanged, V=1, C=0, N=1, Z=0
-        cpu.sr.set_flag(StatusRegister::N, true);
-        cpu.sr.set_flag(StatusRegister::Z, false);
-        cpu.sr.set_flag(StatusRegister::V, true);
-        cpu.sr.set_flag(StatusRegister::C, false);
-    } else {
+    if (-0x8000..=0x7FFF).contains(&quotient) {
         let q16 = (quotient as u32) & 0xFFFF;
         let r16 = (remainder as u32) & 0xFFFF;
         cpu.d[reg] = (r16 << 16) | q16;
         cpu.sr.set_flag(StatusRegister::N, q16 & 0x8000 != 0);
         cpu.sr.set_flag(StatusRegister::Z, q16 == 0);
         cpu.sr.set_flag(StatusRegister::V, false);
-        cpu.sr.set_flag(StatusRegister::C, false);
+    } else {
+        // Overflow: register unchanged, V=1, C=0, N=1, Z=0
+        cpu.sr.set_flag(StatusRegister::N, true);
+        cpu.sr.set_flag(StatusRegister::Z, false);
+        cpu.sr.set_flag(StatusRegister::V, true);
     }
+    cpu.sr.set_flag(StatusRegister::C, false);
     // DIVS is data-dependent (~120-158). Documented worst-case constant plus
     // EA calculation time; approximated.
     158 + ea_calc_cycles(ea, InstructionSize::Word)
@@ -1688,10 +1678,10 @@ fn exec_neg(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1704,7 +1694,7 @@ fn exec_neg(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
 fn exec_negx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let (val, addr) = read_ea_with_addr(cpu, ea, size, bus);
-    let x_bit: u32 = if cpu.sr.flag(StatusRegister::X) { 1 } else { 0 };
+    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
     let result = 0u32.wrapping_sub(val).wrapping_sub(x_bit);
     let old_z = cpu.sr.flag(StatusRegister::Z);
     set_flags_subx(&mut cpu.sr, val, 0, x_bit, result, size);
@@ -1717,10 +1707,10 @@ fn exec_negx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1735,13 +1725,13 @@ fn exec_ext(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
     match size {
         InstructionSize::Word => {
             // Byte -> Word
-            let val = (cpu.d[reg] as u8) as i8 as i16 as u16;
+            let val = i16::from((cpu.d[reg] as u8) as i8) as u16;
             cpu.d[reg] = (cpu.d[reg] & !0xFFFF) | u32::from(val);
             set_flags_nz(&mut cpu.sr, u32::from(val), InstructionSize::Word);
         }
         InstructionSize::Long => {
             // Word -> Long
-            let val = (cpu.d[reg] as u16) as i16 as i32 as u32;
+            let val = i32::from((cpu.d[reg] as u16) as i16) as u32;
             cpu.d[reg] = val;
             set_flags_nz(&mut cpu.sr, val, InstructionSize::Long);
         }
@@ -1779,10 +1769,10 @@ fn exec_and(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[r as usize] = result,
             },
@@ -1809,10 +1799,10 @@ fn exec_andi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1844,10 +1834,10 @@ fn exec_or(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus)
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
                 }
                 InstructionSize::Word => {
-                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                    cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
                 }
                 InstructionSize::Long => cpu.d[r as usize] = result,
             },
@@ -1874,10 +1864,10 @@ fn exec_ori(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1897,10 +1887,10 @@ fn exec_eor(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1932,10 +1922,10 @@ fn exec_eori(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1952,10 +1942,10 @@ fn exec_not(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFF) | (result & 0xFF);
             }
             InstructionSize::Word => {
-                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF)
+                cpu.d[r as usize] = (cpu.d[r as usize] & !0xFFFF) | (result & 0xFFFF);
             }
             InstructionSize::Long => cpu.d[r as usize] = result,
         },
@@ -1971,7 +1961,7 @@ fn exec_asd(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
     let reg = (opcode & 7) as usize;
     let direction = (opcode >> 8) & 1; // 0 = right, 1 = left
     let ir = (opcode >> 5) & 1; // 0 = count in bits 11-9, 1 = count in register
-    let count_field = ((opcode >> 9) & 7) as u32;
+    let count_field = u32::from((opcode >> 9) & 7);
 
     let count = if ir == 0 {
         if count_field == 0 { 8 } else { count_field }
@@ -2030,7 +2020,7 @@ fn exec_lsd(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
     let reg = (opcode & 7) as usize;
     let direction = (opcode >> 8) & 1;
     let ir = (opcode >> 5) & 1;
-    let count_field = ((opcode >> 9) & 7) as u32;
+    let count_field = u32::from((opcode >> 9) & 7);
 
     let count = if ir == 0 {
         if count_field == 0 { 8 } else { count_field }
@@ -2082,7 +2072,7 @@ fn exec_rod(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
     let reg = (opcode & 7) as usize;
     let direction = (opcode >> 8) & 1;
     let ir = (opcode >> 5) & 1;
-    let count_field = ((opcode >> 9) & 7) as u32;
+    let count_field = u32::from((opcode >> 9) & 7);
 
     let count = if ir == 0 {
         if count_field == 0 { 8 } else { count_field }
@@ -2109,7 +2099,7 @@ fn exec_rod(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
         // ROL
         for _ in 0..count {
             carry = val & msb != 0;
-            val = mask_value((val << 1) | (if carry { 1 } else { 0 }), size);
+            val = mask_value((val << 1) | u32::from(carry), size);
         }
     } else {
         // ROR
@@ -2136,7 +2126,7 @@ fn exec_roxd(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
     let reg = (opcode & 7) as usize;
     let direction = (opcode >> 8) & 1;
     let ir = (opcode >> 5) & 1;
-    let count_field = ((opcode >> 9) & 7) as u32;
+    let count_field = u32::from((opcode >> 9) & 7);
 
     let count = if ir == 0 {
         if count_field == 0 { 8 } else { count_field }
@@ -2158,7 +2148,7 @@ fn exec_roxd(cpu: &mut Cpu, opcode: u16, size: InstructionSize) -> u32 {
         if direction == 1 {
             // ROXL
             let new_x = val & msb != 0;
-            val = mask_value((val << 1) | (if x { 1 } else { 0 }), size);
+            val = mask_value((val << 1) | u32::from(x), size);
             x = new_x;
         } else {
             // ROXR
@@ -2226,7 +2216,7 @@ fn exec_shift_mem(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
             let x = cpu.sr.flag(StatusRegister::X);
             if direction == 1 {
                 carry = result & msb != 0;
-                result = ((result << 1) | (if x { 1 } else { 0 })) & 0xFFFF;
+                result = ((result << 1) | u32::from(x)) & 0xFFFF;
             } else {
                 carry = result & 1 != 0;
                 result = ((result >> 1) | (if x { msb } else { 0 })) & 0xFFFF;
@@ -2238,7 +2228,7 @@ fn exec_shift_mem(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
             // ROd
             if direction == 1 {
                 carry = result & msb != 0;
-                result = ((result << 1) | (if carry { 1 } else { 0 })) & 0xFFFF;
+                result = ((result << 1) | u32::from(carry)) & 0xFFFF;
             } else {
                 carry = result & 1 != 0;
                 result = ((result >> 1) | (if carry { msb } else { 0 })) & 0xFFFF;
@@ -2263,7 +2253,7 @@ fn exec_shift_mem(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 }
 
 /// Sets just N and Z without touching V and C (used by shift/rotate).
-fn set_flags_nz_only(sr: &mut StatusRegister, result: u32, size: InstructionSize) {
+const fn set_flags_nz_only(sr: &mut StatusRegister, result: u32, size: InstructionSize) {
     let masked = mask_value(result, size);
     sr.set_flag(StatusRegister::N, masked & msb_mask(size) != 0);
     sr.set_flag(StatusRegister::Z, masked == 0);
@@ -2326,32 +2316,29 @@ fn exec_bset(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let bit_num = get_bit_number(cpu, opcode, bus);
     let ea = src_ea(opcode);
 
-    match ea {
-        AddressingMode::DataDirect(reg) => {
-            let bit = bit_num % 32;
-            let val = cpu.d[reg as usize];
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            cpu.d[reg as usize] = val | (1 << bit);
-            // Register-destination BSET is 2 clocks faster when the target bit
-            // lies in the low word ((bit % 32) < 16) — SST-measured on real
-            // silicon. dynamic = 6/8, static = 10/12.
-            let fast = bit < 16;
-            match (dynamic, fast) {
-                (true, true) => 6,
-                (true, false) => 8,
-                (false, true) => 10,
-                (false, false) => 12,
-            }
+    if let AddressingMode::DataDirect(reg) = ea {
+        let bit = bit_num % 32;
+        let val = cpu.d[reg as usize];
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        cpu.d[reg as usize] = val | (1 << bit);
+        // Register-destination BSET is 2 clocks faster when the target bit
+        // lies in the low word ((bit % 32) < 16) — SST-measured on real
+        // silicon. dynamic = 6/8, static = 10/12.
+        let fast = bit < 16;
+        match (dynamic, fast) {
+            (true, true) => 6,
+            (true, false) => 8,
+            (false, true) => 10,
+            (false, false) => 12,
         }
-        _ => {
-            let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
-            let bit = bit_num % 8;
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            write_to_addr(bus, addr, InstructionSize::Byte, val | (1 << bit));
-            // BSET memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
-            let e = ea_calc_cycles(ea, InstructionSize::Byte);
-            if dynamic { 8 + e } else { 12 + e }
-        }
+    } else {
+        let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
+        let bit = bit_num % 8;
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        write_to_addr(bus, addr, InstructionSize::Byte, val | (1 << bit));
+        // BSET memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
+        let e = ea_calc_cycles(ea, InstructionSize::Byte);
+        if dynamic { 8 + e } else { 12 + e }
     }
 }
 
@@ -2361,24 +2348,21 @@ fn exec_bclr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let bit_num = get_bit_number(cpu, opcode, bus);
     let ea = src_ea(opcode);
 
-    match ea {
-        AddressingMode::DataDirect(reg) => {
-            let bit = bit_num % 32;
-            let val = cpu.d[reg as usize];
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            cpu.d[reg as usize] = val & !(1 << bit);
-            // BCLR register (MC68000UM): dynamic = 10, static = 14.
-            if dynamic { 10 } else { 14 }
-        }
-        _ => {
-            let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
-            let bit = bit_num % 8;
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            write_to_addr(bus, addr, InstructionSize::Byte, val & !(1 << bit));
-            // BCLR memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
-            let e = ea_calc_cycles(ea, InstructionSize::Byte);
-            if dynamic { 8 + e } else { 12 + e }
-        }
+    if let AddressingMode::DataDirect(reg) = ea {
+        let bit = bit_num % 32;
+        let val = cpu.d[reg as usize];
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        cpu.d[reg as usize] = val & !(1 << bit);
+        // BCLR register (MC68000UM): dynamic = 10, static = 14.
+        if dynamic { 10 } else { 14 }
+    } else {
+        let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
+        let bit = bit_num % 8;
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        write_to_addr(bus, addr, InstructionSize::Byte, val & !(1 << bit));
+        // BCLR memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
+        let e = ea_calc_cycles(ea, InstructionSize::Byte);
+        if dynamic { 8 + e } else { 12 + e }
     }
 }
 
@@ -2388,24 +2372,21 @@ fn exec_bchg(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let bit_num = get_bit_number(cpu, opcode, bus);
     let ea = src_ea(opcode);
 
-    match ea {
-        AddressingMode::DataDirect(reg) => {
-            let bit = bit_num % 32;
-            let val = cpu.d[reg as usize];
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            cpu.d[reg as usize] = val ^ (1 << bit);
-            // BCHG register (MC68000UM): dynamic = 8, static = 12.
-            if dynamic { 8 } else { 12 }
-        }
-        _ => {
-            let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
-            let bit = bit_num % 8;
-            cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
-            write_to_addr(bus, addr, InstructionSize::Byte, val ^ (1 << bit));
-            // BCHG memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
-            let e = ea_calc_cycles(ea, InstructionSize::Byte);
-            if dynamic { 8 + e } else { 12 + e }
-        }
+    if let AddressingMode::DataDirect(reg) = ea {
+        let bit = bit_num % 32;
+        let val = cpu.d[reg as usize];
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        cpu.d[reg as usize] = val ^ (1 << bit);
+        // BCHG register (MC68000UM): dynamic = 8, static = 12.
+        if dynamic { 8 } else { 12 }
+    } else {
+        let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
+        let bit = bit_num % 8;
+        cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
+        write_to_addr(bus, addr, InstructionSize::Byte, val ^ (1 << bit));
+        // BCHG memory (MC68000UM): dynamic = 8+ea, static = 12+ea.
+        let e = ea_calc_cycles(ea, InstructionSize::Byte);
+        if dynamic { 8 + e } else { 12 + e }
     }
 }
 
@@ -2483,15 +2464,15 @@ fn exec_bcc(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     // disp8 == 0xFF (-1) is a normal 8-bit displacement (32-bit is 68020+ only).
     let displacement = if disp8 == 0 {
         let w = fetch_word(cpu, bus);
-        w as i16 as i32
+        i32::from(w as i16)
     } else {
-        disp8 as i32
+        i32::from(disp8)
     };
 
     // disp8 == 0 selects a 16-bit (word) displacement.
     let word_disp = disp8 == 0;
 
-    if evaluate_condition(&cpu.sr, condition) {
+    if evaluate_condition(cpu.sr, condition) {
         cpu.pc = (base_pc as i32).wrapping_add(displacement) as u32;
         10
     } else if word_disp {
@@ -2508,9 +2489,9 @@ fn exec_bsr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 
     let displacement = if disp8 == 0 {
         let w = fetch_word(cpu, bus);
-        w as i16 as i32
+        i32::from(w as i16)
     } else {
-        disp8 as i32
+        i32::from(disp8)
     };
 
     // Push return address (PC after the entire BSR instruction including displacement word)
@@ -2523,9 +2504,9 @@ fn exec_dbcc(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let condition = ((opcode >> 8) & 0xF) as u8;
     let reg = (opcode & 7) as usize;
     let base_pc = cpu.pc;
-    let displacement = fetch_word(cpu, bus) as i16 as i32;
+    let displacement = i32::from(fetch_word(cpu, bus) as i16);
 
-    if evaluate_condition(&cpu.sr, condition) {
+    if evaluate_condition(cpu.sr, condition) {
         // Condition true: no branch, no decrement
         return 12;
     }
@@ -2534,20 +2515,20 @@ fn exec_dbcc(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let counter = (cpu.d[reg] as u16).wrapping_sub(1);
     cpu.d[reg] = (cpu.d[reg] & 0xFFFF_0000) | u32::from(counter);
 
-    if counter != 0xFFFF {
+    if counter == 0xFFFF {
+        // Counter exhausted: fall through
+        14
+    } else {
         // Counter not exhausted: branch
         cpu.pc = (base_pc as i32).wrapping_add(displacement) as u32;
         10
-    } else {
-        // Counter exhausted: fall through
-        14
     }
 }
 
 fn exec_scc(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let condition = ((opcode >> 8) & 0xF) as u8;
     let ea = src_ea(opcode);
-    let val: u32 = if evaluate_condition(&cpu.sr, condition) {
+    let val: u32 = if evaluate_condition(cpu.sr, condition) {
         0xFF
     } else {
         0x00
@@ -2628,7 +2609,7 @@ fn exec_rtr(cpu: &mut Cpu, bus: &mut dyn Bus) -> u32 {
 
 fn exec_link(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let reg = (opcode & 7) as u8;
-    let displacement = fetch_word(cpu, bus) as i16 as i32;
+    let displacement = i32::from(fetch_word(cpu, bus) as i16);
     // Predecrement SP BEFORE reading the register to push. For An == A7 this
     // pushes the *decremented* SP itself (the documented "LINK A7" quirk); for
     // any other An it pushes the register's unaffected value. Matches the SST
@@ -2679,7 +2660,7 @@ fn exec_trapv(cpu: &mut Cpu, bus: &mut dyn Bus) -> u32 {
     }
 }
 
-fn exec_swap(cpu: &mut Cpu, opcode: u16) -> u32 {
+const fn exec_swap(cpu: &mut Cpu, opcode: u16) -> u32 {
     let reg = (opcode & 7) as usize;
     let val = cpu.d[reg];
     cpu.d[reg] = val.rotate_left(16);
@@ -2687,7 +2668,7 @@ fn exec_swap(cpu: &mut Cpu, opcode: u16) -> u32 {
     4
 }
 
-fn exec_exg(cpu: &mut Cpu, opcode: u16) -> u32 {
+const fn exec_exg(cpu: &mut Cpu, opcode: u16) -> u32 {
     let rx = ((opcode >> 9) & 7) as u8;
     let ry = (opcode & 7) as u8;
     let opmode = (opcode >> 3) & 0x1F;
@@ -2777,7 +2758,7 @@ fn exec_move_to_ccr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     12
 }
 
-fn exec_move_usp(cpu: &mut Cpu, opcode: u16) -> u32 {
+const fn exec_move_usp(cpu: &mut Cpu, opcode: u16) -> u32 {
     let reg = (opcode & 7) as u8;
     let direction = (opcode >> 3) & 1; // 0 = An -> USP, 1 = USP -> An
 
@@ -2818,11 +2799,7 @@ fn exec_abcd(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         )
     };
 
-    let extend = if cpu.sr.flag(StatusRegister::X) {
-        1u16
-    } else {
-        0
-    };
+    let extend = u16::from(cpu.sr.flag(StatusRegister::X));
     let result = bcd_add(src, dst, extend);
 
     cpu.sr.set_flag(StatusRegister::X, result.carry);
@@ -2871,11 +2848,7 @@ fn exec_sbcd(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         )
     };
 
-    let extend = if cpu.sr.flag(StatusRegister::X) {
-        1u16
-    } else {
-        0
-    };
+    let extend = u16::from(cpu.sr.flag(StatusRegister::X));
     let result = bcd_sub(src, dst, extend);
 
     cpu.sr.set_flag(StatusRegister::X, result.carry);
@@ -2902,11 +2875,7 @@ fn exec_nbcd(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
     let dst = val as u8;
-    let extend = if cpu.sr.flag(StatusRegister::X) {
-        1u16
-    } else {
-        0
-    };
+    let extend = u16::from(cpu.sr.flag(StatusRegister::X));
     let result = bcd_sub(dst, 0, extend);
 
     cpu.sr.set_flag(StatusRegister::X, result.carry);
@@ -2918,15 +2887,12 @@ fn exec_nbcd(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     cpu.sr.set_flag(StatusRegister::V, result.overflow);
 
     // NBCD Dn = 6; memory = 8 + EA calculation time (byte).
-    match ea {
-        AddressingMode::DataDirect(reg) => {
-            cpu.d[reg as usize] = (cpu.d[reg as usize] & 0xFFFF_FF00) | u32::from(result.value);
-            6
-        }
-        _ => {
-            bus.write_byte(addr & 0x00FF_FFFF, result.value);
-            8 + ea_calc_cycles(ea, InstructionSize::Byte)
-        }
+    if let AddressingMode::DataDirect(reg) = ea {
+        cpu.d[reg as usize] = (cpu.d[reg as usize] & 0xFFFF_FF00) | u32::from(result.value);
+        6
+    } else {
+        bus.write_byte(addr & 0x00FF_FFFF, result.value);
+        8 + ea_calc_cycles(ea, InstructionSize::Byte)
     }
 }
 
@@ -3084,16 +3050,13 @@ fn exec_tas(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 
     // Set bit 7
     let result = val | 0x80;
-    match ea {
-        AddressingMode::DataDirect(reg) => {
-            cpu.d[reg as usize] = (cpu.d[reg as usize] & 0xFFFF_FF00) | u32::from(result);
-            4
-        }
-        _ => {
-            bus.write_byte(addr & 0x00FF_FFFF, result);
-            // TAS memory (MC68000UM): byte RMW = 10 + ea. e.g. TAS (An) = 14.
-            10 + ea_calc_cycles(ea, InstructionSize::Byte)
-        }
+    if let AddressingMode::DataDirect(reg) = ea {
+        cpu.d[reg as usize] = (cpu.d[reg as usize] & 0xFFFF_FF00) | u32::from(result);
+        4
+    } else {
+        bus.write_byte(addr & 0x00FF_FFFF, result);
+        // TAS memory (MC68000UM): byte RMW = 10 + ea. e.g. TAS (An) = 14.
+        10 + ea_calc_cycles(ea, InstructionSize::Byte)
     }
 }
 
@@ -3111,6 +3074,7 @@ mod tests {
     }
 
     impl TestBus {
+        #[allow(clippy::large_stack_arrays)] // 64 KiB test RAM
         fn new() -> Self {
             Self { ram: [0; 0x10000] }
         }
@@ -3629,24 +3593,24 @@ mod tests {
     #[test]
     fn condition_codes_basic() {
         let sr = StatusRegister::new(0);
-        assert!(evaluate_condition(&sr, 0x0)); // T
-        assert!(!evaluate_condition(&sr, 0x1)); // F
-        assert!(evaluate_condition(&sr, 0x4)); // CC (C=0)
-        assert!(evaluate_condition(&sr, 0x6)); // NE (Z=0)
-        assert!(evaluate_condition(&sr, 0xA)); // PL (N=0)
+        assert!(evaluate_condition(sr, 0x0)); // T
+        assert!(!evaluate_condition(sr, 0x1)); // F
+        assert!(evaluate_condition(sr, 0x4)); // CC (C=0)
+        assert!(evaluate_condition(sr, 0x6)); // NE (Z=0)
+        assert!(evaluate_condition(sr, 0xA)); // PL (N=0)
     }
 
     #[test]
     fn condition_codes_with_flags() {
         let mut sr = StatusRegister::new(0);
         sr.set_flag(StatusRegister::Z, true);
-        assert!(evaluate_condition(&sr, 0x7)); // EQ
-        assert!(!evaluate_condition(&sr, 0x6)); // NE
+        assert!(evaluate_condition(sr, 0x7)); // EQ
+        assert!(!evaluate_condition(sr, 0x6)); // NE
 
         sr = StatusRegister::new(0);
         sr.set_flag(StatusRegister::C, true);
-        assert!(evaluate_condition(&sr, 0x5)); // CS
-        assert!(!evaluate_condition(&sr, 0x4)); // CC
+        assert!(evaluate_condition(sr, 0x5)); // CS
+        assert!(!evaluate_condition(sr, 0x4)); // CC
     }
 
     // ── LEA ──────────────────────────────────────────────────────────

@@ -23,8 +23,8 @@
 //! - Z80:       master / 15 = 3.579545 MHz
 //!
 //! One H40 scanline is exactly 3420 master-clock ticks, and an NTSC frame is
-//! 262 scanlines, giving 3420 × 262 = 896_040 master ticks per frame and a
-//! refresh of 53_693_175 / 896_040 ≈ 59.9227 Hz. PAL uses the same 3420
+//! 262 scanlines, giving 3420 × 262 = 896,040 master ticks per frame and a
+//! refresh of 53,693,175 / 896,040 ≈ 59.9227 Hz. PAL uses the same 3420
 //! ticks/line but 313 lines (see [`crate::scheduler::Region::total_scanlines`]).
 
 // The primitive divider/clock constants and the region model are owned by
@@ -57,7 +57,7 @@ pub const ACTIVE_SCANLINES: u16 = 224;
 
 /// Master-clock ticks per full NTSC frame.
 ///
-/// `MASTER_TICKS_PER_LINE_H40 * LINES_PER_FRAME_NTSC` = 3420 × 262 = 896_040.
+/// `MASTER_TICKS_PER_LINE_H40 * LINES_PER_FRAME_NTSC` = 3420 × 262 = 896,040.
 /// A whole-frame advance of the master clock must equal this value on the
 /// long-run average; the resulting refresh is `MASTER_CLOCK_NTSC /
 /// MASTER_TICKS_PER_FRAME_NTSC` ≈ 59.9227 Hz.

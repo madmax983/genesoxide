@@ -44,7 +44,7 @@ const NOISE_PERIOD_TABLE: [u16; 3] = [0x10, 0x20, 0x40];
 /// Call [`Psg::write`] to send a register byte and [`Psg::clock_tick`] each
 /// PSG clock cycle (master / 16, ~223 kHz). Read the current output with
 /// [`Psg::sample`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Psg {
     /// 10-bit period registers for tone channels 0-2.
     tone_period: [u16; 3],
@@ -78,7 +78,7 @@ impl Psg {
     /// All channels are silenced (volume = 15), the LFSR is seeded to 0x8000,
     /// and all counters/periods are zeroed.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             tone_period: [0; 3],
             tone_counter: [0; 3],

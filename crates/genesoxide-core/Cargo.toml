@@ -15,3 +15,6 @@ bincode = "1"
 [[bench]]
 name = "frame_throughput"
 harness = false
+
+[lints]
+workspace = true

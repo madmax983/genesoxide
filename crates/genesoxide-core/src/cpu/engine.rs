@@ -35,7 +35,7 @@ impl Cpu {
     /// and the initial PC from address 0x000004. This must be done by the
     /// caller after construction (requires bus access).
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             d: [0; 8],
             a: [0; 7],
@@ -53,7 +53,7 @@ impl Cpu {
 
     /// Returns the active stack pointer (SSP in supervisor mode, USP otherwise).
     #[must_use]
-    pub fn sp(&self) -> u32 {
+    pub const fn sp(&self) -> u32 {
         if self.sr.supervisor() {
             self.ssp
         } else {
@@ -62,7 +62,7 @@ impl Cpu {
     }
 
     /// Sets the active stack pointer.
-    pub fn set_sp(&mut self, value: u32) {
+    pub const fn set_sp(&mut self, value: u32) {
         if self.sr.supervisor() {
             self.ssp = value;
         } else {
@@ -72,7 +72,7 @@ impl Cpu {
 
     /// Returns address register by index (0-7, where 7 = active SP).
     #[must_use]
-    pub fn read_a(&self, reg: u8) -> u32 {
+    pub const fn read_a(&self, reg: u8) -> u32 {
         if reg == 7 {
             self.sp()
         } else {
@@ -81,7 +81,7 @@ impl Cpu {
     }
 
     /// Sets address register by index (0-7, where 7 = active SP).
-    pub fn write_a(&mut self, reg: u8, value: u32) {
+    pub const fn write_a(&mut self, reg: u8, value: u32) {
         if reg == 7 {
             self.set_sp(value);
         } else {
@@ -91,7 +91,7 @@ impl Cpu {
 
     /// Masks PC to 24 bits.
     #[must_use]
-    pub fn masked_pc(&self) -> u32 {
+    pub const fn masked_pc(&self) -> u32 {
         self.pc & 0x00FF_FFFF
     }
 

@@ -39,8 +39,10 @@ pub const FRAME_HEIGHT: usize = 224;
 /// switch never reallocates; the active slice is sized to the current mode.
 pub const MAX_FRAME_HEIGHT: usize = 240;
 /// Maximum physical frame height in pixels when interlace mode 2 (LSM=0b11)
-/// is latched: both fields are woven into one framebuffer, doubling the
-/// vertical resolution (320x480 in H40 / PAL V30). This is `MAX_FRAME_HEIGHT`
+/// is latched.
+///
+/// Both fields are woven into one framebuffer, doubling the vertical
+/// resolution (320x480 in H40 / PAL V30). This is `MAX_FRAME_HEIGHT`
 /// doubled and bounds the framebuffer allocation so a mid-stream LSM change
 /// never overflows the buffer.
 pub const MAX_FRAME_HEIGHT_INTERLACED: usize = MAX_FRAME_HEIGHT * 2;
@@ -52,17 +54,19 @@ pub const MAX_FRAME_HEIGHT_INTERLACED: usize = MAX_FRAME_HEIGHT * 2;
 /// [`GenesisCore::framebuffer_dimensions`].
 pub const FRAME_RGBA_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 4;
 /// Framebuffer allocation byte count for RGBA8 at the maximum size
-/// (H40 width × interlaced V30 height, 320×480): large enough that neither an
+/// (H40 width × interlaced V30 height, 320×480).
+///
+/// Large enough that neither an
 /// H32↔H40 width change, a V28↔V30 height change, nor an interlace-mode-2
 /// (LSM=0b11) weave that doubles the vertical resolution ever reallocates.
 pub const FRAME_RGBA_BYTES_MAX: usize = FRAME_WIDTH * MAX_FRAME_HEIGHT_INTERLACED * 4;
 /// NTSC frame rate in millihertz (59.92 Hz * 1000).
 pub const FPS_MILLI: u32 = 59_920;
 /// NTSC frame period in nanoseconds.
-/// Derived from master clock: 53_693_175 Hz / (3420 dots × 262 lines) = 59.9227 Hz.
+/// Derived from master clock: 53,693,175 Hz / (3420 dots × 262 lines) = 59.9227 Hz.
 pub const FRAME_PERIOD_NS: u64 = 16_688_155;
 /// PAL frame period in nanoseconds.
-/// Derived from master clock: 53_203_424 Hz / (3420 dots × 313 lines) ≈ 49.7014 Hz.
+/// Derived from master clock: 53,203,424 Hz / (3420 dots × 313 lines) ≈ 49.7014 Hz.
 pub const FRAME_PERIOD_NS_PAL: u64 = Region::Pal.frame_period_ns();
 
 /// Scanlines per frame (NTSC): 224 active + 38 blanking = 262 total.
@@ -630,7 +634,7 @@ impl AudioOutputConfig {
     /// reference cannot justify. It is retained here as an explicitly selectable
     /// profile for anyone who wants that particular coloration.
     #[must_use]
-    pub fn ghz_colored() -> Self {
+    pub const fn ghz_colored() -> Self {
         Self::legacy()
             .with_gain(2.2)
             .with_ym_gain(1.1)
@@ -819,7 +823,7 @@ fn ym_pan_channel_from_addr(port: u8, addr: u8) -> Option<usize> {
     (channel < 6).then_some(channel)
 }
 
-fn ym_key_channel_from_write(port: u8, addr: u8, value: u8) -> Option<usize> {
+const fn ym_key_channel_from_write(port: u8, addr: u8, value: u8) -> Option<usize> {
     if port != 0 || addr != 0x28 {
         return None;
     }
@@ -1145,7 +1149,7 @@ pub struct CartSram {
     pub start: u32,
     /// SRAM window end address (68000 space).
     pub end: u32,
-    /// Byte-lane layout (Both / EvenOnly / OddOnly).
+    /// Byte-lane layout (Both / `EvenOnly` / `OddOnly`).
     pub layout: SramLayout,
     /// Set on every SRAM write; cleared by the host after flushing to disk.
     pub dirty: bool,
@@ -1194,23 +1198,23 @@ impl Mapper {
     /// Chooses a mapper for a ROM of the given length. ROMs larger than 4MB
     /// use the SSF2 banker; everything else stays flat.
     #[must_use]
-    fn for_rom(rom_len: usize) -> Mapper {
+    const fn for_rom(rom_len: usize) -> Self {
         if rom_len > 0x40_0000 {
-            Mapper::Ssf2 {
+            Self::Ssf2 {
                 banks: Self::SSF2_DEFAULT_BANKS,
             }
         } else {
-            Mapper::Flat
+            Self::Flat
         }
     }
 
     /// Translates a 68000 cartridge-window address into a physical offset into
     /// the flat ROM backing store.
     #[must_use]
-    fn rom_offset(&self, addr: u32) -> usize {
+    const fn rom_offset(&self, addr: u32) -> usize {
         match self {
-            Mapper::Flat => (addr & 0x3F_FFFF) as usize,
-            Mapper::Ssf2 { banks } => {
+            Self::Flat => (addr & 0x3F_FFFF) as usize,
+            Self::Ssf2 { banks } => {
                 let window = ((addr >> 19) & 0x7) as usize;
                 let bank = banks[window] as usize;
                 bank * SSF2_BANK_SIZE + (addr & 0x7_FFFF) as usize
@@ -1221,21 +1225,21 @@ impl Mapper {
     /// Handles a byte write to a bank-select register (0xA130F3..0xA130FF, odd
     /// addresses). Returns `true` if `addr` was a bank register (and was
     /// consumed), `false` otherwise. A no-op on a `Flat` mapper.
-    fn write_bank_register(&mut self, addr: u32, val: u8) -> bool {
+    const fn write_bank_register(&mut self, addr: u32, val: u8) -> bool {
         // Windows 1..=7 live at 0xA130F3, F5, F7, F9, FB, FD, FF.
         if addr <= SSF2_BANK_BASE || addr > SSF2_BANK_BASE + 14 || (addr & 1) == 0 {
             return false;
         }
         let window = ((addr - SSF2_BANK_BASE) / 2) as usize; // 1..=7
-        if let Mapper::Ssf2 { banks } = self {
+        if let Self::Ssf2 { banks } = self {
             banks[window] = val;
         }
         true
     }
 
     /// Restores default (power-on) bank assignments.
-    fn reset(&mut self) {
-        if let Mapper::Ssf2 { banks } = self {
+    const fn reset(&mut self) {
+        if let Self::Ssf2 { banks } = self {
             *banks = Self::SSF2_DEFAULT_BANKS;
         }
     }
@@ -1249,7 +1253,7 @@ fn rom_read_byte(rom: &[u8], mapper: &Mapper, addr: u32) -> u8 {
 
 impl CartSram {
     /// A disabled, empty SRAM (used before a ROM is loaded).
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             data: Vec::new(),
             enabled: false,
@@ -1364,12 +1368,12 @@ impl CartSram {
     }
 
     /// True if this SRAM holds data worth persisting to a `.srm` file.
-    fn worth_saving(&self) -> bool {
+    const fn worth_saving(&self) -> bool {
         self.has_battery || self.touched
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisCoreSnapshot {
     /// 68000 CPU register state.
     pub cpu: crate::cpu::CpuSnapshot,
@@ -1440,7 +1444,7 @@ pub struct GenesisCoreSnapshot {
 }
 
 /// Serde default for the snapshot's `overseas` flag (legacy = overseas NTSC).
-fn default_overseas() -> bool {
+const fn default_overseas() -> bool {
     true
 }
 
@@ -1494,7 +1498,7 @@ impl FirstOrderLowPassFilter {
         }
     }
 
-    fn reset(&mut self) {
+    const fn reset(&mut self) {
         self.prev_sample = 0.0;
         self.prev_output = 0.0;
     }
@@ -1539,7 +1543,7 @@ impl BiquadFilter {
         }
     }
 
-    fn reset(&mut self) {
+    const fn reset(&mut self) {
         self.prev_sample_1 = 0.0;
         self.prev_sample_2 = 0.0;
         self.prev_output_1 = 0.0;
@@ -1578,7 +1582,7 @@ impl FirFilter {
         }
     }
 
-    fn reset(&mut self) {
+    const fn reset(&mut self) {
         self.history = [0.0; 5];
         self.last_output = 0.0;
     }
@@ -1622,7 +1626,7 @@ impl SampleDelay {
         }
     }
 
-    fn reset(&mut self) {
+    const fn reset(&mut self) {
         self.history = [0.0; MAX_POST_DELAY_SAMPLES];
         self.last_output = 0.0;
     }
@@ -1656,7 +1660,7 @@ impl AudioFilterState {
         Self::Flat { last_output: 0.0 }
     }
 
-    fn from_spec(spec: AudioFilterSpec) -> Self {
+    const fn from_spec(spec: AudioFilterSpec) -> Self {
         match spec {
             AudioFilterSpec::Flat => Self::flat(),
             AudioFilterSpec::FirstOrder { b0, b1, a1 } => {
@@ -1669,7 +1673,7 @@ impl AudioFilterState {
         }
     }
 
-    fn reset(&mut self) {
+    const fn reset(&mut self) {
         match self {
             Self::Flat { last_output } => *last_output = 0.0,
             Self::FirstOrder(filter) => filter.reset(),
@@ -1993,6 +1997,7 @@ impl GenesisCore {
 
     /// Creates a new Genesis core with no ROM loaded.
     #[must_use]
+    #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of RAM arrays
     pub fn new() -> Self {
         let mut core = Self {
             cpu: Cpu::new(),
@@ -2175,43 +2180,43 @@ impl GenesisCore {
 
     /// Returns the frame counter.
     #[must_use]
-    pub fn frame_count(&self) -> u64 {
+    pub const fn frame_count(&self) -> u64 {
         self.frame_count
     }
 
     /// Returns the current NTSC master-clock tick count.
     #[must_use]
-    pub fn master_ticks(&self) -> u64 {
+    pub const fn master_ticks(&self) -> u64 {
         self.scheduler.master_ticks()
     }
 
     /// Returns the wall-clock tick that audio has been synthesized through.
     #[must_use]
-    pub fn audio_master_ticks(&self) -> u64 {
+    pub const fn audio_master_ticks(&self) -> u64 {
         self.audio_master_tick
     }
 
     /// Returns the total number of output samples emitted by the audio pipeline.
     #[must_use]
-    pub fn audio_output_sample_count(&self) -> u64 {
+    pub const fn audio_output_sample_count(&self) -> u64 {
         self.audio_output_sample_count
     }
 
     /// Returns the current post-mix output profile/gain settings.
     #[must_use]
-    pub fn audio_output_config(&self) -> AudioOutputConfig {
+    pub const fn audio_output_config(&self) -> AudioOutputConfig {
         self.audio_output_config
     }
 
     /// Returns the parsed ROM header, if a ROM is loaded.
     #[must_use]
-    pub fn rom_header(&self) -> Option<&RomHeader> {
+    pub const fn rom_header(&self) -> Option<&RomHeader> {
         self.rom_header.as_ref()
     }
 
     /// Returns whether emulation is paused.
     #[must_use]
-    pub fn paused(&self) -> bool {
+    pub const fn paused(&self) -> bool {
         self.paused
     }
 
@@ -2223,25 +2228,25 @@ impl GenesisCore {
 
     /// Returns true if the loaded ROM declares battery-backed SRAM.
     #[must_use]
-    pub fn has_battery_sram(&self) -> bool {
+    pub const fn has_battery_sram(&self) -> bool {
         self.sram.has_battery
     }
 
     /// Returns true if the SRAM should be persisted to disk (battery-backed,
     /// or a header-less buffer that has actually been written).
     #[must_use]
-    pub fn sram_worth_saving(&self) -> bool {
+    pub const fn sram_worth_saving(&self) -> bool {
         self.sram.worth_saving()
     }
 
     /// Returns true if SRAM has been written since the last `clear_sram_dirty`.
     #[must_use]
-    pub fn sram_is_dirty(&self) -> bool {
+    pub const fn sram_is_dirty(&self) -> bool {
         self.sram.dirty
     }
 
     /// Clears the SRAM dirty flag (call after flushing the save to disk).
-    pub fn clear_sram_dirty(&mut self) {
+    pub const fn clear_sram_dirty(&mut self) {
         self.sram.dirty = false;
     }
 
@@ -2264,24 +2269,24 @@ impl GenesisCore {
 
     /// Returns true if the loaded ROM uses a serial EEPROM.
     #[must_use]
-    pub fn has_eeprom(&self) -> bool {
+    pub const fn has_eeprom(&self) -> bool {
         self.eeprom.is_present()
     }
 
     /// Returns true if the EEPROM should be persisted to disk.
     #[must_use]
-    pub fn eeprom_worth_saving(&self) -> bool {
+    pub const fn eeprom_worth_saving(&self) -> bool {
         self.eeprom.worth_saving()
     }
 
     /// Returns true if the EEPROM has been written since the last clear.
     #[must_use]
-    pub fn eeprom_is_dirty(&self) -> bool {
+    pub const fn eeprom_is_dirty(&self) -> bool {
         self.eeprom.is_dirty()
     }
 
     /// Clears the EEPROM dirty flag (call after flushing the save to disk).
-    pub fn clear_eeprom_dirty(&mut self) {
+    pub const fn clear_eeprom_dirty(&mut self) {
         self.eeprom.clear_dirty();
     }
 
@@ -2292,67 +2297,67 @@ impl GenesisCore {
 
     /// Returns the CPU program counter (debug).
     #[must_use]
-    pub fn cpu_pc(&self) -> u32 {
+    pub const fn cpu_pc(&self) -> u32 {
         self.cpu.pc
     }
 
     /// Returns the CPU supervisor stack pointer (debug).
     #[must_use]
-    pub fn cpu_ssp(&self) -> u32 {
+    pub const fn cpu_ssp(&self) -> u32 {
         self.cpu.ssp
     }
 
     /// Returns true if the 68K CPU is stopped (STOP instruction).
     #[must_use]
-    pub fn cpu_stopped(&self) -> bool {
+    pub const fn cpu_stopped(&self) -> bool {
         self.cpu.stopped
     }
 
     /// Returns true if the 68K CPU is halted (double bus fault).
     #[must_use]
-    pub fn cpu_halted(&self) -> bool {
+    pub const fn cpu_halted(&self) -> bool {
         self.cpu.halted
     }
 
     /// Returns the 68K status register value (debug).
     #[must_use]
-    pub fn cpu_sr(&self) -> u16 {
+    pub const fn cpu_sr(&self) -> u16 {
         self.cpu.sr.0
     }
 
     /// Returns the 68K interrupt priority mask (0-7, from SR bits 8-10).
     #[must_use]
-    pub fn cpu_interrupt_mask(&self) -> u8 {
+    pub const fn cpu_interrupt_mask(&self) -> u8 {
         self.cpu.sr.interrupt_mask()
     }
 
     /// Returns VDP register value (debug).
     #[must_use]
-    pub fn vdp_register(&self, reg: u8) -> u8 {
+    pub const fn vdp_register(&self, reg: u8) -> u8 {
         self.vdp.read_register(reg as usize)
     }
 
     /// Z80 debug accessors.
     #[must_use]
-    pub fn z80_pc(&self) -> u16 {
+    pub const fn z80_pc(&self) -> u16 {
         self.z80.pc
     }
     #[must_use]
-    pub fn z80_cycles(&self) -> u64 {
+    pub const fn z80_cycles(&self) -> u64 {
         self.z80.cycles
     }
     #[must_use]
-    pub fn z80_bus_requested(&self) -> bool {
+    pub const fn z80_bus_requested(&self) -> bool {
         self.z80_arbiter.bus_requested()
     }
     #[must_use]
-    pub fn z80_in_reset(&self) -> bool {
+    pub const fn z80_in_reset(&self) -> bool {
         self.z80_arbiter.in_reset()
     }
     /// The 68000 currently holds the Z80 bus (BUSACK asserted at the Z80's
     /// current position).
     #[must_use]
-    pub fn z80_bus_granted(&self) -> bool {
+    pub const fn z80_bus_granted(&self) -> bool {
         self.z80_arbiter.bus_granted(self.z80_tick)
     }
 
@@ -2363,16 +2368,19 @@ impl GenesisCore {
     }
 
     /// Returns the total number of YM2612 register writes.
-    pub fn ym2612_write_count(&self) -> u32 {
+    #[must_use]
+    pub const fn ym2612_write_count(&self) -> u32 {
         self.ym2612.write_count()
     }
 
     /// Returns the first N captured YM2612 register writes.
+    #[must_use]
     pub fn ym2612_write_trace(&self) -> &[(u8, u8, u8)] {
         self.ym2612.write_trace()
     }
 
     /// Returns timed YM2612 writes captured from the live bus.
+    #[must_use]
     pub fn ym2612_timed_write_trace(&self) -> &[TimedYm2612Write] {
         &self.ym2612_timed_write_trace
     }
@@ -2383,6 +2391,7 @@ impl GenesisCore {
     }
 
     /// Returns timed PSG writes captured from the live bus.
+    #[must_use]
     pub fn psg_timed_write_trace(&self) -> &[TimedPsgWrite] {
         &self.psg_timed_write_trace
     }
@@ -2400,7 +2409,7 @@ impl GenesisCore {
 
     /// Returns a Z80 snapshot for save states and debugging.
     #[must_use]
-    pub fn z80_snapshot(&self) -> z80::Z80Snapshot {
+    pub const fn z80_snapshot(&self) -> z80::Z80Snapshot {
         self.z80.snapshot()
     }
 
@@ -2511,22 +2520,26 @@ impl GenesisCore {
     }
 
     /// Returns the Z80 bank register value (bits 15-23 of banked ROM offset).
-    pub fn z80_bank(&self) -> u32 {
+    #[must_use]
+    pub const fn z80_bank(&self) -> u32 {
         self.z80_bank
     }
 
     /// Read a byte from the ROM at an absolute offset (for debugging).
+    #[must_use]
     pub fn rom_byte(&self, offset: usize) -> u8 {
         self.rom.get(offset).copied().unwrap_or(0xFF)
     }
 
     /// Returns 68K writes to Z80 RAM[$1FFF] (sound command byte): (frame, value).
+    #[must_use]
     pub fn z80_cmd_trace(&self) -> &[(u64, u8)] {
         &self.z80_cmd_trace
     }
 
     /// Returns debug info: (total 68K writes to Z80 driver area, last frame written).
-    pub fn z80_driver_write_info(&self) -> (u32, u64) {
+    #[must_use]
+    pub const fn z80_driver_write_info(&self) -> (u32, u64) {
         (
             self.z80_driver_write_count,
             self.z80_driver_last_write_frame,
@@ -2535,7 +2548,7 @@ impl GenesisCore {
 
     // --- Internal ---
 
-    fn controller_port_mut(&mut self, port: u8) -> &mut ControllerPort {
+    const fn controller_port_mut(&mut self, port: u8) -> &mut ControllerPort {
         if port == 0 {
             &mut self.port1
         } else {
@@ -2584,7 +2597,7 @@ impl GenesisCore {
     /// NTSC (0), bit 5 = no expansion connected (1), bits 3-0 = VDP revision (0).
     /// So overseas NTSC = 0xA0, PAL = 0xE0, domestic (Japan) NTSC = 0x20.
     #[must_use]
-    pub fn version_register_byte(&self) -> u8 {
+    pub const fn version_register_byte(&self) -> u8 {
         let mut v = 0x20; // bit 5: no expansion unit connected
         if self.overseas {
             v |= 0x80;
@@ -2597,13 +2610,13 @@ impl GenesisCore {
 
     /// The effective console region (NTSC/PAL).
     #[must_use]
-    pub fn region(&self) -> Region {
+    pub const fn region(&self) -> Region {
         self.region
     }
 
     /// True when the effective region is 50 Hz PAL.
     #[must_use]
-    pub fn is_pal(&self) -> bool {
+    pub const fn is_pal(&self) -> bool {
         self.region.is_pal()
     }
 
@@ -2614,7 +2627,7 @@ impl GenesisCore {
     /// should size their output surface from this and re-check it each frame for
     /// mode switches.
     #[must_use]
-    pub fn frame_dimensions(&self) -> (usize, usize) {
+    pub const fn frame_dimensions(&self) -> (usize, usize) {
         (
             self.vdp.display_width() as usize,
             self.vdp.framebuffer_height(),
@@ -2622,9 +2635,9 @@ impl GenesisCore {
     }
 
     /// Nominal frame period in nanoseconds for the effective region (NTSC
-    /// 16_688_155 ns, PAL 20_120_134 ns). Used by frontends to pace output.
+    /// 16,688,155 ns, PAL 20,120,134 ns). Used by frontends to pace output.
     #[must_use]
-    pub fn frame_period_ns(&self) -> u64 {
+    pub const fn frame_period_ns(&self) -> u64 {
         self.region.frame_period_ns()
     }
 
@@ -3214,17 +3227,17 @@ impl GenesisCore {
 
     fn push_audio_output_sample(&mut self, _psg: &psg::Psg) {
         let filtered_left = if self.ym_window_count > 0 {
-            (self.ym_window_left_acc / self.ym_window_count as f64) as f32
+            (self.ym_window_left_acc / f64::from(self.ym_window_count)) as f32
         } else {
             self.ym_filter_left.last_output()
         };
         let filtered_right = if self.ym_window_count > 0 {
-            (self.ym_window_right_acc / self.ym_window_count as f64) as f32
+            (self.ym_window_right_acc / f64::from(self.ym_window_count)) as f32
         } else {
             self.ym_filter_right.last_output()
         };
         let psg_out = if self.psg_window_count > 0 {
-            (self.psg_window_acc / self.psg_window_count as f64) as f32
+            (self.psg_window_acc / f64::from(self.psg_window_count)) as f32
         } else {
             self.psg_filter.last_output()
         };
@@ -3751,9 +3764,11 @@ fn read_68k_byte(
     // Undriven data lines float to the 68000's last prefetched word (see
     // `open_bus`). The Z80's banked window has no prefetch to see, so its
     // undriven reads float high (0xFF), as on hardware.
-    let open_bus = || match prefetch_addr {
-        Some(pc) => prefetched_word(pc, rom, mapper, sram, eeprom, work_ram),
-        None => OpenBus::new(0xFFFF),
+    let open_bus = || {
+        prefetch_addr.map_or_else(
+            || OpenBus::new(0xFFFF),
+            |pc| prefetched_word(pc, rom, mapper, sram, eeprom, work_ram),
+        )
     };
     match bus::map_region(addr) {
         bus::BusRegion::CartridgeRom => {
@@ -4514,13 +4529,16 @@ impl Default for GenesisCore {
 }
 
 #[cfg(test)]
+// Audio tests assert bit-exact float output, and their render helpers take an
+// `AudioOutputConfig` by value the same way the public API does.
+#[allow(clippy::float_cmp, clippy::large_types_passed_by_value)]
 mod tests {
     mod arbitration;
     mod open_bus;
     use super::*;
     use crate::z80::execute::Bus as _;
 
-    fn core_bus_with_master_tick<'a>(core: &'a mut GenesisCore, master_tick: u64) -> CoreBus<'a> {
+    fn core_bus_with_master_tick(core: &mut GenesisCore, master_tick: u64) -> CoreBus<'_> {
         let scanline = core.vdp.scanline();
         let version_reg = core.version_register_byte();
         CoreBus {
@@ -4553,7 +4571,7 @@ mod tests {
         }
     }
 
-    fn z80_bus_with_master_tick<'a>(core: &'a mut GenesisCore, master_tick: u64) -> Z80Bus<'a> {
+    fn z80_bus_with_master_tick(core: &mut GenesisCore, master_tick: u64) -> Z80Bus<'_> {
         let scanline = core.vdp.scanline();
         let version_reg = core.version_register_byte();
         Z80Bus {
@@ -4613,7 +4631,7 @@ mod tests {
         write_ym_reg(ym, 0, 0x88, 0x0F);
 
         write_ym_reg(ym, 0, 0xA4, (4 << 3) | ((653 >> 8) as u8 & 0x07));
-        write_ym_reg(ym, 0, 0xA0, (653 & 0xFF) as u8);
+        write_ym_reg(ym, 0, 0xA0, (653 % 256) as u8);
         write_ym_reg(ym, 0, 0x28, 0x30);
     }
 
@@ -4683,8 +4701,8 @@ mod tests {
 
             let (left, right) = if ym_count > 0 {
                 (
-                    (left_acc / ym_count as f64) as f32,
-                    (right_acc / ym_count as f64) as f32,
+                    (left_acc / f64::from(ym_count)) as f32,
+                    (right_acc / f64::from(ym_count)) as f32,
                 )
             } else {
                 (left_lpf.last_output(), right_lpf.last_output())
@@ -5143,7 +5161,7 @@ mod tests {
         core.execute(Command::SetAudioOutputConfig(Box::new(config)));
 
         assert_eq!(core.audio_output_config(), config);
-        assert!(core.audio_buffer.is_empty());
+        assert_eq!(core.audio_buffer, [] as [f32; 0]);
         assert_eq!(core.audio_output_sample_count(), 0);
         assert_eq!(core.audio_master_ticks(), 0);
         assert_eq!(core.audio_master_gain, 2.5);
@@ -5322,13 +5340,11 @@ mod tests {
         assert!((first.1 + 0.25).abs() < 1e-6);
         assert!(
             (second.0 - 0.10 - 0.25).abs() < 1e-6,
-            "expected delayed side memory on left output, got {:?}",
-            second
+            "expected delayed side memory on left output, got {second:?}"
         );
         assert!(
             (second.1 + 0.10 - 0.25).abs() < 1e-6,
-            "expected delayed side memory on right output, got {:?}",
-            second
+            "expected delayed side memory on right output, got {second:?}"
         );
     }
 
@@ -6106,7 +6122,7 @@ mod tests {
     }
 
     /// End-to-end regression guard for the BUSREQ-read mask bug via the live
-    /// CoreBus path. A crafted 68000 program requests the Z80 bus, releases it,
+    /// `CoreBus` path. A crafted 68000 program requests the Z80 bus, releases it,
     /// then runs SGDK's `Z80_isBusTaken()` idiom
     /// (`MOVE.W $A11100,D0; LSR.W #8; EORI #1; ANDI #1`) in a wait-for-release
     /// loop. With the mask bug the read always reported "taken", the loop never
@@ -6159,13 +6175,13 @@ mod tests {
         assert_eq!(core.z80_ram[0], 0);
     }
 
-    /// Regression test for the Z80 VBlank interrupt cadence.
+    /// Regression test for the Z80 `VBlank` interrupt cadence.
     ///
     /// The VDP holds the Z80 /INT asserted for a single scanline per frame.
     /// A previous bug held it for ~38 scanlines, so a sound driver that
-    /// re-enables interrupts inside its handler re-took the VBlank interrupt
+    /// re-enables interrupts inside its handler re-took the `VBlank` interrupt
     /// dozens of times per frame (making music tempo run wildly too fast).
-    /// This drives a tiny Z80 program with a VInt handler that increments a
+    /// This drives a tiny Z80 program with a `VInt` handler that increments a
     /// counter and asserts it runs EXACTLY ONCE per frame.
     #[test]
     fn z80_vblank_interrupt_fires_once_per_frame() {
@@ -6220,7 +6236,7 @@ mod tests {
         );
     }
 
-    /// NTSC frame length must be exactly 896_040 master ticks (59.9227 Hz).
+    /// NTSC frame length must be exactly 896,040 master ticks (59.9227 Hz).
     ///
     /// The CPU/scheduler master clock is advanced to per-scanline master-tick
     /// boundaries (not a fixed 488-CPU-cycle budget), so the long-run average
@@ -6228,6 +6244,7 @@ mod tests {
     /// MASTER_TICKS_PER_LINE_H40 = 896_040`.
     #[test]
     fn ntsc_frame_advances_master_clock_by_896040() {
+        const FRAMES: u64 = 10;
         use crate::timing::MASTER_TICKS_PER_FRAME_NTSC;
 
         // The derived constant is the exact hardware value.
@@ -6250,7 +6267,6 @@ mod tests {
         // boundary); because boundaries are carried forward absolutely, that
         // overshoot rolls into the next frame, so the AVERAGE converges to the
         // exact 896_040.
-        const FRAMES: u64 = 10;
         let start = core.master_ticks();
         for _ in 0..FRAMES {
             core.execute(Command::StepFrame);
@@ -6386,7 +6402,7 @@ mod tests {
         );
 
         core.clear_ym2612_timed_write_trace();
-        assert!(core.ym2612_timed_write_trace().is_empty());
+        assert_eq!(core.ym2612_timed_write_trace(), []);
     }
 
     #[test]
@@ -6420,7 +6436,7 @@ mod tests {
         );
 
         core.clear_psg_timed_write_trace();
-        assert!(core.psg_timed_write_trace().is_empty());
+        assert_eq!(core.psg_timed_write_trace(), []);
     }
 
     #[test]
@@ -6636,9 +6652,7 @@ mod tests {
         let low_shelf_500 = filtered_sine_rms(low_shelf, 500.0, sample_rate_hz);
         assert!(
             low_shelf_80 < low_shelf_500 * 0.7,
-            "expected low shelf to cut bass more than mids, got 80Hz {:.4} vs 500Hz {:.4}",
-            low_shelf_80,
-            low_shelf_500
+            "expected low shelf to cut bass more than mids, got 80Hz {low_shelf_80:.4} vs 500Hz {low_shelf_500:.4}"
         );
 
         let peaking =
@@ -6647,9 +6661,7 @@ mod tests {
         let peaking_1400 = filtered_sine_rms(peaking, 1_400.0, sample_rate_hz);
         assert!(
             peaking_420 > peaking_1400 * 1.5,
-            "expected peaking EQ to favor center band, got 420Hz {:.4} vs 1400Hz {:.4}",
-            peaking_420,
-            peaking_1400
+            "expected peaking EQ to favor center band, got 420Hz {peaking_420:.4} vs 1400Hz {peaking_1400:.4}"
         );
 
         let high_shelf =
@@ -6658,9 +6670,7 @@ mod tests {
         let high_shelf_6000 = filtered_sine_rms(high_shelf, 6_000.0, sample_rate_hz);
         assert!(
             high_shelf_6000 < high_shelf_700 * 0.85,
-            "expected high shelf to cut treble more than mids, got 700Hz {:.4} vs 6kHz {:.4}",
-            high_shelf_700,
-            high_shelf_6000
+            "expected high shelf to cut treble more than mids, got 700Hz {high_shelf_700:.4} vs 6kHz {high_shelf_6000:.4}"
         );
     }
 
@@ -6805,6 +6815,7 @@ mod tests {
     /// Run with `cargo test -p genesoxide-core rewind_measurements -- --nocapture`.
     #[test]
     fn rewind_measurements() {
+        const WINDOW_FRAMES: u64 = 1800;
         let rom = vec![0u8; 0x8000];
         let mut core = GenesisCore::new();
         core.execute(Command::LoadRom(rom));
@@ -6829,7 +6840,6 @@ mod tests {
 
         // Fill a full 30s window (default config = 1800 frames) and measure the
         // compressed timeline against a naive full-snapshot ring buffer.
-        const WINDOW_FRAMES: u64 = 1800;
         for _ in 0..WINDOW_FRAMES {
             core.execute(Command::StepFrame);
         }
@@ -6838,10 +6848,9 @@ mod tests {
 
         eprintln!("=== rewind measurements (synthetic 0x8000 ROM) ===");
         eprintln!(
-            "snapshot serialized size: {} bytes (bincode), {} bytes (serde_json)",
-            bin_bytes, json_bytes
+            "snapshot serialized size: {bin_bytes} bytes (bincode), {json_bytes} bytes (serde_json)"
         );
-        eprintln!("snapshot capture time: {:?} per snapshot", per_capture);
+        eprintln!("snapshot capture time: {per_capture:?} per snapshot");
         eprintln!(
             "naive ring buffer (30s @ 60fps = {} frames x {} B): {} bytes ({:.2} MB)",
             WINDOW_FRAMES,
@@ -6900,7 +6909,7 @@ mod tests {
     /// Dropping the CPU mask below 6 lets the previously-latched V-interrupt
     /// fire: after delivery the CPU is at the V-blank handler's vector target
     /// (auto-vector 0x78) and the VIP latch is cleared. Without the latch, a
-    /// VInt raised while mask = 7 would be lost forever — this is the exact
+    /// `VInt` raised while mask = 7 would be lost forever — this is the exact
     /// hardware behavior SGDK's V-blank-driven tilemap flush relies on.
     #[test]
     fn latched_vint_fires_when_cpu_mask_drops() {

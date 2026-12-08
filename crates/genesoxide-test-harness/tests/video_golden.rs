@@ -71,18 +71,18 @@ fn pixel_w(fb: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
 }
 
 /// Normal RGBA for a CRAM color, mirroring `Vdp::color_to_rgba`.
-fn normal_rgba(color: u16) -> [u8; 4] {
+const fn normal_rgba(color: u16) -> [u8; 4] {
     let r = ((color & 0x00E) >> 1) as u8;
     let g = ((color & 0x0E0) >> 5) as u8;
     let b = ((color & 0xE00) >> 9) as u8;
     [r * 36 + r / 2, g * 36 + g / 2, b * 36 + b / 2, 0xFF]
 }
 
-fn shadow_of(c: [u8; 4]) -> [u8; 4] {
+const fn shadow_of(c: [u8; 4]) -> [u8; 4] {
     [c[0] >> 1, c[1] >> 1, c[2] >> 1, c[3]]
 }
 
-fn highlight_of(c: [u8; 4]) -> [u8; 4] {
+const fn highlight_of(c: [u8; 4]) -> [u8; 4] {
     [
         128 + (c[0] >> 1),
         128 + (c[1] >> 1),
@@ -91,7 +91,7 @@ fn highlight_of(c: [u8; 4]) -> [u8; 4] {
     ]
 }
 
-/// Loads or (when GENESOXIDE_BLESS is set) regenerates a raw RGBA golden, then
+/// Loads or (when `GENESOXIDE_BLESS` is set) regenerates a raw RGBA golden, then
 /// asserts the rendered framebuffer matches it exactly.
 fn check_golden(scene: &str, rendered: &[u8]) {
     let path = format!(
@@ -121,7 +121,7 @@ fn check_golden(scene: &str, rendered: &[u8]) {
 
 /// Common minimal register setup for a visible frame. `reg0c` selects the mode-4
 /// register: H40 (320px) needs BOTH RS0|RS1 (0x81), H32 (256px) uses 0x00; add
-/// S/H bit3 = 0x08 when desired. Does not enable the VBlank interrupt (no handler
+/// S/H bit3 = 0x08 when desired. Does not enable the `VBlank` interrupt (no handler
 /// is present in these tiny ROMs).
 fn base_registers(b: &mut RomBuilder, reg0c: u8, backdrop_index: u8) {
     b.set_register(0x00, 0x04); // Mode 1: no H-int
@@ -192,6 +192,8 @@ fn write_sprite(
 /// | 16-19 | 128-159 | low       | highlight op-> Normal      |
 /// | 20-31 | 160-255 | (transp)  | backdrop -> Shadow         |
 fn build_shadow_highlight_rom() -> Vec<u8> {
+    const HI: u16 = 0x8001; // high priority, tile 1
+    const LO: u16 = 0x0001; // low priority, tile 1
     let mut b = RomBuilder::new();
     // reg 0x0C = H40 (0x81 = RS0|RS1) + S/H (0x08); backdrop = palette 0 color 15.
     base_registers(&mut b, 0x89, 0x0F);
@@ -211,8 +213,6 @@ fn build_shadow_highlight_rom() -> Vec<u8> {
     }
 
     // Scroll A nametable row pattern (palette 0, gray tile 1).
-    const HI: u16 = 0x8001; // high priority, tile 1
-    const LO: u16 = 0x0001; // low priority, tile 1
     let mut row = [0u16; 32];
     row[0..4].fill(HI); // A: high
     row[4..8].fill(LO); // B: low
@@ -594,11 +594,11 @@ fn build_pal_v30_rom() -> Vec<u8> {
 
 #[test]
 fn pal_v30_240_lines() {
+    const V30_H: usize = 240;
     let rom = build_pal_v30_rom();
     let fb = run_rom_frames_region(rom, FRAMES, Some(Region::Pal));
 
     // The active area is 320×240 in PAL V30.
-    const V30_H: usize = 240;
     assert_eq!(
         fb.len(),
         FRAME_W * V30_H * 4,

@@ -212,7 +212,8 @@ mod tests {
             let off = work_ram_offset(addr);
             prop_assert!(off < WORK_RAM_SIZE);
             // The odd byte of a word access is in bounds too.
-            prop_assert!([0u8; WORK_RAM_SIZE].get(off | 1).is_some());
+            let odd_partner = off | 1;
+            prop_assert!(odd_partner < WORK_RAM_SIZE);
             prop_assert_eq!(off, work_ram_offset(0xFF_0000 | addr));
         }
     }

@@ -47,7 +47,9 @@ use serde::{Deserialize, Serialize};
 use crate::scheduler::MASTER_PER_Z80;
 
 /// Longest Z80 machine cycle the 68000 can be kept waiting for, in Z80
-/// T-states. M1 opcode fetches are 4 T-states; with the extra T-state of
+/// T-states.
+///
+/// M1 opcode fetches are 4 T-states; with the extra T-state of
 /// internal-operation M-cycles a request waits at most 5 T-states.
 pub const BUSACK_MAX_LATENCY_Z80_CYCLES: u64 = 5;
 
@@ -55,8 +57,9 @@ pub const BUSACK_MAX_LATENCY_Z80_CYCLES: u64 = 5;
 pub const BUSACK_MAX_LATENCY_TICKS: u64 = BUSACK_MAX_LATENCY_Z80_CYCLES * MASTER_PER_Z80;
 
 /// Extra Z80 T-states charged when the Z80 reaches the 68000 bus through the
-/// banked `0x8000..=0xFFFF` window (the Z80 waits for the 68000 to give up the
-/// main bus). This is the typical arbitration delay measured on hardware and
+/// banked `0x8000..=0xFFFF` window.
+///
+/// The Z80 waits for the 68000 to give up the main bus. This is the typical arbitration delay measured on hardware and
 /// used by `BlastEm`.
 pub const Z80_BANK_ACCESS_Z80_PENALTY: u64 = 3;
 
@@ -157,7 +160,7 @@ impl Z80Arbiter {
     /// The Z80 may start an instruction at `tick`.
     #[must_use]
     pub const fn z80_may_run(&self, tick: u64) -> bool {
-        !self.reset && !self.reset_release_pending && !(self.busreq && tick >= self.busack_tick)
+        !(self.reset || self.reset_release_pending || self.busreq && tick >= self.busack_tick)
     }
 
     /// The 68000 wrote the BUSREQ bit at master tick `tick`; the Z80 has been

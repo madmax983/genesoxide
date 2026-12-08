@@ -42,7 +42,7 @@ pub fn ring_capacity_samples(sample_rate: u32) -> usize {
 
 /// Target ring fill (interleaved-stereo f32 samples) for a device rate.
 #[must_use]
-pub fn target_fill_samples(sample_rate: u32) -> usize {
+pub const fn target_fill_samples(sample_rate: u32) -> usize {
     (sample_rate as usize * TARGET_LATENCY_MS as usize / 1000) * 2
 }
 
@@ -175,32 +175,28 @@ impl AudioOutput {
         let host = cpal::default_host();
         eprintln!("Audio: using host {:?}", host.id());
 
-        let device = match host.default_output_device() {
-            Some(d) => {
-                eprintln!("Audio: default device: {:?}", d.name().unwrap_or_default());
-                d
-            }
-            None => {
-                // Try enumerating all output devices as fallback
-                eprintln!("Audio: no default output device, enumerating...");
-                match host.output_devices() {
-                    Ok(mut devices) => match devices.next() {
-                        Some(d) => {
-                            eprintln!(
-                                "Audio: using fallback device: {:?}",
-                                d.name().unwrap_or_default()
-                            );
-                            d
-                        }
-                        None => {
-                            eprintln!("Audio: no output devices found at all");
-                            return None;
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("Audio: failed to enumerate devices: {e}");
+        let device = if let Some(d) = host.default_output_device() {
+            eprintln!("Audio: default device: {:?}", d.name().unwrap_or_default());
+            d
+        } else {
+            // Try enumerating all output devices as fallback
+            eprintln!("Audio: no default output device, enumerating...");
+            match host.output_devices() {
+                Ok(mut devices) => {
+                    if let Some(d) = devices.next() {
+                        eprintln!(
+                            "Audio: using fallback device: {:?}",
+                            d.name().unwrap_or_default()
+                        );
+                        d
+                    } else {
+                        eprintln!("Audio: no output devices found at all");
                         return None;
                     }
+                }
+                Err(e) => {
+                    eprintln!("Audio: failed to enumerate devices: {e}");
+                    return None;
                 }
             }
         };
@@ -247,12 +243,11 @@ impl AudioOutput {
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 let mut misses = 0u64;
                 for sample in data.iter_mut() {
-                    match consumer.try_pop() {
-                        Some(s) => *sample = s,
-                        None => {
-                            *sample = 0.0;
-                            misses += 1;
-                        }
+                    if let Some(s) = consumer.try_pop() {
+                        *sample = s;
+                    } else {
+                        *sample = 0.0;
+                        misses += 1;
                     }
                 }
                 if misses > 0 {
@@ -290,7 +285,7 @@ impl AudioOutput {
 
     /// Returns the actual sample rate of the audio device.
     #[must_use]
-    pub fn sample_rate(&self) -> u32 {
+    pub const fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
@@ -329,6 +324,7 @@ impl AudioOutput {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // the resampler tests assert exact interpolated values
 mod tests {
     use super::*;
 
@@ -434,6 +430,6 @@ mod tests {
         for &s in &out {
             assert!((s - 0.5).abs() < 1e-4, "DC not preserved: {s}");
         }
-        assert!(!out.is_empty());
+        assert_ne!(out, [] as [f32; 0]);
     }
 }

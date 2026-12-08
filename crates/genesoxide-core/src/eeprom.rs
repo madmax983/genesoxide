@@ -43,43 +43,43 @@ pub enum EepromType {
 impl EepromType {
     /// Total addressable size in bytes.
     #[must_use]
-    pub fn size(self) -> usize {
+    pub const fn size(self) -> usize {
         match self {
-            EepromType::X24C01 => 128,
-            EepromType::X24C02 => 256,
-            EepromType::X24C04 => 512,
-            EepromType::X24C08 => 1024,
-            EepromType::X24C16 => 2048,
-            EepromType::X24C64 => 8192,
+            Self::X24C01 => 128,
+            Self::X24C02 => 256,
+            Self::X24C04 => 512,
+            Self::X24C08 => 1024,
+            Self::X24C16 => 2048,
+            Self::X24C64 => 8192,
         }
     }
 
     /// Address-latch width. 7 selects the mode-1 (X24C01) protocol; 8 the
     /// mode-2 device+word-address protocol; 16 the mode-3 two-byte word address.
     #[must_use]
-    pub fn address_bits(self) -> u8 {
+    pub const fn address_bits(self) -> u8 {
         match self {
-            EepromType::X24C01 => 7,
-            EepromType::X24C02 | EepromType::X24C04 | EepromType::X24C08 | EepromType::X24C16 => 8,
-            EepromType::X24C64 => 16,
+            Self::X24C01 => 7,
+            Self::X24C02 | Self::X24C04 | Self::X24C08 | Self::X24C16 => 8,
+            Self::X24C64 => 16,
         }
     }
 
     /// Mask of in-array address bits (`size - 1`); the word address wraps to
     /// this on sequential reads.
     #[must_use]
-    pub fn size_mask(self) -> u16 {
+    pub const fn size_mask(self) -> u16 {
         (self.size() as u16).wrapping_sub(1)
     }
 
     /// Page-write wrap mask: only these low word-address bits increment during a
     /// write burst; higher bits stay fixed, so a page write wraps within a page.
     #[must_use]
-    pub fn pagewrite_mask(self) -> u16 {
+    pub const fn pagewrite_mask(self) -> u16 {
         match self {
-            EepromType::X24C01 | EepromType::X24C02 => 0x03,
-            EepromType::X24C04 | EepromType::X24C08 | EepromType::X24C16 => 0x0F,
-            EepromType::X24C64 => 0x1F,
+            Self::X24C01 | Self::X24C02 => 0x03,
+            Self::X24C04 | Self::X24C08 | Self::X24C16 => 0x0F,
+            Self::X24C64 => 0x1F,
         }
     }
 }
@@ -115,11 +115,11 @@ pub enum Lane {
 
 impl Lane {
     /// Whether `addr` is on this lane.
-    fn matches(self, addr: u32) -> bool {
+    const fn matches(self, addr: u32) -> bool {
         match self {
-            Lane::Any => true,
-            Lane::Odd => addr & 1 == 1,
-            Lane::Even => addr & 1 == 0,
+            Self::Any => true,
+            Self::Odd => addr & 1 == 1,
+            Self::Even => addr & 1 == 0,
         }
     }
 }
@@ -140,7 +140,7 @@ pub struct LinePin {
 
 impl LinePin {
     /// True if `addr` decodes to this pin.
-    fn matches(self, addr: u32) -> bool {
+    const fn matches(self, addr: u32) -> bool {
         addr >= self.start && addr <= self.end && self.lane.matches(addr)
     }
 }
@@ -325,10 +325,10 @@ impl EepromMapper {
     /// The I2C line wiring for this mapper. Address/bit values are hardware
     /// facts extracted from Genesis Plus GX's mapper init routines.
     #[must_use]
-    pub fn line_config(self) -> LineConfig {
+    pub const fn line_config(self) -> LineConfig {
         match self {
             // SEGA: SCL->D1, SDA(in/out)->D0, odd lane, $200000-$3FFFFF.
-            EepromMapper::Sega => LineConfig {
+            Self::Sega => LineConfig {
                 sda_in: LinePin {
                     start: Self::CART_LO,
                     end: Self::CART_HI,
@@ -349,7 +349,7 @@ impl EepromMapper {
                 },
             },
             // EA: SCL->D6, SDA(in/out)->D7, odd lane, $200000-$3FFFFF.
-            EepromMapper::Ea => LineConfig {
+            Self::Ea => LineConfig {
                 sda_in: LinePin {
                     start: Self::CART_LO,
                     end: Self::CART_HI,
@@ -371,7 +371,7 @@ impl EepromMapper {
             },
             // Acclaim 16M: write via word handler (any lane) SDA=D0/SCL=D1,
             // read SDA-out=D1 on odd lane.
-            EepromMapper::AcclaimOld => LineConfig {
+            Self::AcclaimOld => LineConfig {
                 sda_in: LinePin {
                     start: Self::CART_LO,
                     end: Self::CART_HI,
@@ -393,7 +393,7 @@ impl EepromMapper {
             },
             // Acclaim 32M: /LWR (odd) carries SDA=D0, /UWR (even) carries SCL=D0,
             // read SDA-out=D0 odd. Window $200000-$2FFFFF (ROM bankshift NYI).
-            EepromMapper::AcclaimNew => LineConfig {
+            Self::AcclaimNew => LineConfig {
                 sda_in: LinePin {
                     start: Self::CART_LO,
                     end: 0x2F_FFFF,
@@ -415,7 +415,7 @@ impl EepromMapper {
             },
             // Codemasters J-CART: write window $300000-$37FFFF (any lane)
             // SDA=D0/SCL=D1; read window $380000-$3FFFFF SDA-out=D7 odd.
-            EepromMapper::Codemasters => LineConfig {
+            Self::Codemasters => LineConfig {
                 sda_in: LinePin {
                     start: 0x30_0000,
                     end: 0x37_FFFF,
@@ -501,7 +501,7 @@ pub struct Eeprom {
 impl Eeprom {
     /// An absent EEPROM (used before a ROM is loaded or for non-EEPROM carts).
     #[must_use]
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             chip: None,
             mapper: EepromMapper::Sega,
@@ -554,12 +554,12 @@ impl Eeprom {
 
     /// True if a serial EEPROM is fitted.
     #[must_use]
-    pub fn is_present(&self) -> bool {
+    pub const fn is_present(&self) -> bool {
         self.chip.is_some()
     }
 
     /// Effective backing index for the current device/word address.
-    fn mem_index(&self) -> usize {
+    const fn mem_index(&self) -> usize {
         let addr = (self.device_address | self.word_address) as usize;
         // All chip sizes are powers of two, so mask to stay in range.
         addr & (self.mem.len().wrapping_sub(1))
@@ -596,6 +596,7 @@ impl Eeprom {
 
     /// Decodes SCL/SDA from a byte write and advances the I2C state machine.
     /// Returns `true` if the write targeted an EEPROM line (and was consumed).
+    #[allow(clippy::useless_let_if_seq)] // SCL and SDA can both match one address
     pub fn write(&mut self, addr: u32, val: u8) -> bool {
         if self.chip.is_none() {
             return false;
@@ -625,7 +626,7 @@ impl Eeprom {
     /// Mutable access to the backing store, for the rewind delta encoder to
     /// resize and apply byte-run deltas (mirrors direct access to
     /// `CartSram::data`).
-    pub fn mem_mut(&mut self) -> &mut Vec<u8> {
+    pub const fn mem_mut(&mut self) -> &mut Vec<u8> {
         &mut self.mem
     }
 
@@ -634,7 +635,7 @@ impl Eeprom {
     /// `mem`. Used by the rewind delta encoder to diff the small scalar state
     /// apart from the byte-diffed backing store.
     #[must_use]
-    pub fn header_clone(&self) -> Eeprom {
+    pub fn header_clone(&self) -> Self {
         let mut c = self.clone();
         c.mem = Vec::new();
         c
@@ -642,7 +643,7 @@ impl Eeprom {
 
     /// Restores every scalar field from `header`, leaving the backing store
     /// (`mem`) untouched (it is reconstructed separately via byte-run deltas).
-    pub fn restore_header(&mut self, header: &Eeprom) {
+    pub fn restore_header(&mut self, header: &Self) {
         let mem = std::mem::take(&mut self.mem);
         *self = header.clone();
         self.mem = mem;
@@ -658,18 +659,18 @@ impl Eeprom {
 
     /// True if the EEPROM has been written since the last [`clear_dirty`](Self::clear_dirty).
     #[must_use]
-    pub fn is_dirty(&self) -> bool {
+    pub const fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// Clears the dirty flag (call after flushing the save to disk).
-    pub fn clear_dirty(&mut self) {
+    pub const fn clear_dirty(&mut self) {
         self.dirty = false;
     }
 
     /// True if this EEPROM holds data worth persisting (i.e. it is present).
     #[must_use]
-    pub fn worth_saving(&self) -> bool {
+    pub const fn worth_saving(&self) -> bool {
         self.chip.is_some()
     }
 
@@ -691,7 +692,7 @@ impl Eeprom {
     }
 
     /// Detects an I2C STOP: SDA low→high while SCL stays high.
-    fn detect_stop(&mut self) -> bool {
+    const fn detect_stop(&mut self) -> bool {
         if self.old_scl && self.scl && !self.old_sda && self.sda {
             self.state = I2cState::Standby;
             true
@@ -714,12 +715,12 @@ impl Eeprom {
     }
 
     /// True on an SCL rising edge (data sampled here).
-    fn scl_rising(&self) -> bool {
+    const fn scl_rising(&self) -> bool {
         !self.old_scl && self.scl
     }
 
     /// True on an SCL falling edge (phase advance).
-    fn scl_falling(&self) -> bool {
+    const fn scl_falling(&self) -> bool {
         self.old_scl && !self.scl
     }
 
@@ -963,7 +964,7 @@ mod tests {
             wr(e, 1, 1, SEGA_ADDR); // rising (data held high by master)
             wr(e, 0, 1, SEGA_ADDR); // falling: advance to next output bit
         }
-        let a = if cont { 0 } else { 1 };
+        let a = u8::from(!cont);
         wr(e, 0, a, SEGA_ADDR);
         wr(e, 1, a, SEGA_ADDR); // rising @ cycle 9: chip samples ACK/NACK
         wr(e, 0, a, SEGA_ADDR);

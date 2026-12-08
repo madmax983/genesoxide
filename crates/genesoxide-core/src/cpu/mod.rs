@@ -70,18 +70,18 @@ impl StatusRegister {
 
     /// Creates a new status register with the given raw value.
     #[must_use]
-    pub fn new(value: u16) -> Self {
+    pub const fn new(value: u16) -> Self {
         Self(value)
     }
 
     /// Returns true if the given flag is set.
     #[must_use]
-    pub fn flag(self, mask: u16) -> bool {
+    pub const fn flag(self, mask: u16) -> bool {
         self.0 & mask != 0
     }
 
     /// Sets or clears a flag.
-    pub fn set_flag(&mut self, mask: u16, value: bool) {
+    pub const fn set_flag(&mut self, mask: u16, value: bool) {
         if value {
             self.0 |= mask;
         } else {
@@ -91,7 +91,7 @@ impl StatusRegister {
 
     /// Returns the interrupt priority mask (0-7).
     #[must_use]
-    pub fn interrupt_mask(self) -> u8 {
+    pub const fn interrupt_mask(self) -> u8 {
         ((self.0 & Self::IPM_MASK) >> 8) as u8
     }
 
@@ -102,13 +102,13 @@ impl StatusRegister {
 
     /// Returns true if in supervisor mode.
     #[must_use]
-    pub fn supervisor(self) -> bool {
+    pub const fn supervisor(self) -> bool {
         self.flag(Self::S)
     }
 
     /// Returns the CCR (lower byte).
     #[must_use]
-    pub fn ccr(self) -> u8 {
+    pub const fn ccr(self) -> u8 {
         (self.0 & 0x1F) as u8
     }
 }

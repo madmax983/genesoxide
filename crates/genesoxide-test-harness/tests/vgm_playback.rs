@@ -7,7 +7,7 @@
 //! For full-song comparison against Nuked-OPN2 reference renders, place
 //! reference WAVs in `tests/vgm_reference/` and VGM files in `tests/vgm_files/`.
 //!
-//! Run with: cargo test -p genesoxide-test-harness --test vgm_playback -- --nocapture
+//! Run with: `cargo test -p genesoxide-test-harness --test vgm_playback -- --nocapture`
 
 use genesoxide_test_harness::vgm::*;
 use std::path::Path;
@@ -33,7 +33,7 @@ fn render_and_save(name: &str, vgm: &Vgm) -> Vec<f32> {
     eprintln!(
         "  {name}: {} samples, {:.2}s, peak={:.4}, rms={:.4}",
         samples.len() / 2,
-        samples.len() as f64 / (2.0 * SAMPLE_RATE as f64),
+        samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE)),
         peak(&samples),
         rms(&samples),
     );
@@ -473,10 +473,15 @@ fn vgm_file_playback() {
 
     let entries: Vec<_> = std::fs::read_dir(vgm_dir)
         .expect("Failed to read VGM directory")
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
         .filter(|e| {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            name.ends_with(".vgm") || name.ends_with(".vgz")
+            std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vgm"))
+                || std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vgz"))
         })
         .collect();
 

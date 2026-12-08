@@ -90,40 +90,40 @@ impl ControllerPort {
     }
 
     /// Sets the physical pad type plugged into this port.
-    pub fn set_pad_type(&mut self, pad_type: PadType) {
+    pub const fn set_pad_type(&mut self, pad_type: PadType) {
         self.pad_type = pad_type;
     }
 
     /// Returns the physical pad type plugged into this port.
     #[must_use]
-    pub fn pad_type(&self) -> PadType {
+    pub const fn pad_type(&self) -> PadType {
         self.pad_type
     }
 
     /// Presses a button.
-    pub fn press(&mut self, button: Button) {
+    pub const fn press(&mut self, button: Button) {
         self.buttons |= button_mask(button);
     }
 
     /// Releases a button.
-    pub fn release(&mut self, button: Button) {
+    pub const fn release(&mut self, button: Button) {
         self.buttons &= !button_mask(button);
     }
 
     /// Sets the full button state from a bitmask.
-    pub fn set_buttons(&mut self, mask: u16) {
+    pub const fn set_buttons(&mut self, mask: u16) {
         self.buttons = mask;
     }
 
     /// Returns the current raw button state bitmask.
     #[must_use]
-    pub fn buttons(&self) -> u16 {
+    pub const fn buttons(&self) -> u16 {
         self.buttons
     }
 
     /// TH=1 3-button read byte: Up/Down/Left/Right on bits 0-3, B/C on bits
     /// 4-5, TH readback (0x40) set. Active low (not pressed = bit set).
-    fn three_button_high(b: u16) -> u8 {
+    const fn three_button_high(b: u16) -> u8 {
         let mut val = 0u8;
         if !pressed(b, Button::Up) {
             val |= 0x01;
@@ -148,7 +148,7 @@ impl ControllerPort {
 
     /// TH=0 3-button read byte: Up/Down on bits 0-1, A/Start on bits 4-5.
     /// Bits 2-3 read 0 (Left/Right grounded), TH readback (0x40) clear.
-    fn three_button_low(b: u16) -> u8 {
+    const fn three_button_low(b: u16) -> u8 {
         let mut val = 0u8;
         if !pressed(b, Button::Up) {
             val |= 0x01;
@@ -242,7 +242,7 @@ impl ControllerPort {
     }
 
     /// Writes to the data port (sets TH line and output bits).
-    pub fn write_data(&mut self, value: u8) {
+    pub const fn write_data(&mut self, value: u8) {
         let new_th = value & 0x40 != 0;
         if new_th != self.th_state {
             // Any TH edge is activity — restart the idle timeout.
@@ -259,7 +259,7 @@ impl ControllerPort {
     /// static for longer than [`SIX_BUTTON_TIMEOUT_CYCLES`], the 6-button
     /// phase counter resets so a stalled poll cannot leave the pad latched in a
     /// half-completed extended-read sequence. Called from the CPU step loop.
-    pub fn advance_cycles(&mut self, cycles: u32) {
+    pub const fn advance_cycles(&mut self, cycles: u32) {
         self.cycles_since_th_write = self.cycles_since_th_write.saturating_add(cycles);
         if self.cycles_since_th_write >= SIX_BUTTON_TIMEOUT_CYCLES {
             self.th_count = 0;
@@ -267,18 +267,18 @@ impl ControllerPort {
     }
 
     /// Writes to the control register.
-    pub fn write_ctrl(&mut self, value: u8) {
+    pub const fn write_ctrl(&mut self, value: u8) {
         self.ctrl = value;
     }
 
     /// Reads the control register.
     #[must_use]
-    pub fn read_ctrl(&self) -> u8 {
+    pub const fn read_ctrl(&self) -> u8 {
         self.ctrl
     }
 
     /// Resets the TH toggle counter (called once per frame).
-    pub fn reset_th_counter(&mut self) {
+    pub const fn reset_th_counter(&mut self) {
         self.th_count = 0;
     }
 }

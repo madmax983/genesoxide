@@ -114,15 +114,12 @@ fn advance_to_green_hill_music(core: &mut GenesisCore) -> u32 {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_boot_diagnostic() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -143,7 +140,7 @@ fn sonic_boot_diagnostic() {
         let snap = core.vdp_snapshot();
 
         if frame < 3 || frame % 20 == 0 || non_black > 0 {
-            eprintln!("\n=== Frame {} ===", frame);
+            eprintln!("\n=== Frame {frame} ===");
             eprintln!("PC: 0x{:06X}  Pixels: {}", core.cpu_pc(), non_black);
             eprintln!(
                 "VDP regs: {:02X?}",
@@ -157,10 +154,7 @@ fn sonic_boot_diagnostic() {
             );
             let non_zero_cram: usize = snap.cram.iter().filter(|&&c| c != 0).count();
             let non_zero_vram: usize = snap.vram.iter().filter(|&&b| b != 0).count();
-            eprintln!(
-                "  CRAM non-zero: {}/64  VRAM non-zero: {}/65536",
-                non_zero_cram, non_zero_vram
-            );
+            eprintln!("  CRAM non-zero: {non_zero_cram}/64  VRAM non-zero: {non_zero_vram}/65536");
             if non_zero_cram > 0 {
                 eprintln!("  CRAM[0..16]: {:03X?}", &snap.cram[..16]);
             }
@@ -178,15 +172,12 @@ fn sonic_boot_diagnostic() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_renders_hud() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -244,15 +235,12 @@ fn sonic_renders_hud() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_produces_audio() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -279,15 +267,12 @@ fn sonic_produces_audio() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_live_ym_trace_replays_against_ymfm() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -342,15 +327,12 @@ fn sonic_live_ym_trace_replays_against_ymfm() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_green_hill_live_ym_trace_replays_against_ymfm() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -396,15 +378,12 @@ fn sonic_green_hill_live_ym_trace_replays_against_ymfm() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_green_hill_live_replay_matches_captured_audio() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -484,15 +463,12 @@ fn sonic_green_hill_live_replay_matches_captured_audio() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); long-horizon replay, run with -- --ignored"]
 fn sonic_green_hill_long_live_replay_matches_captured_audio() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -574,15 +550,12 @@ fn sonic_green_hill_long_live_replay_matches_captured_audio() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_hang_diagnostic() {
-    let rom_data = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom_data) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -668,19 +641,16 @@ fn sonic_hang_diagnostic() {
 /// Diagnostic: dump YM2612 channel state during Sonic playback to verify
 /// the Z80 SMPS sound driver programs the FM chip correctly.
 ///
-/// Run with: cargo test -p genesoxide-test-harness --test sonic_boot sonic_ym2612_diagnostic -- --nocapture
+/// Run with: `cargo test -p genesoxide-test-harness --test sonic_boot sonic_ym2612_diagnostic -- --nocapture`
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_ym2612_diagnostic() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -713,8 +683,7 @@ fn sonic_ym2612_diagnostic() {
             let nonzero = ram.iter().filter(|&&b| b != 0).count();
             let last_nonzero = ram.iter().rposition(|&b| b != 0).unwrap_or(0);
             eprintln!(
-                "[Frame {:3}] Z80 RAM: {} non-zero bytes, last non-zero at 0x{:04X}",
-                frame, nonzero, last_nonzero
+                "[Frame {frame:3}] Z80 RAM: {nonzero} non-zero bytes, last non-zero at 0x{last_nonzero:04X}"
             );
         }
 
@@ -739,8 +708,7 @@ fn sonic_ym2612_diagnostic() {
             let z80_a = z80s.a;
             let z80_hl = u16::from(z80s.h) << 8 | u16::from(z80s.l);
             eprintln!(
-                "\n=== Frame {} === (Z80 PC=0x{:04X} A=0x{:02X} HL=0x{:04X})",
-                frame, z80_pc, z80_a, z80_hl
+                "\n=== Frame {frame} === (Z80 PC=0x{z80_pc:04X} A=0x{z80_a:02X} HL=0x{z80_hl:04X})"
             );
 
             // At frame 152/153/340, dump full command dispatch code
@@ -749,19 +717,19 @@ fn sonic_ym2612_diagnostic() {
                 // Dump 0x0000-0x00D8 (full SMPS boot + dispatch + DAC routine)
                 for chunk_start in (0x0000..0x00D8).step_by(0x40) {
                     let chunk_end = (chunk_start + 0x40).min(0x00D8);
-                    eprint!("Z80 RAM[0x{:04X}..0x{:04X}]:", chunk_start, chunk_end);
+                    eprint!("Z80 RAM[0x{chunk_start:04X}..0x{chunk_end:04X}]:");
                     for (off, byte) in ram[chunk_start..chunk_end].iter().enumerate() {
                         if off % 16 == 0 {
                             eprint!("\n  {:04X}:", chunk_start + off);
                         }
-                        eprint!(" {:02X}", byte);
+                        eprint!(" {byte:02X}");
                     }
                     eprintln!();
                 }
             }
 
             let diag = core.ym2612_diagnostic();
-            eprintln!("Frame {} state:", frame);
+            eprintln!("Frame {frame} state:");
             eprintln!(
                 "DAC={} LFO={} (freq={}) Timer=0x{:02X}",
                 diag.dac_enabled, diag.lfo_enabled, diag.lfo_frequency, diag.timer_control
@@ -770,7 +738,7 @@ fn sonic_ym2612_diagnostic() {
             for (ch_idx, ch) in diag.channels.iter().enumerate() {
                 // Compute approximate frequency
                 let freq = if ch.fnum > 0 {
-                    ch.fnum as f64 * (1u64 << ch.block) as f64 * (7_670_454.0 / 144.0)
+                    f64::from(ch.fnum) * (1u64 << ch.block) as f64 * (7_670_454.0 / 144.0)
                         / (1u64 << 20) as f64
                 } else {
                     0.0
@@ -835,7 +803,7 @@ fn sonic_ym2612_diagnostic() {
                             op.sustain_level,
                             op.release_rate,
                             op.key_scale,
-                            if op.am_enable { 1 } else { 0 },
+                            i32::from(op.am_enable),
                             op.ssg_eg,
                             if op.key_on { "ON" } else { "--" },
                             op.envelope,
@@ -877,13 +845,10 @@ fn sonic_ym2612_diagnostic() {
             0xA4..=0xA7 => format!("Fnum-hi ch={}", addr & 0x03),
             0xB0..=0xB3 => format!("FB/Algo ch={}", addr & 0x03),
             0xB4..=0xB7 => format!("LR/AMS/PMS ch={}", addr & 0x03),
-            _ => format!("reg=0x{:02X}", addr),
+            _ => format!("reg=0x{addr:02X}"),
         };
         if i < 100 || addr == 0x28 || (0xA0..=0xA7).contains(&addr) {
-            eprintln!(
-                "  [{:3}] bank={} addr=0x{:02X} val=0x{:02X}  {}",
-                i, bank, addr, val, desc
-            );
+            eprintln!("  [{i:3}] bank={bank} addr=0x{addr:02X} val=0x{val:02X}  {desc}");
         }
     }
 
@@ -901,7 +866,7 @@ fn sonic_ym2612_diagnostic() {
     let cmd_trace = core.z80_cmd_trace();
     eprintln!("\n=== 68K writes to Z80 RAM[$1FFF] ===");
     eprintln!("Total 68K command writes: {}", cmd_trace.len());
-    for &(frame, val) in cmd_trace.iter() {
+    for &(frame, val) in cmd_trace {
         eprintln!(
             "  Frame {:3}: wrote 0x{:02X} (bit7={})",
             frame,
@@ -913,8 +878,8 @@ fn sonic_ym2612_diagnostic() {
     // Dump Z80 bank register and sample of banked ROM
     let bank = core.z80_bank();
     eprintln!("\n=== Z80 Bank Register ===");
-    eprintln!("Bank value: 0x{:06X}", bank);
-    eprintln!("ROM window at 0x8000 maps to ROM offset 0x{:06X}", bank);
+    eprintln!("Bank value: 0x{bank:06X}");
+    eprintln!("ROM window at 0x8000 maps to ROM offset 0x{bank:06X}");
     // Dump first 64 bytes of the banked ROM window
     eprint!("Banked ROM[0x8000..0x8040]:");
     for i in 0..64u32 {
@@ -923,7 +888,7 @@ fn sonic_ym2612_diagnostic() {
         }
         let rom_offset = bank + i;
         let byte = core.rom_byte(rom_offset as usize);
-        eprint!(" {:02X}", byte);
+        eprint!(" {byte:02X}");
     }
     eprintln!();
 
@@ -934,7 +899,7 @@ fn sonic_ym2612_diagnostic() {
         if off % 16 == 0 {
             eprint!("\n  {:04X}:", 0x1FF0 + off);
         }
-        eprint!(" {:02X}", byte);
+        eprint!(" {byte:02X}");
     }
     eprintln!();
 
@@ -963,7 +928,7 @@ fn sonic_ym2612_diagnostic() {
     let total = samples.len();
     let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
     let rms: f32 = if total > 0 {
-        (samples.iter().map(|s| (s * s) as f64).sum::<f64>() / total as f64).sqrt() as f32
+        (samples.iter().map(|s| f64::from(s * s)).sum::<f64>() / total as f64).sqrt() as f32
     } else {
         0.0
     };
@@ -990,15 +955,12 @@ fn sonic_ym2612_diagnostic() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); run with -- --ignored"]
 fn sonic_z80_smps_trace() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -1020,9 +982,9 @@ fn sonic_z80_smps_trace() {
         snap.sp,
         snap.a,
         snap.f,
-        (snap.b as u16) << 8 | snap.c as u16,
-        (snap.d as u16) << 8 | snap.e as u16,
-        (snap.h as u16) << 8 | snap.l as u16,
+        u16::from(snap.b) << 8 | u16::from(snap.c),
+        u16::from(snap.d) << 8 | u16::from(snap.e),
+        u16::from(snap.h) << 8 | u16::from(snap.l),
     );
     eprintln!(
         "IX=0x{:04X} IY=0x{:04X} I=0x{:02X} R=0x{:02X} IFF1={} IFF2={} IM={} halted={}",
@@ -1065,7 +1027,7 @@ fn sonic_z80_smps_trace() {
     }
 
     // Disassemble around PC
-    eprintln!("\n=== Disassembly around PC=0x{:04X} ===", pc);
+    eprintln!("\n=== Disassembly around PC=0x{pc:04X} ===");
     let start = (pc as usize).saturating_sub(16);
     let end = (pc as usize + 32).min(ram.len());
     let chunk: Vec<String> = ram[start..end].iter().map(|b| format!("{b:02X}")).collect();
@@ -1085,7 +1047,7 @@ fn sonic_z80_smps_trace() {
         snap2.pc,
         snap2.sp,
         snap2.a,
-        (snap2.h as u16) << 8 | snap2.l as u16,
+        u16::from(snap2.h) << 8 | u16::from(snap2.l),
         snap2.ix,
         snap2.halted,
         snap2.im
@@ -1093,7 +1055,7 @@ fn sonic_z80_smps_trace() {
 
     // Dump around PC2 if different
     if pc2 != pc {
-        eprintln!("\n=== Disassembly around PC=0x{:04X} ===", pc2);
+        eprintln!("\n=== Disassembly around PC=0x{pc2:04X} ===");
         let start = (pc2 as usize).saturating_sub(16);
         let end = (pc2 as usize + 32).min(ram2.len());
         let chunk: Vec<String> = ram2[start..end]
@@ -1115,15 +1077,12 @@ fn sonic_z80_smps_trace() {
 #[test]
 #[ignore = "requires GENESOXIDE_SONIC_ROM (commercial ROM); VDP z-ordering diagnostic, run with -- --ignored"]
 fn sonic_title_card_debug() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
-                 `-- --ignored` to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "Sonic ROM not found: set {SONIC_ROM_ENV}=/path/to/sonic.md and run with \
+             `-- --ignored` to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();

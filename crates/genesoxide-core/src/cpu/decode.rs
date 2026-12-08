@@ -13,6 +13,14 @@
 //! proves that, plus that line A/F and every instruction come only from
 //! their own opcode group; the property tests below check the same against
 //! this code.
+//!
+//! Lint allows: the decoder keeps the plain `match`es (no `let ... else`, no
+//! `map_or` closures) and the by-reference `ea_class` that the Verus mirror
+//! verifies, so the clippy rewrites below are turned off for this module.
+
+#![allow(clippy::option_if_let_else)]
+#![allow(clippy::manual_let_else)]
+#![allow(clippy::trivially_copy_pass_by_ref)]
 
 /// Instruction operand size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +259,7 @@ pub enum Instruction {
 
 /// Decode the standard 6-bit effective address field (mode:3, reg:3).
 #[must_use]
-pub fn decode_ea(mode: u8, reg: u8) -> AddressingMode {
+pub const fn decode_ea(mode: u8, reg: u8) -> AddressingMode {
     match mode {
         0 => AddressingMode::DataDirect(reg),
         1 => AddressingMode::AddrDirect(reg),
@@ -276,7 +284,7 @@ pub fn decode_ea(mode: u8, reg: u8) -> AddressingMode {
 
 /// Decode a 2-bit size field (00=byte, 01=word, 10=long).
 #[must_use]
-pub fn decode_size(bits: u8) -> Option<InstructionSize> {
+pub const fn decode_size(bits: u8) -> Option<InstructionSize> {
     match bits {
         0 => Some(InstructionSize::Byte),
         1 => Some(InstructionSize::Word),
@@ -287,7 +295,7 @@ pub fn decode_size(bits: u8) -> Option<InstructionSize> {
 
 /// Decode a 2-bit size field for MOVE (01=byte, 11=word, 10=long).
 #[must_use]
-fn decode_move_size(bits: u8) -> Option<InstructionSize> {
+const fn decode_move_size(bits: u8) -> Option<InstructionSize> {
     match bits {
         1 => Some(InstructionSize::Byte),
         3 => Some(InstructionSize::Word),
@@ -467,7 +475,7 @@ pub const fn ea_class(instr: &Instruction, opcode: u16) -> Option<EaClass> {
 /// assert_eq!(decode(0x7000), Instruction::MoveQ);
 /// ```
 #[must_use]
-pub fn decode(opcode: u16) -> Instruction {
+pub const fn decode(opcode: u16) -> Instruction {
     let instr = decode_fields(opcode);
     let mode = ((opcode >> 3) & 7) as u8;
     let reg = (opcode & 7) as u8;
@@ -485,7 +493,7 @@ pub fn decode(opcode: u16) -> Instruction {
 
 /// Decodes the operation from the opcode's fixed fields, before checking
 /// that the effective address in bits 5-0 suits it.
-fn decode_fields(opcode: u16) -> Instruction {
+const fn decode_fields(opcode: u16) -> Instruction {
     // An if-chain on the group nibble rather than range patterns so
     // `verus/decode.rs` can mirror it.
     let group = opcode >> 12;
@@ -525,7 +533,7 @@ fn decode_fields(opcode: u16) -> Instruction {
 }
 
 /// Group 0 (0000): Bit manipulation / MOVEP / Immediate operations.
-fn decode_group0(opcode: u16) -> Instruction {
+const fn decode_group0(opcode: u16) -> Instruction {
     let hi_reg = ((opcode >> 9) & 7) as u8;
 
     // If bit 8 is set, this is a dynamic bit operation or MOVEP
@@ -637,7 +645,7 @@ fn decode_group0(opcode: u16) -> Instruction {
 }
 
 /// Groups 1-3 (0001, 0010, 0011): MOVE / MOVEA.
-fn decode_move(opcode: u16) -> Instruction {
+const fn decode_move(opcode: u16) -> Instruction {
     let size_bits = ((opcode >> 12) & 3) as u8;
     let size = match decode_move_size(size_bits) {
         Some(s) => s,
@@ -666,7 +674,7 @@ fn decode_move(opcode: u16) -> Instruction {
 }
 
 /// Group 4 (0100): Miscellaneous.
-fn decode_group4(opcode: u16) -> Instruction {
+const fn decode_group4(opcode: u16) -> Instruction {
     // Check fixed opcodes first
     match opcode {
         0x4E70 => return Instruction::ResetInstr,
@@ -826,7 +834,7 @@ fn decode_group4(opcode: u16) -> Instruction {
 }
 
 /// Group 5 (0101): ADDQ / SUBQ / Scc / DBcc.
-fn decode_group5(opcode: u16) -> Instruction {
+const fn decode_group5(opcode: u16) -> Instruction {
     let size_bits = ((opcode >> 6) & 3) as u8;
 
     // Scc / DBcc: size field = 11
@@ -853,7 +861,7 @@ fn decode_group5(opcode: u16) -> Instruction {
 }
 
 /// Group 6 (0110): Bcc / BRA / BSR.
-fn decode_group6(opcode: u16) -> Instruction {
+const fn decode_group6(opcode: u16) -> Instruction {
     let condition = ((opcode >> 8) & 0xF) as u8;
     match condition {
         0 => Instruction::Bcc, // BRA (condition = 0000 = True)
@@ -863,7 +871,7 @@ fn decode_group6(opcode: u16) -> Instruction {
 }
 
 /// Group 8 (1000): OR / DIVU / DIVS / SBCD.
-fn decode_group8(opcode: u16) -> Instruction {
+const fn decode_group8(opcode: u16) -> Instruction {
     let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
@@ -892,7 +900,7 @@ fn decode_group8(opcode: u16) -> Instruction {
 }
 
 /// Group 9 (1001): SUB / SUBA / SUBX.
-fn decode_group9(opcode: u16) -> Instruction {
+const fn decode_group9(opcode: u16) -> Instruction {
     let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
@@ -932,7 +940,7 @@ fn decode_group9(opcode: u16) -> Instruction {
 }
 
 /// Group B (1011): CMP / CMPA / EOR / CMPM.
-fn decode_group_b(opcode: u16) -> Instruction {
+const fn decode_group_b(opcode: u16) -> Instruction {
     let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
@@ -972,7 +980,7 @@ fn decode_group_b(opcode: u16) -> Instruction {
 }
 
 /// Group C (1100): AND / MULU / MULS / EXG / ABCD.
-fn decode_group_c(opcode: u16) -> Instruction {
+const fn decode_group_c(opcode: u16) -> Instruction {
     let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
@@ -1015,7 +1023,7 @@ fn decode_group_c(opcode: u16) -> Instruction {
 }
 
 /// Group D (1101): ADD / ADDA / ADDX.
-fn decode_group_d(opcode: u16) -> Instruction {
+const fn decode_group_d(opcode: u16) -> Instruction {
     let opmode = ((opcode >> 6) & 7) as u8;
     let ea_mode = ((opcode >> 3) & 7) as u8;
 
@@ -1055,7 +1063,7 @@ fn decode_group_d(opcode: u16) -> Instruction {
 }
 
 /// Group E (1110): Shift / Rotate.
-fn decode_group_e(opcode: u16) -> Instruction {
+const fn decode_group_e(opcode: u16) -> Instruction {
     let size_bits = ((opcode >> 6) & 3) as u8;
 
     // Memory shifts: size == 11, single word ea

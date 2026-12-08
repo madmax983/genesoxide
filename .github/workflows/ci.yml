@@ -39,7 +39,8 @@ jobs:
       - name: Build
         run: cargo build --workspace --verbose
 
-      # Hard gate: any clippy warning (default lint set) fails the build.
+      # Hard gate: any clippy warning fails the build. The lint set (pedantic +
+      # nursery, minus documented allows) comes from [workspace.lints] in Cargo.toml.
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

@@ -3,7 +3,17 @@
 //! Compares emulator audio output against a reference recording.
 //! Place reference files in `tests/reference_audio/` (gitignored).
 //!
-//! Run with: cargo test -p genesoxide-test-harness --test audio_golden -- --nocapture
+//! Run with: `cargo test -p genesoxide-test-harness --test audio_golden -- --nocapture`
+
+// Diagnostic suite: exact float compares detect repeated (held) samples, the
+// score structs name their fields after the report columns, and the scoring
+// helpers take configs/scores by value as the public API does.
+#![allow(
+    clippy::float_cmp,
+    clippy::struct_field_names,
+    clippy::large_types_passed_by_value,
+    clippy::needless_pass_by_value
+)]
 
 use genesoxide_core::api::{
     AudioEqStage, AudioOutputConfig, AudioOutputProfile, TimedPsgWrite, TimedYm2612Write,
@@ -65,15 +75,15 @@ struct GhzReferenceWeight {
     side: f32,
 }
 
-fn ghz_reference_manifest_enabled_default() -> bool {
+const fn ghz_reference_manifest_enabled_default() -> bool {
     true
 }
 
-fn ghz_reference_manifest_weight_default() -> f32 {
+const fn ghz_reference_manifest_weight_default() -> f32 {
     1.0
 }
 
-fn sanitize_ghz_reference_weight(weight: f32) -> f32 {
+const fn sanitize_ghz_reference_weight(weight: f32) -> f32 {
     if weight.is_finite() {
         weight.max(0.0)
     } else {
@@ -140,13 +150,13 @@ fn load_wav(path: &Path) -> Option<(u32, Vec<f32>)> {
             let max = (1i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .into_samples::<i32>()
-                .filter_map(|s| s.ok())
+                .filter_map(Result::ok)
                 .map(|s| s as f32 / max)
                 .collect()
         }
         hound::SampleFormat::Float => reader
             .into_samples::<f32>()
-            .filter_map(|s| s.ok())
+            .filter_map(Result::ok)
             .collect(),
     };
 
@@ -163,7 +173,7 @@ fn load_flac(path: &Path) -> Option<(u32, Vec<f32>)> {
 
     let samples: Vec<f32> = reader
         .samples()
-        .filter_map(|s| s.ok())
+        .filter_map(Result::ok)
         .map(|s| s as f32 / max)
         .collect();
 
@@ -182,15 +192,12 @@ fn load_reference(path: &Path) -> Option<(u32, Vec<f32>)> {
 #[test]
 #[ignore = "requires a local commercial Sonic ROM (see SONIC_ROM_PATH); run with -- --ignored"]
 fn advance_to_green_hill_music_leaves_capture_near_live_ym_activity() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "[genesoxide][audio_golden] Sonic ROM not found at SONIC_ROM_PATH — \
-                 place a commercial Sonic ROM there and run with -- --ignored to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "[genesoxide][audio_golden] Sonic ROM not found at SONIC_ROM_PATH — \
+             place a commercial Sonic ROM there and run with -- --ignored to exercise this test."
+        );
+        return;
     };
 
     let mut core = GenesisCore::new();
@@ -211,7 +218,7 @@ fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
@@ -436,7 +443,7 @@ fn ym_pan_channel(write: &TimedYm2612Write) -> Option<usize> {
     (channel < 6).then_some(channel)
 }
 
-fn ym_pan_state_from_value(value: u8) -> YmPanState {
+const fn ym_pan_state_from_value(value: u8) -> YmPanState {
     match (value & 0x80 != 0, value & 0x40 != 0) {
         (true, true) => YmPanState::Stereo,
         (true, false) => YmPanState::Left,
@@ -446,7 +453,7 @@ fn ym_pan_state_from_value(value: u8) -> YmPanState {
 }
 
 impl YmPanStateSummary {
-    fn add_ticks(&mut self, state: YmPanState, ticks: u64) {
+    const fn add_ticks(&mut self, state: YmPanState, ticks: u64) {
         match state {
             YmPanState::Off => self.off_ticks += ticks,
             YmPanState::Left => self.left_ticks += ticks,
@@ -667,7 +674,7 @@ fn ym_frequency_channel(write: &TimedYm2612Write) -> Option<usize> {
     (channel < 6).then_some(channel)
 }
 
-fn ym_key_channel(write: &TimedYm2612Write) -> Option<usize> {
+const fn ym_key_channel(write: &TimedYm2612Write) -> Option<usize> {
     if write.port != 0 || write.addr != 0x28 {
         return None;
     }
@@ -956,16 +963,16 @@ fn cross_correlation(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
 
-    let mean_a: f64 = a[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
-    let mean_b: f64 = b[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+    let mean_a: f64 = a[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+    let mean_b: f64 = b[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
 
     let mut cov = 0.0f64;
     let mut var_a = 0.0f64;
     let mut var_b = 0.0f64;
 
     for i in 0..n {
-        let da = a[i] as f64 - mean_a;
-        let db = b[i] as f64 - mean_b;
+        let da = f64::from(a[i]) - mean_a;
+        let db = f64::from(b[i]) - mean_b;
         cov += da * db;
         var_a += da * da;
         var_b += db * db;
@@ -1556,14 +1563,16 @@ fn ghz_reference_weight(path: &Path) -> GhzReferenceWeight {
         .references
         .iter()
         .find(|entry| entry.enabled && entry.filename == filename)
-        .map(|entry| GhzReferenceWeight {
-            mono: entry.mono_weight,
-            side: entry.side_weight,
-        })
-        .unwrap_or(GhzReferenceWeight {
-            mono: 1.0,
-            side: 1.0,
-        })
+        .map_or(
+            GhzReferenceWeight {
+                mono: 1.0,
+                side: 1.0,
+            },
+            |entry| GhzReferenceWeight {
+                mono: entry.mono_weight,
+                side: entry.side_weight,
+            },
+        )
 }
 
 fn ghz_reference_weight_with_side_overrides(
@@ -1726,10 +1735,11 @@ fn score_fixed_trusted_window(
     if selection.trusted_len == 0 {
         return None;
     }
-    let emu_left: Vec<f32> = emu_samples.iter().step_by(2).copied().collect();
-    let ref_left: Vec<f32> = ref_samples.iter().step_by(2).copied().collect();
-    if selection.trusted_emu_start + selection.trusted_len > emu_left.len()
-        || selection.trusted_ref_start + selection.trusted_len > ref_left.len()
+
+    if selection.trusted_emu_start + selection.trusted_len
+        > emu_samples.iter().step_by(2).copied().count()
+        || selection.trusted_ref_start + selection.trusted_len
+            > ref_samples.iter().step_by(2).copied().count()
     {
         return None;
     }
@@ -2258,10 +2268,9 @@ fn score_fixed_hybrid_mono_consensus_candidate(
     let mono_score = score_fixed_mono_consensus_candidate(name, rendered, refs, target)?;
     let side_targets =
         build_fixed_sectioned_side_consensus(rendered, loaded_refs, SAMPLE_RATE as usize);
-    let side_reliability = side_targets
-        .as_ref()
-        .map(|sections| sectioned_side_transient_reliability(sections))
-        .unwrap_or(1.0);
+    let side_reliability = side_targets.as_ref().map_or(1.0, |sections| {
+        sectioned_side_transient_reliability(sections)
+    });
     let mut side_scores = Vec::new();
     let mut side_weights = Vec::new();
     for reference in refs {
@@ -2368,7 +2377,7 @@ where
     })
 }
 
-fn calibrated_default_without_side_eq() -> AudioOutputConfig {
+const fn calibrated_default_without_side_eq() -> AudioOutputConfig {
     AudioOutputConfig::legacy()
         .with_gain(2.5)
         .with_ym_gain(1.1)
@@ -3200,8 +3209,7 @@ where
             &dynamics_windows,
             SIDE_DYNAMICS_MAX_LAG_BINS,
         )
-        .map(reference_side_transient_consistency_weight)
-        .unwrap_or(1.0);
+        .map_or(1.0, reference_side_transient_consistency_weight);
         let window_weights: Vec<f32> = windows.iter().map(|window| window.weight).collect();
         let uniform = vec![1.0; window_weights.len()];
         let weight = weighted_average(&window_weights, &uniform)
@@ -3371,8 +3379,7 @@ fn score_fixed_sectioned_side_consensus_candidate(
     let final_score = average_score - disagreement_penalty;
     let worst_section_score = section_finals.iter().copied().fold(f32::INFINITY, f32::min);
     let dominant_section_impact = dominant_section_impact_index(&section_finals, &section_weights)
-        .map(|(_, impact)| impact)
-        .unwrap_or(0.0);
+        .map_or(0.0, |(_, impact)| impact);
 
     Some(SectionedSideConsensusScore {
         average_score,
@@ -3457,8 +3464,7 @@ fn score_fixed_sectioned_side_dynamics_candidate(
     let final_score = average_score - disagreement_penalty;
     let worst_section_score = section_finals.iter().copied().fold(f32::INFINITY, f32::min);
     let dominant_section_impact = dominant_section_impact_index(&section_finals, &section_weights)
-        .map(|(_, impact)| impact)
-        .unwrap_or(0.0);
+        .map_or(0.0, |(_, impact)| impact);
 
     Some(SectionedSideDynamicsScore {
         average_score,
@@ -3626,9 +3632,10 @@ fn analyze_reference_side_dynamics_pairs(
             reference.weight,
         )?;
         windows.push((
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string()),
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
             window,
         ));
     }
@@ -4167,9 +4174,8 @@ fn score_aligned_section(
         return None;
     }
 
-    let emu_left: Vec<f32> = emu_samples.iter().step_by(2).copied().collect();
-    let ref_left: Vec<f32> = ref_samples.iter().step_by(2).copied().collect();
-    if emu_start.checked_add(len)? > emu_left.len() || ref_start.checked_add(len)? > ref_left.len()
+    if emu_start.checked_add(len)? > emu_samples.iter().step_by(2).copied().count()
+        || ref_start.checked_add(len)? > ref_samples.iter().step_by(2).copied().count()
     {
         return None;
     }
@@ -4386,6 +4392,7 @@ fn fit_two_source_mix(source_a: &[f32], source_b: &[f32], target: &[f32]) -> Opt
         sbt += b * t;
     }
 
+    #[allow(clippy::suspicious_operation_groupings)] // 2x2 determinant, as written
     let det = saa * sbb - sab * sab;
     if det.abs() < 1e-12 {
         return None;
@@ -4845,9 +4852,7 @@ fn normalized_reference_score_respects_reference_self_ceiling() {
     let weaker_score = normalized_reference_score(weaker_reference);
     assert!(
         (stronger_score - weaker_score).abs() < 0.02,
-        "expected normalization to treat equal relative fit similarly: {:.4} vs {:.4}",
-        stronger_score,
-        weaker_score
+        "expected normalization to treat equal relative fit similarly: {stronger_score:.4} vs {weaker_score:.4}"
     );
 }
 
@@ -4953,9 +4958,7 @@ fn normalized_section_score_respects_section_self_ceiling() {
     let weaker_score = normalized_section_score(weaker_metrics, weaker_self);
     assert!(
         (stronger_score - weaker_score).abs() < 0.02,
-        "expected section normalization to treat equal relative fit similarly: {:.4} vs {:.4}",
-        stronger_score,
-        weaker_score
+        "expected section normalization to treat equal relative fit similarly: {stronger_score:.4} vs {weaker_score:.4}"
     );
 }
 
@@ -4981,9 +4984,7 @@ fn section_self_consistency_weight_penalizes_weak_side_and_rms() {
     let unstable_weight = section_self_consistency_weight(unstable);
     assert!(
         stable_weight > unstable_weight,
-        "expected unstable section to get less weight: {:.4} vs {:.4}",
-        stable_weight,
-        unstable_weight
+        "expected unstable section to get less weight: {stable_weight:.4} vs {unstable_weight:.4}"
     );
 }
 
@@ -5101,9 +5102,7 @@ fn normalized_section_mono_score_respects_section_self_ceiling() {
     let weaker_score = normalized_section_mono_score(weaker_metrics, weaker_self);
     assert!(
         (stronger_score - weaker_score).abs() < 0.02,
-        "expected mono normalization to treat equal relative fit similarly: {:.4} vs {:.4}",
-        stronger_score,
-        weaker_score
+        "expected mono normalization to treat equal relative fit similarly: {stronger_score:.4} vs {weaker_score:.4}"
     );
 }
 
@@ -5134,10 +5133,7 @@ fn mono_first_section_self_consistency_weight_penalizes_weak_mono_more_than_side
     let weak_mono_weight = mono_first_section_self_consistency_weight(weak_mono);
     assert!(
         stable_weight > weak_side_weight && weak_side_weight > weak_mono_weight,
-        "expected mono-first weighting to punish weak left/mid harder than weak side: stable {:.4}, weak_side {:.4}, weak_mono {:.4}",
-        stable_weight,
-        weak_side_weight,
-        weak_mono_weight
+        "expected mono-first weighting to punish weak left/mid harder than weak side: stable {stable_weight:.4}, weak_side {weak_side_weight:.4}, weak_mono {weak_mono_weight:.4}"
     );
 }
 
@@ -5256,10 +5252,7 @@ fn mono_consensus_reference_weight_penalizes_weak_mono_more_than_side() {
     let weak_mono_weight = mono_consensus_reference_weight(weak_mono);
     assert!(
         stable_weight > weak_side_weight && weak_side_weight > weak_mono_weight,
-        "expected mono-consensus weighting to punish weak mono more than weak side: stable {:.4}, weak_side {:.4}, weak_mono {:.4}",
-        stable_weight,
-        weak_side_weight,
-        weak_mono_weight
+        "expected mono-consensus weighting to punish weak mono more than weak side: stable {stable_weight:.4}, weak_side {weak_side_weight:.4}, weak_mono {weak_mono_weight:.4}"
     );
 }
 
@@ -5587,17 +5580,14 @@ fn build_side_consensus_target_downweights_side_outlier() {
         weight: 1.0,
     };
 
-    let target =
-        build_side_consensus_target(&[stable_a.clone(), stable_b.clone(), outlier.clone()])
-            .expect("expected side consensus target");
+    let target = build_side_consensus_target(&[stable_a.clone(), stable_b, outlier.clone()])
+        .expect("expected side consensus target");
 
     let stable_similarity = cosine_similarity(&stable_a.spectrum, &target.spectrum);
     let outlier_similarity = cosine_similarity(&outlier.spectrum, &target.spectrum);
     assert!(
         stable_similarity > outlier_similarity,
-        "expected stable side references to dominate outlier: stable {:.4} vs outlier {:.4}",
-        stable_similarity,
-        outlier_similarity
+        "expected stable side references to dominate outlier: stable {stable_similarity:.4} vs outlier {outlier_similarity:.4}"
     );
     assert!(
         (target.ratio - 0.20).abs() < (target.ratio - outlier.ratio).abs(),
@@ -5703,16 +5693,14 @@ fn build_side_dynamics_target_downweights_envelope_outlier() {
         weight: 1.0,
     };
 
-    let target = build_side_dynamics_target(&[stable_a.clone(), stable_b.clone(), outlier.clone()])
+    let target = build_side_dynamics_target(&[stable_a.clone(), stable_b, outlier.clone()])
         .expect("expected side dynamics target");
 
     let stable_similarity = cross_correlation(&stable_a.envelope, &target.envelope);
     let outlier_similarity = cross_correlation(&outlier.envelope, &target.envelope);
     assert!(
         stable_similarity > outlier_similarity,
-        "expected stable side envelopes to dominate outlier: stable {:.4} vs outlier {:.4}",
-        stable_similarity,
-        outlier_similarity
+        "expected stable side envelopes to dominate outlier: stable {stable_similarity:.4} vs outlier {outlier_similarity:.4}"
     );
     assert!(
         (target.ratio - 0.20).abs() < (target.ratio - outlier.ratio).abs(),
@@ -7187,9 +7175,7 @@ fn reference_side_transient_consistency_weight_penalizes_disagreeing_transients(
     let unstable_weight = reference_side_transient_consistency_weight(unstable);
     assert!(
         stable_weight > unstable_weight,
-        "expected unstable transient target to get less weight: stable {:.4} unstable {:.4}",
-        stable_weight,
-        unstable_weight
+        "expected unstable transient target to get less weight: stable {stable_weight:.4} unstable {unstable_weight:.4}"
     );
 }
 
@@ -7322,8 +7308,7 @@ fn apply_side_triggered_persistence_mix_adds_decay_after_trigger() {
     );
     assert!(
         shaped_side[2] < shaped_side[1],
-        "expected persistence to decay across samples: {:?}",
-        shaped_side
+        "expected persistence to decay across samples: {shaped_side:?}"
     );
 }
 
@@ -7335,8 +7320,7 @@ fn apply_side_triggered_delayed_persistence_mix_shifts_boost_to_later_sample() {
 
     assert!(
         (shaped_side[0] - 1.0).abs() < 1e-6,
-        "expected delayed trigger not to change first sample: {:?}",
-        shaped_side
+        "expected delayed trigger not to change first sample: {shaped_side:?}"
     );
     assert!(
         shaped_side[1] > 0.5,
@@ -7543,9 +7527,7 @@ fn hybrid_mono_consensus_downweights_side_when_reliability_is_low() {
     let low_gap = low_better_side.final_score - low_worse_side.final_score;
     assert!(
         high_gap > low_gap,
-        "expected lower side reliability to shrink the side tie-break gap: high {:.4} low {:.4}",
-        high_gap,
-        low_gap
+        "expected lower side reliability to shrink the side tie-break gap: high {high_gap:.4} low {low_gap:.4}"
     );
 }
 
@@ -7647,9 +7629,7 @@ fn fixed_trusted_window_score_respects_selection_self_ceiling() {
     let weaker_score = fixed_trusted_window_score(weaker_metrics, weaker_selection);
     assert!(
         (stronger_score - weaker_score).abs() < 0.02,
-        "expected fixed-window normalization to treat equal relative fit similarly: {:.4} vs {:.4}",
-        stronger_score,
-        weaker_score
+        "expected fixed-window normalization to treat equal relative fit similarly: {stronger_score:.4} vs {weaker_score:.4}"
     );
 }
 
@@ -7794,12 +7774,9 @@ fn sample_jump_metrics_reports_large_transitions() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_spectral_delta() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -7810,7 +7787,8 @@ fn diagnose_ghz_spectral_delta() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let emu_samples = generate_ghz_audio(&rom, record_frames);
 
@@ -7873,12 +7851,9 @@ fn diagnose_ghz_spectral_delta() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_mid_side_delta() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -7889,7 +7864,8 @@ fn diagnose_ghz_mid_side_delta() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let emu_samples = generate_ghz_audio(&rom, record_frames);
 
@@ -7965,12 +7941,9 @@ fn diagnose_ghz_mid_side_delta() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_left_right_delta() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -7981,7 +7954,8 @@ fn diagnose_ghz_left_right_delta() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let emu_samples = generate_ghz_audio(&rom, record_frames);
 
@@ -8057,12 +8031,9 @@ fn diagnose_ghz_left_right_delta() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_phase_delta() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -8073,7 +8044,8 @@ fn diagnose_ghz_phase_delta() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let emu_samples = generate_ghz_audio(&rom, record_frames);
 
@@ -8137,12 +8109,9 @@ fn diagnose_ghz_phase_delta() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_chip_balance() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -8153,7 +8122,8 @@ fn diagnose_ghz_chip_balance() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
 
@@ -8214,12 +8184,9 @@ fn diagnose_ghz_chip_balance() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_source_fit() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -8230,7 +8197,8 @@ fn diagnose_ghz_source_fit() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let config = AudioOutputConfig::default();
@@ -8338,12 +8306,9 @@ fn diagnose_ghz_source_fit() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_fixed_trusted_window_chip_isolation() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -8367,7 +8332,7 @@ fn diagnose_ghz_fixed_trusted_window_chip_isolation() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
 
@@ -8454,12 +8419,9 @@ fn diagnose_ghz_fixed_trusted_window_chip_isolation() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_fixed_trusted_window_ym_reference_isolation() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -8483,7 +8445,7 @@ fn diagnose_ghz_fixed_trusted_window_ym_reference_isolation() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
 
@@ -8609,12 +8571,9 @@ fn diagnose_ghz_fixed_trusted_window_ym_reference_isolation() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_reference_normalization_consensus() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -8638,7 +8597,7 @@ fn diagnose_ghz_reference_normalization_consensus() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut renderer = CoreAudioRenderer::with_audio_output_config(AudioOutputConfig::default());
@@ -8814,12 +8773,9 @@ fn diagnose_ghz_reference_normalization_consensus() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_reference_normalized_profile_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -8843,7 +8799,7 @@ fn diagnose_ghz_reference_normalized_profile_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -8998,12 +8954,9 @@ fn diagnose_ghz_reference_normalized_profile_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_reference_residual_stability() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -9027,7 +8980,7 @@ fn diagnose_ghz_reference_residual_stability() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -9206,12 +9159,9 @@ fn diagnose_ghz_trusted_window_sections() {
         side_residual: Vec<f32>,
     }
 
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -9235,7 +9185,7 @@ fn diagnose_ghz_trusted_window_sections() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -9413,8 +9363,8 @@ fn diagnose_ghz_trusted_window_sections() {
         eprintln!(
             "section {:>2} [{:.2}s..{:.2}s]: avg={avg_score:.4} final={final_score:.4} left={left_avg:.4} mid={mid_avg:.4} side={side_avg:.4} rms={rms_fit_avg:.4} disagree={:.2}dB",
             idx,
-            start as f64 / SAMPLE_RATE as f64,
-            (start + len) as f64 / SAMPLE_RATE as f64,
+            start as f64 / f64::from(SAMPLE_RATE),
+            (start + len) as f64 / f64::from(SAMPLE_RATE),
             (left_disagree + mid_disagree + side_disagree) / 3.0,
         );
         eprintln!("  consensus mid residual: {mid_residual}");
@@ -9428,8 +9378,8 @@ fn diagnose_ghz_trusted_window_sections() {
         eprintln!(
             "worst section: {} [{:.2}s..{:.2}s] final={worst_score:.4}",
             worst_idx,
-            worst_start as f64 / SAMPLE_RATE as f64,
-            (worst_start + worst_len) as f64 / SAMPLE_RATE as f64,
+            worst_start as f64 / f64::from(SAMPLE_RATE),
+            (worst_start + worst_len) as f64 / f64::from(SAMPLE_RATE),
         );
         for (name, _, sections) in &per_reference_sections {
             let section = &sections[worst_idx];
@@ -9451,12 +9401,9 @@ fn diagnose_ghz_trusted_window_sections() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_worst_section_local_realign() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -9480,7 +9427,7 @@ fn diagnose_ghz_worst_section_local_realign() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -9565,8 +9512,8 @@ fn diagnose_ghz_worst_section_local_realign() {
     eprintln!(
         "=== GHZ worst-section local realign === section={} [{:.2}s..{:.2}s] baseline={worst_score:.4}",
         worst_idx,
-        worst_start as f64 / SAMPLE_RATE as f64,
-        (worst_start + section_len) as f64 / SAMPLE_RATE as f64,
+        worst_start as f64 / f64::from(SAMPLE_RATE),
+        (worst_start + section_len) as f64 / f64::from(SAMPLE_RATE),
     );
     let rendered_left: Vec<f32> = rendered.iter().step_by(2).copied().collect();
     for (name, selection, ref_samples, _) in references {
@@ -9613,7 +9560,7 @@ fn diagnose_ghz_worst_section_local_realign() {
         eprintln!(
             "{name:>20}: offset={:+} samples ({:+.2} ms) env_corr={env_corr:.4} nominal={:.4} adjusted={:.4}",
             offset,
-            offset as f64 * 1000.0 / SAMPLE_RATE as f64,
+            offset as f64 * 1000.0 / f64::from(SAMPLE_RATE),
             fixed_window_fit_score(nominal),
             fixed_window_fit_score(adjusted),
         );
@@ -9637,12 +9584,9 @@ fn diagnose_ghz_worst_section_local_realign() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_worst_section_reference_integrity() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -9666,7 +9610,7 @@ fn diagnose_ghz_worst_section_reference_integrity() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -9752,8 +9696,8 @@ fn diagnose_ghz_worst_section_reference_integrity() {
     eprintln!(
         "=== GHZ worst-section reference integrity === section={} [{:.2}s..{:.2}s] weighted={worst_score:.4}",
         worst_idx,
-        worst_start as f64 / SAMPLE_RATE as f64,
-        (worst_start + section_len) as f64 / SAMPLE_RATE as f64,
+        worst_start as f64 / f64::from(SAMPLE_RATE),
+        (worst_start + section_len) as f64 / f64::from(SAMPLE_RATE),
     );
     for (name, selection, ref_samples, _) in references {
         let len = section_len.min(selection.trusted_len.saturating_sub(worst_start));
@@ -9836,7 +9780,7 @@ fn diagnose_ghz_worst_section_reference_integrity() {
             nominal_self.score,
             adjusted_self.score,
             offset,
-            offset as f64 * 1000.0 / SAMPLE_RATE as f64,
+            offset as f64 * 1000.0 / f64::from(SAMPLE_RATE),
         );
         eprintln!(
             "  self nominal  left={:.4} mid={:.4} side={:.4} rms={:.4}",
@@ -9873,12 +9817,9 @@ fn diagnose_ghz_worst_section_reference_integrity() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_worst_section_cross_capture_alignment() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -9902,7 +9843,7 @@ fn diagnose_ghz_worst_section_cross_capture_alignment() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -10034,13 +9975,13 @@ fn diagnose_ghz_worst_section_cross_capture_alignment() {
     eprintln!(
         "=== GHZ worst-section cross-capture alignment === section={} [{:.2}s..{:.2}s] weighted={worst_score:.4}",
         worst_idx,
-        worst_start as f64 / SAMPLE_RATE as f64,
-        (worst_start + len) as f64 / SAMPLE_RATE as f64,
+        worst_start as f64 / f64::from(SAMPLE_RATE),
+        (worst_start + len) as f64 / f64::from(SAMPLE_RATE),
     );
     eprintln!(
         "{anchor_name:>20} vs {other_name}: offset={:+} samples ({:+.2} ms) env_corr={env_corr:.4} nominal={:.4} adjusted={:.4}",
         offset,
-        offset as f64 * 1000.0 / SAMPLE_RATE as f64,
+        offset as f64 * 1000.0 / f64::from(SAMPLE_RATE),
         fixed_window_fit_score(nominal),
         fixed_window_fit_score(adjusted),
     );
@@ -10063,12 +10004,9 @@ fn diagnose_ghz_worst_section_cross_capture_alignment() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_sectioned_consensus_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10093,7 +10031,7 @@ fn diagnose_ghz_sectioned_consensus_profiles() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let section_len = SAMPLE_RATE as usize;
@@ -10156,12 +10094,9 @@ fn diagnose_ghz_sectioned_consensus_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_sectioned_consensus_leaders() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10185,7 +10120,7 @@ fn diagnose_ghz_sectioned_consensus_leaders() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let section_len = SAMPLE_RATE as usize;
@@ -10249,12 +10184,9 @@ fn diagnose_ghz_sectioned_consensus_leaders() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_mono_first_consensus_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10279,7 +10211,7 @@ fn diagnose_ghz_mono_first_consensus_profiles() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let section_len = SAMPLE_RATE as usize;
@@ -10344,12 +10276,9 @@ fn diagnose_ghz_mono_first_consensus_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_mono_first_consensus_leaders() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10373,7 +10302,7 @@ fn diagnose_ghz_mono_first_consensus_leaders() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let section_len = SAMPLE_RATE as usize;
@@ -10440,12 +10369,9 @@ fn diagnose_ghz_mono_first_consensus_leaders() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_mono_consensus_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10470,7 +10396,7 @@ fn diagnose_ghz_mono_consensus_profiles() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10534,12 +10460,9 @@ fn diagnose_ghz_mono_consensus_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_mono_consensus_leaders() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10563,7 +10486,7 @@ fn diagnose_ghz_mono_consensus_leaders() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10632,12 +10555,9 @@ fn diagnose_ghz_mono_consensus_leaders() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10662,7 +10582,7 @@ fn diagnose_ghz_hybrid_mono_consensus_profiles() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10728,12 +10648,9 @@ fn diagnose_ghz_hybrid_mono_consensus_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_leaders() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10757,7 +10674,7 @@ fn diagnose_ghz_hybrid_mono_consensus_leaders() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10832,12 +10749,9 @@ fn diagnose_ghz_hybrid_mono_consensus_leaders() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_psg_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10861,7 +10775,7 @@ fn diagnose_ghz_hybrid_mono_consensus_psg_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10912,12 +10826,9 @@ fn diagnose_ghz_hybrid_mono_consensus_psg_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_crossfeed_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -10941,7 +10852,7 @@ fn diagnose_ghz_hybrid_mono_consensus_crossfeed_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let mut anchor_renderer =
@@ -10992,12 +10903,9 @@ fn diagnose_ghz_hybrid_mono_consensus_crossfeed_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_side_eq_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11021,7 +10929,7 @@ fn diagnose_ghz_hybrid_mono_consensus_side_eq_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11095,12 +11003,9 @@ fn diagnose_ghz_hybrid_mono_consensus_side_eq_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11124,7 +11029,7 @@ fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11198,12 +11103,9 @@ fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_refined_side_lowmid_candidate_vs_current() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11227,7 +11129,7 @@ fn diagnose_ghz_refined_side_lowmid_candidate_vs_current() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11288,12 +11190,9 @@ fn diagnose_ghz_refined_side_lowmid_candidate_vs_current() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_q_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11317,7 +11216,7 @@ fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_q_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11386,12 +11285,9 @@ fn diagnose_ghz_hybrid_mono_consensus_side_lowmid_q_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_refined_side_lowmid_q_candidate_vs_current() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11415,7 +11311,7 @@ fn diagnose_ghz_refined_side_lowmid_q_candidate_vs_current() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11476,12 +11372,9 @@ fn diagnose_ghz_refined_side_lowmid_q_candidate_vs_current() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_sectioned_side_consensus_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11505,7 +11398,7 @@ fn diagnose_ghz_sectioned_side_consensus_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11676,12 +11569,9 @@ fn diagnose_ghz_sectioned_side_consensus_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_sectioned_side_weak_sections() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11705,7 +11595,7 @@ fn diagnose_ghz_sectioned_side_weak_sections() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -11854,12 +11744,9 @@ fn diagnose_ghz_sectioned_side_weak_sections() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_sectioned_side_dynamics() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -11883,7 +11770,7 @@ fn diagnose_ghz_sectioned_side_dynamics() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12066,12 +11953,9 @@ fn diagnose_ghz_sectioned_side_dynamics() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_section_chip_side_balance() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12095,7 +11979,7 @@ fn diagnose_ghz_dominant_section_chip_side_balance() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12223,12 +12107,9 @@ fn diagnose_ghz_dominant_section_chip_side_balance() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_pan_behavior_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12252,7 +12133,7 @@ fn diagnose_ghz_dominant_pan_behavior_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12412,12 +12293,9 @@ fn diagnose_ghz_dominant_pan_behavior_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_dynamics_primary_stereo_mix_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12441,7 +12319,7 @@ fn diagnose_ghz_side_dynamics_primary_stereo_mix_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12593,12 +12471,9 @@ fn diagnose_ghz_side_dynamics_primary_stereo_mix_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_dynamics_primary_side_eq_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12622,7 +12497,7 @@ fn diagnose_ghz_side_dynamics_primary_side_eq_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12768,12 +12643,9 @@ fn diagnose_ghz_side_dynamics_primary_side_eq_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_dynamics_primary_stereo_eq_combo_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12797,7 +12669,7 @@ fn diagnose_ghz_side_dynamics_primary_stereo_eq_combo_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -12960,12 +12832,9 @@ fn diagnose_ghz_side_dynamics_primary_stereo_eq_combo_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_pan_write_delay_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -12989,7 +12858,7 @@ fn diagnose_ghz_pan_write_delay_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13028,7 +12897,8 @@ fn diagnose_ghz_pan_write_delay_candidates() {
     let mut results = Vec::new();
 
     for delay_ms in delay_ms_values {
-        let delay_ticks = ((delay_ms as f64 / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
+        let delay_ticks =
+            ((f64::from(delay_ms) / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
         for (name, channel_mask) in [("ch4", ch4_mask), ("ch5", ch5_mask), ("ch4_ch5", ch45_mask)] {
             let ym_writes =
                 delay_pan_writes_for_channels(&trace.ym_writes, delay_ticks, channel_mask);
@@ -13110,12 +12980,9 @@ fn diagnose_ghz_pan_write_delay_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_pan_write_delay_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13139,7 +13006,7 @@ fn diagnose_ghz_pan_write_delay_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13176,7 +13043,8 @@ fn diagnose_ghz_pan_write_delay_refine() {
     let mut results = Vec::new();
 
     for delay_ms in [12.0f32, 15.0, 18.0, 20.0, 22.0, 25.0, 30.0] {
-        let delay_ticks = ((delay_ms as f64 / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
+        let delay_ticks =
+            ((f64::from(delay_ms) / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
         for (name, channel_mask) in [("ch5", ch5_mask), ("ch4_ch5", ch45_mask)] {
             let ym_writes =
                 delay_pan_writes_for_channels(&trace.ym_writes, delay_ticks, channel_mask);
@@ -13226,12 +13094,9 @@ fn diagnose_ghz_pan_write_delay_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_ym_pan_edge_persistence_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13255,7 +13120,7 @@ fn diagnose_ghz_ym_pan_edge_persistence_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13411,12 +13276,9 @@ fn diagnose_ghz_ym_pan_edge_persistence_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_pan_state_change_delay_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13440,7 +13302,7 @@ fn diagnose_ghz_pan_state_change_delay_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13502,7 +13364,7 @@ fn diagnose_ghz_pan_state_change_delay_candidates() {
             anchor_rendered.to_vec()
         } else {
             let delay_ticks =
-                ((delay_ms as f64 / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
+                ((f64::from(delay_ms) / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
             let ym_writes =
                 delay_pan_state_changes_for_channels(&trace.ym_writes, delay_ticks, channel_mask);
             let mut renderer = CoreAudioRenderer::with_audio_output_config(current_default);
@@ -13557,12 +13419,9 @@ fn diagnose_ghz_pan_state_change_delay_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_ym_pan_states() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13586,7 +13445,7 @@ fn diagnose_ghz_dominant_ym_pan_states() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13700,12 +13559,9 @@ fn diagnose_ghz_dominant_ym_pan_states() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_ym_pan_history() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13729,7 +13585,7 @@ fn diagnose_ghz_dominant_ym_pan_history() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13860,12 +13716,9 @@ fn diagnose_ghz_dominant_ym_pan_history() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_reference_side_authority() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -13889,7 +13742,7 @@ fn diagnose_ghz_dominant_reference_side_authority() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -13980,12 +13833,9 @@ fn diagnose_ghz_dominant_reference_side_authority() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_centered_ym_side_leak() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14009,7 +13859,7 @@ fn diagnose_ghz_centered_ym_side_leak() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let anchor_config = AudioOutputConfig::default();
@@ -14114,12 +13964,9 @@ fn diagnose_ghz_centered_ym_side_leak() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_forced_centered_pan_history() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14143,7 +13990,7 @@ fn diagnose_ghz_forced_centered_pan_history() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let anchor_config = AudioOutputConfig::default();
@@ -14249,12 +14096,9 @@ fn diagnose_ghz_forced_centered_pan_history() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_pan_history_horizon() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14278,7 +14122,7 @@ fn diagnose_ghz_pan_history_horizon() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let anchor_config = AudioOutputConfig::default();
@@ -14409,12 +14253,9 @@ fn diagnose_ghz_pan_history_horizon() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_pan_history_contributions() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14438,7 +14279,7 @@ fn diagnose_ghz_channel_pan_history_contributions() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let anchor_config = AudioOutputConfig::default();
@@ -14660,12 +14501,9 @@ fn diagnose_ghz_channel_pan_history_contributions() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_side_softening_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14689,7 +14527,7 @@ fn diagnose_ghz_channel_stem_side_softening_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -14837,12 +14675,9 @@ fn diagnose_ghz_channel_stem_side_softening_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_side_boost_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -14866,7 +14701,7 @@ fn diagnose_ghz_channel_stem_side_boost_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -15020,12 +14855,9 @@ fn diagnose_ghz_channel_stem_side_boost_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_side_transient_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -15049,7 +14881,7 @@ fn diagnose_ghz_channel_stem_side_transient_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -15200,12 +15032,9 @@ fn diagnose_ghz_channel_stem_side_transient_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_key_persistence_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -15229,7 +15058,7 @@ fn diagnose_ghz_channel_stem_key_persistence_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -15303,7 +15132,7 @@ fn diagnose_ghz_channel_stem_key_persistence_sweep() {
         .map(|(&a, &b)| (a - b).abs())
         .fold(0.0f32, f32::max);
 
-    let capture_start_sample = trace.capture_start_sample as u64;
+    let capture_start_sample = trace.capture_start_sample;
     let ch1_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch1_mask);
     let ch4_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch4_mask);
     let ch5_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch5_mask);
@@ -15478,12 +15307,9 @@ fn diagnose_ghz_channel_stem_key_persistence_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_key_delayed_persistence_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -15507,7 +15333,7 @@ fn diagnose_ghz_channel_stem_key_delayed_persistence_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -15567,7 +15393,7 @@ fn diagnose_ghz_channel_stem_key_delayed_persistence_sweep() {
         psg_renderer.render_timed_writes(&trace.ym_writes, &trace.psg_writes, 0, trace.end_tick);
     let psg_stem = psg_full[capture_start..].to_vec();
 
-    let capture_start_sample = trace.capture_start_sample as u64;
+    let capture_start_sample = trace.capture_start_sample;
     let ch1_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch1_mask);
     let ch4_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch4_mask);
     let ch5_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch5_mask);
@@ -15752,12 +15578,9 @@ fn diagnose_ghz_channel_stem_key_delayed_persistence_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_key_triggered_transient_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -15781,7 +15604,7 @@ fn diagnose_ghz_channel_stem_key_triggered_transient_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -15841,7 +15664,7 @@ fn diagnose_ghz_channel_stem_key_triggered_transient_sweep() {
         psg_renderer.render_timed_writes(&trace.ym_writes, &trace.psg_writes, 0, trace.end_tick);
     let psg_stem = psg_full[capture_start..].to_vec();
 
-    let capture_start_sample = trace.capture_start_sample as u64;
+    let capture_start_sample = trace.capture_start_sample;
     let ch1_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch1_mask);
     let ch4_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch4_mask);
     let ch5_triggers = key_on_trigger_samples(&trace.ym_writes, capture_start_sample, ch5_mask);
@@ -15999,12 +15822,9 @@ fn diagnose_ghz_channel_stem_key_triggered_transient_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_soundlog_tone_change_transient_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -16028,7 +15848,7 @@ fn diagnose_ghz_soundlog_tone_change_transient_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -16090,7 +15910,7 @@ fn diagnose_ghz_soundlog_tone_change_transient_sweep() {
 
     let events = extract_ym2612_state_events_from_timed_writes(&trace.ym_writes, 0, trace.end_tick)
         .expect("soundlog should extract YM2612 events from GHZ trace");
-    let capture_start_sample = trace.capture_start_sample as u64;
+    let capture_start_sample = trace.capture_start_sample;
     let ch1_tone_triggers = tracked_event_trigger_samples(
         &events,
         capture_start_sample,
@@ -16266,12 +16086,9 @@ fn diagnose_ghz_soundlog_tone_change_transient_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_side_delay_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -16295,7 +16112,7 @@ fn diagnose_ghz_channel_stem_side_delay_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -16526,12 +16343,9 @@ fn diagnose_ghz_channel_stem_side_delay_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_side_delay_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -16555,7 +16369,7 @@ fn diagnose_ghz_channel_stem_side_delay_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -16791,12 +16605,9 @@ fn diagnose_ghz_channel_stem_side_delay_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_channel_stem_delay_transient_hybrid() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -16820,7 +16631,7 @@ fn diagnose_ghz_channel_stem_delay_transient_hybrid() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -16968,12 +16779,9 @@ fn diagnose_ghz_channel_stem_delay_transient_hybrid() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_transient_mix_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -16997,7 +16805,7 @@ fn diagnose_ghz_side_transient_mix_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -17081,10 +16889,12 @@ fn diagnose_ghz_side_transient_mix_candidates() {
                 &target.target.envelope,
                 SIDE_DYNAMICS_MAX_LAG_BINS,
             )
-            .unwrap_or((
-                0,
-                cross_correlation(&section.candidate.envelope, &target.target.envelope),
-            ));
+            .unwrap_or_else(|| {
+                (
+                    0,
+                    cross_correlation(&section.candidate.envelope, &target.target.envelope),
+                )
+            });
             let transient = cross_correlation(&candidate_transient, &target_transient);
             let adjusted_transient =
                 correlation_at_offset_bins(&candidate_transient, &target_transient, lag_bins);
@@ -17105,12 +16915,9 @@ fn diagnose_ghz_side_transient_mix_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_weak_section_reference_side_transients() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -17134,7 +16941,7 @@ fn diagnose_ghz_weak_section_reference_side_transients() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -17226,12 +17033,9 @@ fn diagnose_ghz_weak_section_reference_side_transients() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_trusted_window_side_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -17242,7 +17046,8 @@ fn diagnose_ghz_trusted_window_side_profiles() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let ref_left: Vec<f32> = ref_samples.iter().step_by(2).copied().collect();
@@ -17324,9 +17129,9 @@ fn diagnose_ghz_trusted_window_side_profiles() {
 
     eprintln!(
         "=== GHZ trusted-window side sweep === trusted_prior={:.2}s trusted_current={:.2}s len={:.2}s",
-        trusted_prior_start as f64 / SAMPLE_RATE as f64,
-        trusted_ref_start as f64 / SAMPLE_RATE as f64,
-        trusted_len as f64 / SAMPLE_RATE as f64
+        trusted_prior_start as f64 / f64::from(SAMPLE_RATE),
+        trusted_ref_start as f64 / f64::from(SAMPLE_RATE),
+        trusted_len as f64 / f64::from(SAMPLE_RATE)
     );
 
     for (name, config) in candidates {
@@ -17357,12 +17162,9 @@ fn diagnose_ghz_trusted_window_side_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_reference_consensus() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -17387,7 +17189,7 @@ fn diagnose_ghz_reference_consensus() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -17444,12 +17246,9 @@ fn diagnose_ghz_reference_consensus() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_consensus_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -17474,7 +17273,7 @@ fn diagnose_ghz_consensus_profiles() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
 
@@ -17523,12 +17322,9 @@ fn diagnose_ghz_consensus_profiles() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_consensus_leaders() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -17552,7 +17348,7 @@ fn diagnose_ghz_consensus_leaders() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let candidates = [
@@ -17665,7 +17461,7 @@ fn generate_ghz_audio(rom: &[u8], record_frames: u32) -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn with_capture_eq(
+const fn with_capture_eq(
     base: AudioOutputConfig,
     low_shelf_hz: f32,
     low_shelf_db: f32,
@@ -17681,7 +17477,7 @@ fn with_capture_eq(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn with_capture_eq_extended(
+const fn with_capture_eq_extended(
     base: AudioOutputConfig,
     low_shelf_hz: f32,
     low_shelf_db: f32,
@@ -17748,7 +17544,7 @@ fn capture_ghz_timed_trace(rom: &[u8], record_frames: u32) -> GhzTimedTrace {
     }
 }
 
-fn ym2612_event_kind_index(kind: Ym2612TrackedEventKind) -> usize {
+const fn ym2612_event_kind_index(kind: Ym2612TrackedEventKind) -> usize {
     match kind {
         Ym2612TrackedEventKind::KeyOn => 0,
         Ym2612TrackedEventKind::KeyOff => 1,
@@ -17759,12 +17555,9 @@ fn ym2612_event_kind_index(kind: Ym2612TrackedEventKind) -> usize {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_soundlog_ym2612_events() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let trace = capture_ghz_timed_trace(&rom, 600);
@@ -17801,8 +17594,8 @@ fn diagnose_ghz_soundlog_ym2612_events() {
     }
 
     for second in 0..10 {
-        let window_start = capture_start_sample + second as i64 * SAMPLE_RATE as i64;
-        let window_end = window_start + SAMPLE_RATE as i64;
+        let window_start = capture_start_sample + i64::from(second) * i64::from(SAMPLE_RATE);
+        let window_end = window_start + i64::from(SAMPLE_RATE);
         let mut counts = [[0u32; 3]; 6];
         let mut window_events = Vec::new();
         for event in &events {
@@ -17863,12 +17656,9 @@ fn diagnose_ghz_soundlog_ym2612_events() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_soundlog_dominant_sections() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -17892,7 +17682,7 @@ fn diagnose_ghz_soundlog_dominant_sections() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18043,12 +17833,9 @@ fn diagnose_ghz_soundlog_dominant_sections() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_tone_change_causality() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18072,7 +17859,7 @@ fn diagnose_ghz_dominant_tone_change_causality() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18241,10 +18028,10 @@ fn diagnose_ghz_dominant_tone_change_causality() {
             Some((start_tick, end_tick, channel_mask)) => {
                 let start_s = (samples_from_tick(start_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 let end_s = (samples_from_tick(end_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 eprintln!(
                     "{name}: window={start_s:.2}s..{end_s:.2}s mask=0x{channel_mask:02X} mono={:.4} side={:.4} dyn={:.4} combined={combined:.4}",
                     mono.final_score, side_cons.final_score, side_dyn.final_score
@@ -18263,12 +18050,9 @@ fn diagnose_ghz_dominant_tone_change_causality() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_key_causality() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18292,7 +18076,7 @@ fn diagnose_ghz_dominant_key_causality() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18434,12 +18218,9 @@ fn diagnose_ghz_dominant_key_causality() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_key_delay_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18463,7 +18244,7 @@ fn diagnose_ghz_dominant_key_delay_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18549,7 +18330,7 @@ fn diagnose_ghz_dominant_key_delay_sweep() {
             trace.ym_writes.clone()
         } else {
             let delay_ticks =
-                ((delay_ms as f64 / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
+                ((f64::from(delay_ms) / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
             let delayed =
                 delay_key_writes_for_channels(&trace.ym_writes, delay_ticks, channel_mask);
             let mut prefix = Vec::with_capacity(delayed.len());
@@ -18606,12 +18387,9 @@ fn diagnose_ghz_dominant_key_delay_sweep() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_dominant_key_delay_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18635,7 +18413,7 @@ fn diagnose_ghz_dominant_key_delay_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18715,7 +18493,7 @@ fn diagnose_ghz_dominant_key_delay_refine() {
             trace.ym_writes.clone()
         } else {
             let delay_ticks =
-                ((delay_ms as f64 / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
+                ((f64::from(delay_ms) / 1000.0) * MASTER_CLOCK_NTSC as f64).round() as u64;
             delay_key_writes_for_channels(&trace.ym_writes, delay_ticks, channel_mask)
         };
 
@@ -18759,12 +18537,9 @@ fn diagnose_ghz_dominant_key_delay_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_ch4_tone_change_causality() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18788,7 +18563,7 @@ fn diagnose_ghz_ch4_tone_change_causality() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -18906,10 +18681,10 @@ fn diagnose_ghz_ch4_tone_change_causality() {
             Some((start_tick, end_tick)) => {
                 let start_s = (samples_from_tick(start_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 let end_s = (samples_from_tick(end_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 eprintln!(
                     "{name}: window={start_s:.2}s..{end_s:.2}s ch4_tone_changes={tone_changes_in_window} mono={:.4} side={:.4} dyn={:.4} combined={combined:.4}",
                     mono.final_score, side_cons.final_score, side_dyn.final_score
@@ -18928,12 +18703,9 @@ fn diagnose_ghz_ch4_tone_change_causality() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_ch4_windowed_pan_causality() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -18957,7 +18729,7 @@ fn diagnose_ghz_ch4_windowed_pan_causality() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19061,10 +18833,10 @@ fn diagnose_ghz_ch4_windowed_pan_causality() {
             Some((start_tick, end_tick)) => {
                 let start_s = (samples_from_tick(start_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 let end_s = (samples_from_tick(end_tick) as f64
                     - trace.capture_start_sample as f64)
-                    / SAMPLE_RATE as f64;
+                    / f64::from(SAMPLE_RATE);
                 eprintln!(
                     "{name}: window={start_s:.2}s..{end_s:.2}s mono={:.4} side={:.4} dyn={:.4} combined={combined:.4}",
                     mono.final_score, side_cons.final_score, side_dyn.final_score
@@ -19087,7 +18859,7 @@ fn samples_from_tick(master_tick: u64) -> u64 {
 
 /// Compare emulator output against a reference, reporting similarity metrics.
 ///
-/// Returns (correlation, rms_emu, rms_ref) for the overlapping portion.
+/// Returns (correlation, `rms_emu`, `rms_ref`) for the overlapping portion.
 fn compare_audio(emu: &[f32], reference: &[f32]) -> (f32, f32, f32) {
     let n = emu.len().min(reference.len());
     let corr = cross_correlation(&emu[..n], &reference[..n]);
@@ -19099,20 +18871,20 @@ fn compare_audio(emu: &[f32], reference: &[f32]) -> (f32, f32, f32) {
 /// Compares emulator audio against a reference FLAC/WAV.
 ///
 /// The reference file should be placed at:
-///   tests/reference_audio/sonic_ghz.flac (or .wav)
+///   `tests/reference_audio/sonic_ghz.flac` (or .wav)
 ///
 /// To generate the emulator's baseline WAV for comparison:
-///   cargo run -p genesoxide-desktop -- dump-audio <sonic_rom> \
-///     --skip 320 --frames 600 --output sonic_ghz_emu.wav
+///
+/// ```text
+/// cargo run -p genesoxide-desktop -- dump-audio <sonic_rom> \
+///   --skip 320 --frames 600 --output sonic_ghz_emu.wav
+/// ```
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_core_ym_channel_side_memory_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19136,7 +18908,7 @@ fn diagnose_ghz_core_ym_channel_side_memory_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19229,12 +19001,9 @@ fn diagnose_ghz_core_ym_channel_side_memory_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_core_ym_channel_side_memory_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19258,7 +19027,7 @@ fn diagnose_ghz_core_ym_channel_side_memory_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19371,12 +19140,9 @@ fn diagnose_ghz_core_ym_channel_side_memory_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_core_ym_channel_side_memory_ch45_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19400,7 +19166,7 @@ fn diagnose_ghz_core_ym_channel_side_memory_ch45_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19528,12 +19294,9 @@ fn diagnose_ghz_core_ym_channel_side_memory_ch45_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_width_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19557,7 +19320,7 @@ fn diagnose_ghz_side_memory_width_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19687,12 +19450,9 @@ fn diagnose_ghz_side_memory_width_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_strength_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19716,7 +19476,7 @@ fn diagnose_ghz_side_memory_strength_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19850,12 +19610,9 @@ fn diagnose_ghz_side_memory_strength_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_core_ym_channel_key_delay_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -19879,7 +19636,7 @@ fn diagnose_ghz_core_ym_channel_key_delay_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -19984,12 +19741,9 @@ fn diagnose_ghz_core_ym_channel_key_delay_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_reference_authority_and_ablation() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -20013,7 +19767,7 @@ fn diagnose_ghz_reference_authority_and_ablation() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -20105,12 +19859,9 @@ fn diagnose_ghz_reference_authority_and_ablation() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_16bap_side_weight_sweep() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -20134,7 +19885,7 @@ fn diagnose_ghz_16bap_side_weight_sweep() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -20188,15 +19939,12 @@ fn diagnose_ghz_16bap_side_weight_sweep() {
 #[test]
 #[ignore = "requires a local commercial Sonic ROM (see SONIC_ROM_PATH) + GHZ reference audio (sonic_ghz.flac/.wav) in tests/reference_audio/; run with -- --ignored"]
 fn sonic_ghz_audio_comparison() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!(
-                "[genesoxide][audio_golden] Sonic ROM not found at SONIC_ROM_PATH — \
-                 place a commercial Sonic ROM there and run with -- --ignored to exercise this test."
-            );
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!(
+            "[genesoxide][audio_golden] Sonic ROM not found at SONIC_ROM_PATH — \
+             place a commercial Sonic ROM there and run with -- --ignored to exercise this test."
+        );
+        return;
     };
 
     // Look for reference file (try FLAC first, then WAV)
@@ -20206,15 +19954,12 @@ fn sonic_ghz_audio_comparison() {
         .map(|f| ref_dir.join(f))
         .find(|p| p.exists());
 
-    let ref_path = match ref_path {
-        Some(p) => p,
-        None => {
-            eprintln!(
-                "[genesoxide][audio_golden] No GHZ reference audio in {REFERENCE_DIR} — \
-                 place sonic_ghz.flac or sonic_ghz.wav there to enable this comparison."
-            );
-            return;
-        }
+    let Some(ref_path) = ref_path else {
+        eprintln!(
+            "[genesoxide][audio_golden] No GHZ reference audio in {REFERENCE_DIR} — \
+             place sonic_ghz.flac or sonic_ghz.wav there to enable this comparison."
+        );
+        return;
     };
 
     eprintln!("Loading reference: {}", ref_path.display());
@@ -20223,12 +19968,12 @@ fn sonic_ghz_audio_comparison() {
         "Reference: {} samples, {} Hz, {:.1}s",
         ref_samples.len(),
         ref_rate,
-        ref_samples.len() as f64 / (2.0 * ref_rate as f64)
+        ref_samples.len() as f64 / (2.0 * f64::from(ref_rate))
     );
 
     // Generate emulator audio for the same duration after actually entering
     // gameplay. GHZ does not start by magic; someone has to press Start.
-    let record_frames = (ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64) * 59.92) as u32;
+    let record_frames = (ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE)) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     eprintln!("Generating {record_frames} frames of emulator audio...");
     let emu_samples = generate_ghz_audio(&rom, record_frames);
@@ -20244,12 +19989,12 @@ fn sonic_ghz_audio_comparison() {
     let ref_env = rms_envelope(&ref_left, env_window);
     let max_lag_windows = emu_env.len().min(ref_env.len()).saturating_sub(64);
     let (env_corr, env_lag) = best_lagged_correlation(&emu_env, &ref_env, max_lag_windows);
-    let env_lag_secs = env_lag as f64 * env_window as f64 / SAMPLE_RATE as f64;
+    let env_lag_secs = env_lag as f64 * env_window as f64 / f64::from(SAMPLE_RATE);
     let local_env_window = (SAMPLE_RATE as usize * 8 / env_window).max(64);
     let local_match = best_windowed_match_at_lag(&emu_env, &ref_env, env_lag, local_env_window)
         .expect("expected a usable local GHZ envelope match");
     let local_env_corr = local_match.corr;
-    let local_env_secs = local_match.len as f64 * env_window as f64 / SAMPLE_RATE as f64;
+    let local_env_secs = local_match.len as f64 * env_window as f64 / f64::from(SAMPLE_RATE);
     let local_emu_start = local_match.a_start * env_window;
     let local_ref_start = local_match.b_start * env_window;
     let local_raw_len = (local_match.len * env_window)
@@ -20557,13 +20302,15 @@ fn sonic_ghz_audio_comparison() {
                             &sections[idx].target.envelope,
                             SIDE_DYNAMICS_MAX_LAG_BINS,
                         )
-                        .unwrap_or((
-                            0,
-                            cross_correlation(
-                                &section.candidate.envelope,
-                                &sections[idx].target.envelope,
-                            ),
-                        ));
+                        .unwrap_or_else(|| {
+                            (
+                                0,
+                                cross_correlation(
+                                    &section.candidate.envelope,
+                                    &sections[idx].target.envelope,
+                                ),
+                            )
+                        });
                         let transient = cross_correlation(&candidate_transient, &target_transient);
                         let adjusted_transient = correlation_at_offset_bins(
                             &candidate_transient,
@@ -20634,7 +20381,7 @@ fn sonic_ghz_audio_comparison() {
         ref_self_side_phase,
     )) = reference_self_match
     {
-        let loop_offset_secs = loop_offset_samples as f64 / SAMPLE_RATE as f64;
+        let loop_offset_secs = loop_offset_samples as f64 / f64::from(SAMPLE_RATE);
         eprintln!(
             "Reference self-match @ inferred loop {loop_offset_secs:.2}s: raw={ref_self_raw_corr:.4} spectral={ref_self_spectral:.4} rms={ref_self_rms_ratio:.4}"
         );
@@ -20656,8 +20403,8 @@ fn sonic_ghz_audio_comparison() {
     {
         eprintln!(
             "Trusted ref window: prior={:.2}s current={:.2}s score={:.4} self_left={:.4} self_mid={:.4} self_side={:.4} self_rms={:.4}",
-            trusted.prior_start as f64 / SAMPLE_RATE as f64,
-            trusted.current_start as f64 / SAMPLE_RATE as f64,
+            trusted.prior_start as f64 / f64::from(SAMPLE_RATE),
+            trusted.current_start as f64 / f64::from(SAMPLE_RATE),
             trusted.score,
             trusted.left_spectral,
             trusted.mid_spectral,
@@ -20802,12 +20549,9 @@ fn sonic_ghz_audio_comparison() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_output_profiles() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -20818,7 +20562,8 @@ fn diagnose_ghz_output_profiles() {
         .expect("expected GHZ reference audio");
     let (_ref_rate, ref_samples) = load_reference(&ref_path).expect("failed to load reference");
 
-    let record_frames = ((ref_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames =
+        ((ref_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
 
@@ -20860,7 +20605,7 @@ fn diagnose_ghz_output_profiles() {
             1e-3,
         )
     };
-    eprintln!("fitted GHZ FIR taps: {:?}", fir_fit);
+    eprintln!("fitted GHZ FIR taps: {fir_fit:?}");
     let lp12 = base.with_post_low_pass_hz(12_000.0);
     let mut candidates = vec![
         ("current_default".to_owned(), current_default),
@@ -21127,16 +20872,13 @@ fn diagnose_ghz_output_profiles() {
 }
 
 /// Self-test: generate a WAV dump of the emulator's audio for manual inspection.
-/// This writes to the reference_audio dir for easy A/B comparison.
+/// This writes to the `reference_audio` dir for easy A/B comparison.
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn generate_sonic_ghz_wav() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -21148,7 +20890,7 @@ fn generate_sonic_ghz_wav() {
     let out_path = ref_dir.join("sonic_ghz_emu.wav");
     write_wav(&out_path, SAMPLE_RATE, &emu_samples);
 
-    let duration = emu_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64);
+    let duration = emu_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE));
     eprintln!(
         "Wrote {} ({:.1}s, {} samples)",
         out_path.display(),
@@ -21162,12 +20904,9 @@ fn generate_sonic_ghz_wav() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn generate_sonic_title_wav() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let ref_dir = Path::new(REFERENCE_DIR);
@@ -21194,7 +20933,7 @@ fn generate_sonic_title_wav() {
         .windows(2)
         .filter(|w| w[0].signum() != w[1].signum())
         .count();
-    let zcr_freq = zcr_l as f64 / (2.0 * left.len() as f64 / SAMPLE_RATE as f64);
+    let zcr_freq = zcr_l as f64 / (2.0 * left.len() as f64 / f64::from(SAMPLE_RATE));
 
     // Clipping count (samples at ±1.0)
     let clip_count = emu_samples.iter().filter(|&&s| s.abs() >= 0.999).count();
@@ -21203,7 +20942,7 @@ fn generate_sonic_title_wav() {
     eprintln!(
         "Samples: {} ({:.2}s)",
         emu_samples.len(),
-        emu_samples.len() as f64 / (2.0 * SAMPLE_RATE as f64)
+        emu_samples.len() as f64 / (2.0 * f64::from(SAMPLE_RATE))
     );
     eprintln!("Peak:  L={peak_l:.4}  R={peak_r:.4}");
     eprintln!("RMS:   L={rms_l:.4}  R={rms_r:.4}");
@@ -21229,12 +20968,9 @@ fn generate_sonic_title_wav() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn distortion_analysis() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let emu_samples = generate_emu_audio(&rom, 480, 300);
@@ -21243,7 +20979,7 @@ fn distortion_analysis() {
 
     eprintln!(
         "=== DISTORTION ANALYSIS ({n} samples, {:.2}s) ===",
-        n as f64 / SAMPLE_RATE as f64
+        n as f64 / f64::from(SAMPLE_RATE)
     );
 
     // 1. Amplitude histogram (detect clipping)
@@ -21256,7 +20992,7 @@ fn distortion_analysis() {
     for (i, &count) in hist.iter().enumerate() {
         let lo = i as f32 * 0.05;
         let hi = lo + 0.05;
-        let pct = count as f64 / n as f64 * 100.0;
+        let pct = f64::from(count) / n as f64 * 100.0;
         let bar: String = std::iter::repeat_n('#', (pct * 2.0) as usize).collect();
         eprintln!("  [{lo:.2}-{hi:.2}]: {count:6} ({pct:5.1}%) {bar}");
     }
@@ -21277,8 +21013,8 @@ fn distortion_analysis() {
     // 3. High-frequency energy ratio (detect aliasing)
     // Use a simple difference filter as a high-pass proxy
     let hp: Vec<f32> = left.windows(2).map(|w| w[1] - w[0]).collect();
-    let hp_energy: f64 = hp.iter().map(|&s| (s as f64) * (s as f64)).sum();
-    let total_energy: f64 = left.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let hp_energy: f64 = hp.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let total_energy: f64 = left.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
     let hf_ratio = hp_energy / total_energy;
     eprintln!("\n--- High-frequency energy ---");
     eprintln!("  HF energy / total: {hf_ratio:.4}");
@@ -21291,7 +21027,7 @@ fn distortion_analysis() {
             repeated += 1;
         }
     }
-    let repeated_pct = repeated as f64 / n as f64 * 100.0;
+    let repeated_pct = f64::from(repeated) / n as f64 * 100.0;
     eprintln!("\n--- Quantization ---");
     eprintln!("  Repeated consecutive samples: {repeated} ({repeated_pct:.1}%)");
 
@@ -21304,7 +21040,7 @@ fn distortion_analysis() {
 
     // 6. Frame boundary discontinuity check
     // At 44100 Hz / 59.92 fps ≈ 736 samples per frame
-    let frame_size = (SAMPLE_RATE as f64 / 59.92) as usize;
+    let frame_size = (f64::from(SAMPLE_RATE) / 59.92) as usize;
     let mut frame_boundary_jumps = Vec::new();
     for i in (frame_size..n).step_by(frame_size) {
         if i < n {
@@ -21343,12 +21079,9 @@ fn distortion_analysis() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_title_distortion_sign_align_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let candidates = [
@@ -21380,8 +21113,8 @@ fn diagnose_title_distortion_sign_align_candidates() {
         };
         let max_delta = deltas.iter().copied().fold(0.0f32, f32::max);
         let hp: Vec<f32> = left.windows(2).map(|w| w[1] - w[0]).collect();
-        let hp_energy: f64 = hp.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        let total_energy: f64 = left.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let hp_energy: f64 = hp.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let total_energy: f64 = left.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
         let hf_ratio = if total_energy > 0.0 {
             hp_energy / total_energy
         } else {
@@ -21400,12 +21133,9 @@ fn diagnose_title_distortion_sign_align_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_distortion_sign_align_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let candidates = [
@@ -21437,8 +21167,8 @@ fn diagnose_ghz_distortion_sign_align_candidates() {
         };
         let max_delta = deltas.iter().copied().fold(0.0f32, f32::max);
         let hp: Vec<f32> = left.windows(2).map(|w| w[1] - w[0]).collect();
-        let hp_energy: f64 = hp.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        let total_energy: f64 = left.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let hp_energy: f64 = hp.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let total_energy: f64 = left.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
         let hf_ratio = if total_energy > 0.0 {
             hp_energy / total_energy
         } else {
@@ -21457,12 +21187,9 @@ fn diagnose_ghz_distortion_sign_align_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_master_gain_clip_tradeoff() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -21486,7 +21213,7 @@ fn diagnose_master_gain_clip_tradeoff() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -21583,12 +21310,9 @@ fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_decay_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -21612,7 +21336,7 @@ fn diagnose_ghz_side_memory_decay_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -21743,12 +21467,9 @@ fn diagnose_ghz_side_memory_decay_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_micro_decay_candidates() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -21772,7 +21493,7 @@ fn diagnose_ghz_side_memory_micro_decay_candidates() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -21903,12 +21624,9 @@ fn diagnose_ghz_side_memory_micro_decay_candidates() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_micro_decay_amount_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -21932,7 +21650,7 @@ fn diagnose_ghz_side_memory_micro_decay_amount_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22063,12 +21781,9 @@ fn diagnose_ghz_side_memory_micro_decay_amount_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_micro_decay_amount_refine_2() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22092,7 +21807,7 @@ fn diagnose_ghz_side_memory_micro_decay_amount_refine_2() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22241,12 +21956,9 @@ fn diagnose_ghz_side_memory_micro_decay_amount_refine_2() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_stereo_candidate_tradeoffs_after_side_memory_promotion() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22270,7 +21982,7 @@ fn diagnose_ghz_stereo_candidate_tradeoffs_after_side_memory_promotion() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22378,12 +22090,9 @@ fn diagnose_ghz_stereo_candidate_tradeoffs_after_side_memory_promotion() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_post_q_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22407,7 +22116,7 @@ fn diagnose_ghz_side_memory_post_q_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22533,12 +22242,9 @@ fn diagnose_ghz_side_memory_post_q_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_post_q_refine_2() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22562,7 +22268,7 @@ fn diagnose_ghz_side_memory_post_q_refine_2() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22699,12 +22405,9 @@ fn diagnose_ghz_side_memory_post_q_refine_2() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_post_q_refine_3() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22728,7 +22431,7 @@ fn diagnose_ghz_side_memory_post_q_refine_3() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -22856,12 +22559,9 @@ fn diagnose_ghz_side_memory_post_q_refine_3() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_transient_mix_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -22885,7 +22585,7 @@ fn diagnose_ghz_side_memory_transient_mix_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
@@ -23032,12 +22732,9 @@ fn diagnose_ghz_side_memory_transient_mix_refine() {
 #[test]
 #[ignore = "opt-in GHZ/Sonic audio-tuning diagnostic; requires a local commercial Sonic ROM (see SONIC_ROM_PATH) and/or reference audio in tests/reference_audio/. Run with -- --ignored"]
 fn diagnose_ghz_side_memory_sign_align_refine() {
-    let rom = match load_sonic() {
-        Some(r) => r,
-        None => {
-            eprintln!("Sonic ROM not found, skipping");
-            return;
-        }
+    let Some(rom) = load_sonic() else {
+        eprintln!("Sonic ROM not found, skipping");
+        return;
     };
 
     let refs = ghz_reference_paths();
@@ -23061,7 +22758,7 @@ fn diagnose_ghz_side_memory_sign_align_refine() {
         return;
     }
 
-    let record_frames = ((max_samples as f64 / (2.0 * SAMPLE_RATE as f64)) * 59.92) as u32;
+    let record_frames = ((max_samples as f64 / (2.0 * f64::from(SAMPLE_RATE))) * 59.92) as u32;
     let record_frames = record_frames.max(300);
     let trace = capture_ghz_timed_trace(&rom, record_frames);
     let current_default = AudioOutputConfig::default();
