@@ -94,6 +94,10 @@ pub proof fn lemma_window_parts(reg17: u8, off: u32)
         (window(reg17) | off) & 1u32 == off & 1u32,
 {
     let w = reg17 & 0x7Fu8;
+    assert(w <= 0x7Fu8) by (bit_vector)
+        requires
+            w == reg17 & 0x7Fu8,
+    ;
     assert(((((w as u32) << 17u32) | off) >> 17u32) == w as u32) by (bit_vector)
         requires
             off <= 0x1FFFFu32,
@@ -104,7 +108,6 @@ pub proof fn lemma_window_parts(reg17: u8, off: u32)
             off <= 0x1FFFFu32,
     ;
     assert(((((w as u32) << 17u32) | off) & 1u32) == off & 1u32) by (bit_vector);
-    assert(w <= 0x7Fu8) by (bit_vector);
 }
 
 /// One step on an even in-window address: still even and in the window, and
@@ -149,6 +152,10 @@ pub proof fn lemma_step(source: u32, reg17: u8)
         assert(n == 0x20000u32);
         assert(0x20000u32 & 0x1FFFFu32 == 0u32) by (bit_vector);
         assert(off == 0u32);
+        assert(off & 1u32 == 0u32) by (bit_vector)
+            requires
+                off == 0u32,
+        ;
         assert(0u32 >> 1u32 == 0u32) by (bit_vector);
         assert(word_of(source) == 0xFFFF);
     } else {
@@ -169,9 +176,21 @@ pub proof fn lemma_step(source: u32, reg17: u8)
             requires
                 off <= 0x1FFFFu32,
         ;
+        assert(off & 1u32 == 0u32) by (bit_vector)
+            requires
+                off == n & 0x1FFFFu32,
+                n & 1u32 == 0u32,
+        ;
         assert(n / 2 == o / 2 + 1);
         assert(o / 2 + 1 < 0x10000);
     }
+}
+
+pub proof fn lemma_word_bound(addr: u32)
+    ensures
+        word_of(addr) <= 0xFFFFu32,
+{
+    assert((addr & 0x1FFFFu32) >> 1u32 <= 0xFFFFu32) by (bit_vector);
 }
 
 /// `n` steps stay in the window and advance the word address by `n`.
@@ -183,11 +202,18 @@ pub proof fn lemma_steps(source: u32, reg17: u8, n: nat)
         word_of(steps(source, reg17, n)) == (word_of(source) + n) % 0x10000,
     decreases n,
 {
-    if n > 0 {
+    lemma_word_bound(source);
+    if n == 0 {
+        vstd::arithmetic::div_mod::lemma_small_mod(word_of(source) as nat, 0x10000);
+    } else {
         let prev = steps(source, reg17, (n - 1) as nat);
         lemma_steps(source, reg17, (n - 1) as nat);
         lemma_step(prev, reg17);
-        assert(word_of(prev) < 0x10000);
+        assert(steps(source, reg17, n) == next_spec(prev, reg17));
+        let a = word_of(source) + (n - 1);
+        assert(word_of(prev) == a % 0x10000);
+        assert(word_of(steps(source, reg17, n)) == (a % 0x10000 + 1) % 0x10000);
+        assert(a + 1 == word_of(source) + n);
         assert(((word_of(source) + (n - 1)) % 0x10000 + 1) % 0x10000 == (word_of(source) + n)
             % 0x10000) by {
             vstd::arithmetic::div_mod::lemma_add_mod_noop(
@@ -229,7 +255,10 @@ pub fn source_68k(reg15: u8, reg16: u8, reg17: u8) -> (r: u32)
     let r = (((reg17 & 0x7F) as u32) << 17) | ((reg16 as u32) << 9) | ((reg15 as u32) << 1);
     proof {
         let w = reg17 & 0x7Fu8;
-        assert(w <= 0x7Fu8) by (bit_vector);
+        assert(w <= 0x7Fu8) by (bit_vector)
+            requires
+                w == reg17 & 0x7Fu8,
+        ;
         assert(r >> 17u32 == w as u32) by (bit_vector)
             requires
                 r == (((w as u32) << 17u32) | ((reg16 as u32) << 9u32) | ((reg15 as u32) << 1u32)),
