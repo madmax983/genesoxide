@@ -38,6 +38,10 @@ audio is generated, not silent.
 - Open bus (`open_bus.rs`): undriven 68000 reads return the last prefetched
   word (the word at the PC after the current instruction's words), as in
   Genesis Plus GX. See `docs/adr/0002-open-bus-reads.md`.
+- Z80 address space: the 68000 window (`0xA00000`) and the Z80's own bus both decode it
+  with `bus::z80_window_target`. 68000 word writes to the bank register / PSG deliver the
+  high byte (8-bit Z80 bus). PSG writes must go through the timed trace (`write_psg` /
+  `record_psg`); the audio renderer replays only that trace.
 - YM2612 FM synth and SN76489 PSG are present and wired (owned/tuned by a
   separate audio workstream — avoid editing `ym2612.rs` / `psg.rs` blindly).
 
@@ -50,7 +54,7 @@ audio is generated, not silent.
   and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
   `verus/z80_arbiter.rs` (Z80 bus arbitration), `verus/open_bus.rs` (open-bus reads),
   `verus/bus.rs` (68000 memory map: exact disjoint regions, A24-A31 ignored, work-RAM
-  mirroring) and `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
+  mirroring; Z80-space decode `z80_window_target` and the bank shift register) and `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
   effective-address categories). The VDP command parser spec is still aspirational.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
   decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).

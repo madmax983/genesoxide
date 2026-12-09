@@ -137,13 +137,13 @@ Only `MASTER_CLOCK_NTSC` exists (`scheduler.rs:18`); no PAL master clock; scanli
 **F24 · Version/region register (0xA10001) hardwired to 0xA0, not configurable · Medium · Fix S · STATUS (re-audit 2026-07-09): VERIFIED FIXED**
 Returned as a constant `0xA0` in three places (`api.rs:2677/2836/2900`). 0xA0 = overseas + NTSC + no expansion. Not derived from ROM header region or any config; region-locked titles always resolve to US NTSC and Japan/PAL region branches never trigger. *Fix:* make the version byte a field derived from a region config (Japan/US/Europe), defaulting to 0xA0.
 
-**F25 · Reset leaves 68000 interrupt mask at 0 instead of 7 · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (deferred)**
+**F25 · Reset leaves 68000 interrupt mask at 0 instead of 7 · Low · Fix S · STATUS (2026-07-09, PR #19): FIXED** — power-on (`Cpu::new`) and soft reset both leave SR = 0x2700 (`reset_status_register_is_0x2700`, `soft_reset_sets_status_register_to_0x2700`).
 `Cpu::new()` and `reset()` set SR to 0x2000 (S=1, mask 0); real 68000 reset sets 0x2700 (mask 7). A game (or test ROM) enabling the display/VInt before raising the mask could take a spurious early interrupt. Mitigated in practice because VDP registers reset to 0 (VInt disabled) and games set SR early. *Fix:* initialize reset SR to 0x2700. **(Safe, tiny fix — deferred to keep this audit diagnosis-only.)**
 
 **F26 · Unmapped reads return 0 instead of open-bus · Low · Fix M · STATUS (2026-12-08): FIXED** — undriven reads (unmapped space, 0x400000-0x7FFFFF without a device, unused 0xA111xx/0xA112xx control registers) return the 68000's last prefetched word; the BUSACK register drives only its status bit and the rest is open bus. Z80 banked-window reads of undriven space float to 0xFF. Work RAM is now also mirrored across 0xE00000-0xFFFFFF (it was unmapped below 0xFF0000). See ADR 0002 and `verus/open_bus.rs`.
 Every bus read path ends `_ => 0` (`api.rs:2706/2879/2951`), contradicting the `bus.rs:23` doc comment ("Reads return open bus"); undefined Z80-area sub-addresses return a fixed 0xFF. A few copy-protection/edge-case titles rely on the floating (last-prefetch) value. *Fix:* track the last word on the 68000 bus and return it for unmapped reads.
 
-**F27 · 68000→Z80 window drops bank-register and PSG writes · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (quick-win)**
+**F27 · 68000→Z80 window drops bank-register and PSG writes · Low · Fix S · STATUS (2026-12-08): FIXED** — byte writes were routed in PR #19 (July); word writes (`move.w` to 0xA06000 / 0xA07F10) still fell through to a no-op and are now routed too, delivering the even (high) byte the 8-bit Z80 bus carries, as in Genesis Plus GX. Both CPUs now decode Z80 space with one function, `bus::z80_window_target`, proved disjoint and total in `verus/bus.rs` (with the bank shift register). Also fixed: a word write to the VDP-side PSG port (0xC00010) changed the PSG but skipped the timed trace the audio renderer replays, so it was never heard. *Known divergence, not changed (audio workstream):* 68000 word writes to Z80 RAM store both bytes and word writes to 0xA04000/2 write the YM address (high byte) and data (low byte); GPGX writes only the high byte for both.
 `CoreBus` Z80Area write arms (`api.rs:2971-2990`) handle only Z80 RAM and YM2612 (0x4000-0x4003); the bank register (0x6000) and PSG (0x7F11) cases present in the dedicated `Z80Bus` are absent. A 68000 that programs the sound-ROM bank or PSG through its Z80 window (legal on hardware) has no effect. *Fix:* add 0x6000-0x60FF and 0x7F00-0x7FFF arms to the CoreBus Z80Area write paths.
 
 **F28 · TMSS security register ignored (benign) · Low · Fix S · STATUS (re-audit 2026-07-09): OPEN (benign — no action)**
@@ -216,9 +216,9 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F22 | No SSF2 / >4 MB bank mapper | **VERIFIED FIXED** | Bank-switch remaps reads across >4 MB, upper banks reachable (`mapper_ssf2_*` tests). |
 | F23 | No PAL / 50 Hz support | **VERIFIED FIXED** | Region constants (313 lines, 53.2 MHz master, ~49.7 Hz), 320x240 geometry, V30 gated to PAL (`video_golden::pal_v30_240_lines`). |
 | F24 | Version/region reg (0xA10001) hardwired 0xA0 | **VERIFIED FIXED** | Region-aware (`io_version_register_returns_region`). |
-| F25 | Reset leaves 68000 mask 0 not 7 | **OPEN (deferred)** | SR still resets to 0 (HW = 7 / 0x2700). Deferred. |
+| F25 | Reset leaves 68000 mask 0 not 7 | **FIXED (PR #19, 2026-07-09)** | SR = 0x2700 on power-on and soft reset; unit tests on both paths. (This row was stale until 2026-12-08.) |
 | F26 | Unmapped reads return 0 not open-bus | **FIXED (2026-12-08)** | Prefetched-word open bus (`open_bus.rs`, `api/tests/open_bus.rs`); Verus-proved lane/BUSACK rules. |
-| F27 | 68000→Z80 window drops bank-reg & PSG writes | **OPEN (quick-win)** | PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window still land on a no-op (the Z80's own bus path handles 0x6000). Small, high-value quick-win. |
+| F27 | 68000→Z80 window drops bank-reg & PSG writes | **FIXED (2026-12-08)** | Byte writes routed in PR #19; word writes routed 2026-12-08 via the shared, Verus-proved `bus::z80_window_target`. VDP-port PSG word writes now reach the audio trace. |
 | F28 | TMSS security register ignored (benign) | **OPEN (benign — no action)** | Intentional/benign; no action. |
 | F29 | BUSREQ grant instantaneous | **FIXED (2026-12-07)** | BUSACK latency modeled (≤ 5 Z80 T-states); Verus-proved arbiter state machine. |
 
@@ -244,13 +244,13 @@ Coverage that DID run: core 306 (307 after the REG-1 rewind test), config 8, `vi
 ### Ranked next-phase backlog
 
 1. **Restore audit confidence / make F1 testable** — vendor headless probe ROMs into the repo (an SGDK/gentest black-screen probe + a headless Sonic boot ROM) and fetch the m68k + z80 SingleStepTests corpora in CI, so the green suite stops being partly hollow and F1 becomes verifiable.
-2. **F27 quick-win** — route PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window (small; the Z80's own bus already handles 0x6000).
+2. ~~**F27 quick-win** — route PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window.~~ Done (bytes PR #19, words 2026-12-08).
 3. **True mid-line / sub-instruction raster splits** — HINT beam-crossing delivery (completes F13).
 4. ~~**Z80/68000 bus arbitration** — sub-scanline BUSREQ/BUSACK granularity + acquisition latency (F18/F29).~~ Done 2026-12-07.
 5. **Sprite overflow (0x20) + collision (0x40) status bits** and a per-line pixel-dot budget (completes F4/F9).
 6. **X=0 sprite masking** (F5).
 7. **VDP FIFO** depth, back-pressure, FIFO-full bit with write stalls (F15).
 8. **Serial EEPROM** (24Cxx/I²C) battery saves (F21).
-9. **Open-bus / last-bus** for unmapped reads (F26); reset SR mask = 7 (F25); TAS behavior.
+9. ~~**Open-bus / last-bus** for unmapped reads (F26); reset SR mask = 7 (F25)~~ Done; TAS behavior still open.
 10. **Interlace / LSM** double-resolution modes (F7).
 11. **Low cleanups** — latch active-height at frame start (REG-2); PAL-correct YM filter cutoff (REG-3).
