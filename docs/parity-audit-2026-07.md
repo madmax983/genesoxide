@@ -79,7 +79,7 @@ No handling of reg 0x0C bit 3 (S/H enable) anywhere in `vdp.rs`; the only `shado
 **F6 · Window horizontal position uses 8 px/unit; hardware uses 16 px (2 cells) · Medium · Fix S · STATUS (re-audit 2026-07-09): VERIFIED FIXED**
 `window_h_range` (`vdp.rs:602-613`): `let pixels = cells * 8;`. Reg 0x11 (WHP) horizontal window position is in units of 2 cells = 16 px on hardware. Vertical (`window_v_range`, reg 0x12) correctly uses `cells*8` (1 cell = 8 lines). Result: a left/right window split lands at half the intended X. The existing test `window_plane_renders_over_scroll_a` (expects boundary at 20×8=160) codifies the bug. *Fix:* `pixels = cells * 16`; update the two window tests. **(New — not in prior recon.)**
 
-**F7 · No true interlace; interlace mode 2 (double-res) unsupported · Medium · Fix L · STATUS (re-audit 2026-07-09): OPEN**
+**F7 · No true interlace; interlace mode 2 (double-res) unsupported · Medium · Fix L · STATUS (2026-12-09): FIXED (PR #18, GPGX parity follow-up)** — PR #18 (merged after the 2026-07-09 re-audit) added LSM decode, mode 2 double-resolution rendering and the field flag. The 2026-12 follow-up takes the interlace mode and field at the frame boundary like GPGX (field toggles only while interlaced, first field even), builds the interlaced V counter from the 9-bit counter (mode 2 shifts left, bit 0 = bit 8), and fixes sprite Y width (9 bits, 10 in mode 2) and top-edge clipping. `vdp_interlace.rs` + `verus/vdp_interlace.rs`, ADR 0006.
 Reg 0x0C bits 1–2 (LSM0/LSM1) are never read; the only interlace state is an `odd_frame` toggle used solely for status bit 4. No doubled vertical resolution, no field selection, height hardwired to 224. Affects interlace-2 modes (Sonic 2 two-player versus split, some hi-res intros/title screens). *Fix:* read LSM bits; for mode 2 render both fields at double vertical resolution.
 
 **F8 · DMA VRAM→VRAM copy is a silent no-op · Medium · Fix S · STATUS (2026-12-07): FIXED** — `Vdp::execute_dma_copy` implements the byte-serial copy; covered by the `dma_vram_copy_*` unit tests in `vdp.rs`.
@@ -200,7 +200,7 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F4 | Sprite overflow/collision bits; per-line limit hardcoded H40 | **PARTIAL** | Per-line limit now H32/H40 mode-aware (16/64 vs 20/80). BUT sprite-overflow (0x20) / collision (0x40) status bits still never set, and no per-line pixel-dot budget. |
 | F5 | X=0 sprite masking not implemented | **OPEN** | Not implemented. |
 | F6 | Window H position 8 px/unit (HW = 16 px) | **VERIFIED FIXED** | `video_golden::window_plane_positioning` + core `vdp::tests` unit tests confirm 16 px/unit. |
-| F7 | No true interlace / LSM double-res | **OPEN** | Reg 0x0C LSM bits still never read. |
+| F7 | No true interlace / LSM double-res | **FIXED (PR #18 + 2026-12-09 follow-up)** | LSM decode, mode 2 weave, frame-latched field flag and GPGX V counter; ADR 0006. (This row was stale until 2026-12-09.) |
 | F8 | DMA VRAM→VRAM copy is a silent no-op | **FIXED (2026-12-07)** | `execute_dma_copy` + 8 `dma_vram_copy_*` unit tests (byte copy, auto-increment, overlap, 64 KB wrap, zero length, DMA-enable gate, non-VRAM code, busy timing). |
 | F9 | Status register incomplete (0x80/sprite/FIFO/PAL) | **PARTIAL** | V-int-pending 0x80 (F17) and PAL 0x01 (F23) bits now set; but sprite-overflow 0x20 (F4) and FIFO-full 0x100 (F15) bits remain unset. Composite finding — partially closed. |
 | F10 | CRAM 9-bit color expansion correct (informational) | **VERIFIED (info)** | Confirmed correct; informational only. |
