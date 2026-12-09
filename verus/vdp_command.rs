@@ -174,8 +174,11 @@ proof fn lemma_first_word_wf(code: u8, latch: u16, w: u16)
 }
 
 /// A two-word command sets the documented code and address, independent of
-/// the latch's earlier state.
+/// the latch's earlier state (given the invariant that the latch holds only
+/// A15-A14).
 pub proof fn lemma_two_word_command(code: u8, latch: u16, w1: u16, w2: u16)
+    requires
+        latch & 0x3FFFu16 == 0,
     ensures
         second_code(first_code(code, w1), w2) == (((w1 >> 14u16) as u8) & 0x03u8) | (((w2
             >> 2u16) as u8) & 0x3Cu8),
@@ -186,7 +189,10 @@ pub proof fn lemma_two_word_command(code: u8, latch: u16, w1: u16, w2: u16)
         & 0x3Cu8) == (((w1 >> 14u16) as u8) & 0x03u8) | (((w2 >> 2u16) as u8) & 0x3Cu8))
         by (bit_vector);
     assert(((w2 & 0x0003u16) << 14u16) | ((latch | (w1 & 0x3FFFu16)) & 0x3FFFu16) == (w1
-        & 0x3FFFu16) | ((w2 & 0x0003u16) << 14u16)) by (bit_vector);
+        & 0x3FFFu16) | ((w2 & 0x0003u16) << 14u16)) by (bit_vector)
+        requires
+            latch & 0x3FFFu16 == 0,
+    ;
 }
 
 /// The data-port target never depends on CD5; a write's never on CD4.
