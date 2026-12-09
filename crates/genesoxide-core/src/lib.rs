@@ -15,6 +15,7 @@ pub mod rom;
 pub mod scheduler;
 pub mod timing;
 pub mod vdp;
+pub mod vdp_command;
 pub mod ym2612;
 pub mod z80;
 pub mod z80_arbiter;

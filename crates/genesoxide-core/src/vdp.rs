@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::{FRAME_RGBA_BYTES_MAX, FRAME_WIDTH};
 use crate::scheduler::Region;
 use crate::timing::MASTER_TICKS_PER_LINE_H40;
+pub use crate::vdp_command::AccessType;
+use crate::vdp_command::{self, CommandLatch, ControlWrite, DmaKind};
 
 /// Active display height in V28 mode (NTSC and PAL default).
 const ACTIVE_HEIGHT_V28: usize = 224;
@@ -84,23 +86,18 @@ pub const VSRAM_ENTRIES: usize = 40;
 /// Number of VDP registers.
 pub const VDP_REGISTER_COUNT: usize = 24;
 
-/// VDP access type set by the control port command words.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AccessType {
-    VramRead,
-    VramWrite,
-    CramRead,
-    CramWrite,
-    VsramRead,
-    VsramWrite,
-}
-
-/// State of the control port command word parser.
+/// Saved state of the control-port pending flag.
+///
+/// The latch itself is [`CommandLatch`]; this is its save-state form, kept
+/// from before the latch existed so old save states still load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlState {
     /// Waiting for the first command word.
     Idle,
-    /// Received first word, waiting for second.
+    /// A first word was written and the latch waits for the second. The word
+    /// is replayed on restore: [`CommandLatch::pending_first_word`] makes
+    /// that exact for new save states, and for old ones (which stored the
+    /// word before applying it) it applies it.
     PendingSecond(u16),
 }
 
@@ -171,6 +168,11 @@ pub struct VdpSnapshot {
     /// CPU cycles remaining until the next FIFO slot drains an entry.
     #[serde(default)]
     pub fifo_drain_counter: u16,
+    /// The control port's A15-A14 latch (see [`CommandLatch::addr_latch`]).
+    /// `None` in save states written before the latch existed; restore then
+    /// takes it from `address`.
+    #[serde(default)]
+    pub addr_latch: Option<u16>,
 }
 
 /// Maximum sprites evaluated per frame (H40 mode).
@@ -239,14 +241,10 @@ pub struct Vdp {
     vsram: [u16; VSRAM_ENTRIES],
     /// VDP registers (24 registers, 8-bit each).
     registers: [u8; VDP_REGISTER_COUNT],
-    /// Control port state machine.
-    control_state: ControlState,
-    /// Current VRAM/CRAM/VSRAM address for data port access.
-    address: u16,
+    /// Control-port command latch: pending flag, code and address registers.
+    command: CommandLatch,
     /// Auto-increment value (register 0x0F).
     auto_increment: u16,
-    /// Current access type.
-    access_type: Option<AccessType>,
     /// Current scanline (0-261 NTSC, 0-312 PAL).
     scanline: u16,
     /// Current dot within scanline.
@@ -294,8 +292,6 @@ pub struct Vdp {
     h_interrupt_counter: i16,
     /// H-interrupt pending flag — set when counter expires and H-int is enabled.
     h_interrupt_pending: bool,
-    /// Combined control code (CD5-CD0) from two-word command sequence.
-    control_code: u8,
     /// Odd frame toggle — flipped each frame for interlace/status register.
     odd_frame: bool,
     /// Latched V-interrupt-pending (VIP) flag.
@@ -382,10 +378,8 @@ impl Vdp {
             cram: [0; CRAM_ENTRIES],
             vsram: [0; VSRAM_ENTRIES],
             registers: [0; VDP_REGISTER_COUNT],
-            control_state: ControlState::Idle,
-            address: 0,
+            command: CommandLatch::new(),
             auto_increment: 0,
-            access_type: None,
             scanline: 0,
             dot: 0,
             region: Region::Ntsc,
@@ -398,7 +392,6 @@ impl Vdp {
             dma_fill_pending: false,
             h_interrupt_counter: 0,
             h_interrupt_pending: false,
-            control_code: 0,
             odd_frame: false,
             vint_pending: false,
             dma_busy_cpu_cycles: 0,
@@ -525,76 +518,67 @@ impl Vdp {
     /// (DMA, debug, interrupt-handler / between-lines delivery) that applies
     /// globally and records nothing.
     pub fn write_control(&mut self, value: u16, dot: Option<u16>) {
-        match self.control_state {
-            ControlState::Idle => {
-                // Check if this is a register write: 100x xxxx xxxx xxxx
-                if value & 0xC000 == 0x8000 {
-                    let reg = ((value >> 8) & 0x1F) as usize;
-                    let data = (value & 0xFF) as u8;
-                    if reg < VDP_REGISTER_COUNT {
-                        // LAZY BASELINE: `self.registers` still holds the
-                        // start-of-line value for this register (this write has
-                        // not applied yet), so snapshot the baseline BEFORE
-                        // mutating, then record the change at its dot.
-                        if let Some(x) = self.record_dot(dot) {
-                            self.record_change(
-                                x,
-                                LineChange::Register {
-                                    reg: reg as u8,
-                                    value: data,
-                                },
-                            );
-                        }
-                        self.registers[reg] = data;
-                        if reg == 0x0F {
-                            self.auto_increment = u16::from(data);
-                        }
+        let dma_enabled = self.registers[1] & 0x10 != 0;
+        match self.command.write(value, dma_enabled, self.registers[0x17]) {
+            ControlWrite::Register { reg, data } => {
+                let reg = usize::from(reg);
+                if reg < VDP_REGISTER_COUNT {
+                    // LAZY BASELINE: `self.registers` still holds the
+                    // start-of-line value for this register (this write has
+                    // not applied yet), so snapshot the baseline BEFORE
+                    // mutating, then record the change at its dot.
+                    if let Some(x) = self.record_dot(dot) {
+                        self.record_change(
+                            x,
+                            LineChange::Register {
+                                reg: reg as u8,
+                                value: data,
+                            },
+                        );
                     }
-                    // Register writes don't change control state
-                } else {
-                    // First word of a two-word command
-                    self.control_state = ControlState::PendingSecond(value);
-                }
-            }
-            ControlState::PendingSecond(first) => {
-                // Combine first and second words to get access type + address
-                let cd = ((first >> 14) & 0x03) | ((value >> 2) & 0x3C);
-                let addr = (first & 0x3FFF) | ((value & 0x03) << 14);
-
-                self.address = addr;
-                self.control_code = cd as u8;
-                self.access_type = match cd & 0x0F {
-                    0b0000 => Some(AccessType::VramRead),
-                    0b0001 => Some(AccessType::VramWrite),
-                    0b1000 => Some(AccessType::CramRead),
-                    0b0011 => Some(AccessType::CramWrite),
-                    0b0100 => Some(AccessType::VsramRead),
-                    0b0101 => Some(AccessType::VsramWrite),
-                    _ => None,
-                };
-
-                // Check for DMA trigger: CD5 set and DMA enabled (reg 1 bit 4)
-                if cd & 0x20 != 0 && self.registers[1] & 0x10 != 0 {
-                    let dma_mode = self.registers[0x17] >> 6;
-                    match dma_mode {
-                        0b00 | 0b01 => {
-                            // 68K-to-VRAM DMA — will be executed by caller
-                            self.dma_pending = true;
-                        }
-                        0b10 => {
-                            // VRAM fill — triggered by next data port write
-                            self.dma_fill_pending = true;
-                        }
-                        0b11 => {
-                            // VRAM copy — runs immediately; no data-port write.
-                            self.execute_dma_copy();
-                        }
-                        _ => {}
+                    self.registers[reg] = data;
+                    if reg == 0x0F {
+                        self.auto_increment = u16::from(data);
                     }
                 }
-
-                self.control_state = ControlState::Idle;
             }
+            ControlWrite::FirstWord | ControlWrite::SecondWord { dma: None } => {}
+            // 68K-to-VDP DMA: executed by the caller (`run_dma`).
+            ControlWrite::SecondWord {
+                dma: Some(DmaKind::Memory),
+            } => self.dma_pending = true,
+            // VRAM fill: started by the next data-port write.
+            ControlWrite::SecondWord {
+                dma: Some(DmaKind::Fill),
+            } => self.dma_fill_pending = true,
+            // VRAM copy: runs at once; no data-port write.
+            ControlWrite::SecondWord {
+                dma: Some(DmaKind::Copy),
+            } => self.execute_dma_copy(),
+        }
+    }
+
+    /// Writes one word to the memory the code register targets, at the
+    /// command address, decoded as GPGX does (see [`crate::vdp_command`]).
+    /// Used by the data port and by 68K-to-VDP DMA.
+    const fn bus_write(&mut self, value: u16) {
+        let addr = self.command.address();
+        match self.command.access() {
+            Some(AccessType::VramWrite) => {
+                let index = vdp_command::vram_word_addr(addr);
+                let [hi, lo] = vdp_command::vram_write_data(addr, value).to_be_bytes();
+                self.vram[index] = hi;
+                self.vram[index + 1] = lo;
+            }
+            Some(AccessType::CramWrite) => {
+                self.cram[vdp_command::cram_index(addr)] = value & 0x0EEE; // 0BBB0GGG0RRR
+            }
+            Some(AccessType::VsramWrite) => {
+                if let Some(index) = vdp_command::vsram_write_index(addr) {
+                    self.vsram[index] = value & 0x07FF; // 11-bit scroll value
+                }
+            }
+            _ => {}
         }
     }
 
@@ -611,8 +595,8 @@ impl Vdp {
     /// core can charge it after the instruction even when the caller ignores the
     /// return value.
     pub fn write_data(&mut self, value: u16, dot: Option<u16>) -> u32 {
-        // Reset control state on data port access
-        self.control_state = ControlState::Idle;
+        // A data-port access ends any half-written command.
+        self.command.clear_pending();
 
         // Check if this data write triggers a VRAM fill DMA. A fill is charged
         // via the DMA-busy cycle budget, not the FIFO, so no FIFO entry here.
@@ -628,60 +612,46 @@ impl Vdp {
         let stall = self.fifo_push(self.in_blanking());
         self.pending_write_stall = self.pending_write_stall.saturating_add(stall);
 
-        let record = self.record_dot(dot);
-        match self.access_type {
-            Some(AccessType::VramWrite) => {
-                let addr = self.address as usize;
+        // Record a mid-line change BEFORE the write mutates the live state (the
+        // lazy baseline must see the start-of-line values).
+        if let Some(x) = self.record_dot(dot) {
+            let addr = self.command.address();
+            match self.command.access() {
                 // A VRAM write only produces a mid-line split if it lands on
                 // this line's HSCROLL slot (plane A / B); ordinary nametable /
                 // tile-data VRAM writes are applied to `self.vram` immediately
-                // and thus already visible to the whole line's plane fetch, as
-                // before (out of scope for the span model).
-                if let Some(x) = record
-                    && let Some(plane) = self.hscroll_slot_plane(self.scanline, self.address)
-                {
-                    self.record_change(x, LineChange::Hscroll { plane, value });
-                }
-                if addr < VRAM_SIZE - 1 {
-                    self.vram[addr] = (value >> 8) as u8;
-                    self.vram[addr + 1] = value as u8;
-                }
-            }
-            Some(AccessType::CramWrite) => {
-                let index = (self.address >> 1) as usize;
-                let masked = value & 0x0EEE; // 9-bit: 0BBB0GGG0RRR
-                if index < CRAM_ENTRIES {
-                    if let Some(x) = record {
-                        self.record_change(
-                            x,
-                            LineChange::Cram {
-                                index: (index & 0x3F) as u8,
-                                value: masked,
-                            },
-                        );
+                // and thus already visible to the whole line's plane fetch
+                // (out of scope for the span model).
+                Some(AccessType::VramWrite) => {
+                    if let Some(plane) = self.hscroll_slot_plane(self.scanline, addr) {
+                        self.record_change(x, LineChange::Hscroll { plane, value });
                     }
-                    self.cram[index] = masked;
                 }
-            }
-            Some(AccessType::VsramWrite) => {
-                let index = (self.address >> 1) as usize;
-                let masked = value & 0x07FF; // 11-bit scroll value
-                if index < VSRAM_ENTRIES {
-                    if let Some(x) = record {
+                Some(AccessType::CramWrite) => {
+                    self.record_change(
+                        x,
+                        LineChange::Cram {
+                            index: vdp_command::cram_index(addr) as u8,
+                            value: value & 0x0EEE,
+                        },
+                    );
+                }
+                Some(AccessType::VsramWrite) => {
+                    if let Some(index) = vdp_command::vsram_write_index(addr) {
                         self.record_change(
                             x,
                             LineChange::Vsram {
                                 index: index as u8,
-                                value: masked,
+                                value: value & 0x07FF,
                             },
                         );
                     }
-                    self.vsram[index] = masked;
                 }
+                _ => {}
             }
-            _ => {}
         }
-        self.address = self.address.wrapping_add(self.auto_increment);
+        self.bus_write(value);
+        self.command.advance(self.auto_increment);
         stall
     }
 
@@ -776,36 +746,24 @@ impl Vdp {
     /// Reads from the VDP data port.
     #[must_use]
     pub fn read_data(&mut self) -> u16 {
-        self.control_state = ControlState::Idle;
+        // A data-port access ends any half-written command.
+        self.command.clear_pending();
 
-        let result = match self.access_type {
+        let addr = self.command.address();
+        let result = match self.command.access() {
             Some(AccessType::VramRead) => {
-                let addr = self.address as usize;
-                if addr < VRAM_SIZE - 1 {
-                    u16::from(self.vram[addr]) << 8 | u16::from(self.vram[addr + 1])
-                } else {
-                    0
-                }
+                let index = vdp_command::vram_word_addr(addr);
+                u16::from_be_bytes([self.vram[index], self.vram[index + 1]])
             }
-            Some(AccessType::CramRead) => {
-                let index = (self.address >> 1) as usize;
-                if index < CRAM_ENTRIES {
-                    self.cram[index]
-                } else {
-                    0
-                }
-            }
-            Some(AccessType::VsramRead) => {
-                let index = (self.address >> 1) as usize;
-                if index < VSRAM_ENTRIES {
-                    self.vsram[index]
-                } else {
-                    0
-                }
-            }
+            // Undocumented 8-bit read: the byte at the other lane. The upper
+            // bits come from the next FIFO entry on hardware; the FIFO model
+            // keeps no data, so they read 0.
+            Some(AccessType::VramByteRead) => u16::from(self.vram[usize::from(addr ^ 1)]),
+            Some(AccessType::CramRead) => self.cram[vdp_command::cram_index(addr)],
+            Some(AccessType::VsramRead) => self.vsram[vdp_command::vsram_read_index(addr)],
             _ => 0,
         };
-        self.address = self.address.wrapping_add(self.auto_increment);
+        self.command.advance(self.auto_increment);
         result
     }
 
@@ -872,9 +830,12 @@ impl Vdp {
 
     /// Reads the VDP status register, applying the hardware read-to-clear side
     /// effect: the sprite-overflow (bit 6) and sprite-collision (bit 5) latches
-    /// are cleared once their state has been sampled into the returned value.
+    /// are cleared once their state has been sampled into the returned value,
+    /// and the control port's pending flag is cleared.
     pub const fn read_status(&mut self) -> u16 {
         let status = self.status_bits();
+        // A status read ends any half-written command (GPGX `vdp_68k_ctrl_r`).
+        self.command.clear_pending();
         // Read-to-clear: the sprite overflow/collision flags reset on read.
         self.sprite_overflow = false;
         self.sprite_collision = false;
@@ -1213,29 +1174,8 @@ impl Vdp {
 
         for _ in 0..length {
             let word = read_word(src_addr);
-            match self.access_type {
-                Some(AccessType::VramWrite) => {
-                    let addr = self.address as usize;
-                    if addr < VRAM_SIZE - 1 {
-                        self.vram[addr] = (word >> 8) as u8;
-                        self.vram[addr + 1] = word as u8;
-                    }
-                }
-                Some(AccessType::CramWrite) => {
-                    let index = (self.address >> 1) as usize;
-                    if index < CRAM_ENTRIES {
-                        self.cram[index] = word & 0x0EEE;
-                    }
-                }
-                Some(AccessType::VsramWrite) => {
-                    let index = (self.address >> 1) as usize;
-                    if index < VSRAM_ENTRIES {
-                        self.vsram[index] = word & 0x07FF;
-                    }
-                }
-                _ => {}
-            }
-            self.address = self.address.wrapping_add(self.auto_increment);
+            self.bus_write(word);
+            self.command.advance(self.auto_increment);
             src_addr = src_addr.wrapping_add(2);
         }
 
@@ -1258,21 +1198,19 @@ impl Vdp {
         // Hold the bus for the fill's duration (see `run_dma`).
         self.dma_busy_cpu_cycles = self.dma_cost_cycles(length.max(1), false);
 
-        // First, write the full word to the current VRAM address
-        let addr = self.address as usize;
-        if addr < VRAM_SIZE - 1 {
-            self.vram[addr] = (value >> 8) as u8;
-            self.vram[addr + 1] = value as u8;
-        }
-        self.address = self.address.wrapping_add(self.auto_increment);
+        // First, write the full word to the current VRAM word (A0 swaps the
+        // bytes, as a data-port write).
+        let addr = self.command.address();
+        let index = vdp_command::vram_word_addr(addr);
+        let [hi, lo] = vdp_command::vram_write_data(addr, value).to_be_bytes();
+        self.vram[index] = hi;
+        self.vram[index + 1] = lo;
+        self.command.advance(self.auto_increment);
 
         // Then fill remaining length-1 locations with the high byte
         for _ in 1..length {
-            let a = self.address as usize;
-            if a < VRAM_SIZE {
-                self.vram[a] = fill_byte;
-            }
-            self.address = self.address.wrapping_add(self.auto_increment);
+            self.vram[usize::from(self.command.address())] = fill_byte;
+            self.command.advance(self.auto_increment);
         }
 
         self.registers[0x13] = 0;
@@ -1308,14 +1246,14 @@ impl Vdp {
         self.dma_busy_cpu_cycles = self.dma_cost_cycles(length, true);
 
         let mut source = u16::from(self.registers[0x15]) | (u16::from(self.registers[0x16]) << 8);
-        let vram_target = self.control_code & 0x1E == 0x10;
+        let vram_target = self.command.code() & 0x1E == 0x10;
 
         for _ in 0..length {
             if vram_target {
-                self.vram[usize::from(self.address)] = self.vram[usize::from(source)];
+                self.vram[usize::from(self.command.address())] = self.vram[usize::from(source)];
             }
             source = source.wrapping_add(1);
-            self.address = self.address.wrapping_add(self.auto_increment);
+            self.command.advance(self.auto_increment);
         }
 
         let [src_hi, src_lo] = source.to_be_bytes();
@@ -2301,19 +2239,22 @@ impl Vdp {
             cram: self.cram.to_vec(),
             vsram: self.vsram.to_vec(),
             registers: self.registers.to_vec(),
-            control_state: self.control_state,
-            address: self.address,
+            control_state: self
+                .command
+                .pending_first_word()
+                .map_or(ControlState::Idle, ControlState::PendingSecond),
+            address: self.command.address(),
             scanline: self.scanline,
             dot: self.dot,
             auto_increment: self.auto_increment,
-            access_type: self.access_type,
+            access_type: self.command.access(),
             in_vblank: self.in_vblank,
             in_hblank: self.in_hblank,
             dma_pending: self.dma_pending,
             dma_fill_pending: self.dma_fill_pending,
             h_interrupt_counter: self.h_interrupt_counter,
             h_interrupt_pending: self.h_interrupt_pending,
-            control_code: self.control_code,
+            control_code: self.command.code(),
             odd_frame: self.odd_frame,
             vint_pending: self.vint_pending,
             dma_busy_cpu_cycles: self.dma_busy_cpu_cycles,
@@ -2323,6 +2264,7 @@ impl Vdp {
             prev_line_sprite_overflow: self.prev_line_sprite_overflow,
             fifo_len: self.fifo_len,
             fifo_drain_counter: self.fifo_drain_counter,
+            addr_latch: Some(self.command.addr_latch()),
         }
     }
 
@@ -2333,19 +2275,28 @@ impl Vdp {
         self.cram.copy_from_slice(&snap.cram);
         self.vsram.copy_from_slice(&snap.vsram);
         self.registers.copy_from_slice(&snap.registers);
-        self.control_state = snap.control_state;
-        self.address = snap.address;
+        // The access type is derived from the code register, so the saved
+        // `access_type` is not read back.
+        self.command = CommandLatch::from_parts(
+            snap.control_code,
+            snap.address,
+            snap.addr_latch
+                .unwrap_or(snap.address & vdp_command::ADDR_HI_MASK),
+        );
+        if let ControlState::PendingSecond(first) = snap.control_state {
+            // A register-shaped word cannot be pending; if a corrupt save
+            // holds one, it is dropped rather than written to a register.
+            let _ = self.command.write(first, false, 0);
+        }
         self.scanline = snap.scanline;
         self.dot = snap.dot;
         self.auto_increment = snap.auto_increment;
-        self.access_type = snap.access_type;
         self.in_vblank = snap.in_vblank;
         self.in_hblank = snap.in_hblank;
         self.dma_pending = snap.dma_pending;
         self.dma_fill_pending = snap.dma_fill_pending;
         self.h_interrupt_counter = snap.h_interrupt_counter;
         self.h_interrupt_pending = snap.h_interrupt_pending;
-        self.control_code = snap.control_code;
         self.odd_frame = snap.odd_frame;
         self.vint_pending = snap.vint_pending;
         self.dma_busy_cpu_cycles = snap.dma_busy_cpu_cycles;
@@ -2734,8 +2685,7 @@ mod tests {
         vdp.registers[0x14] = 0x00;
 
         // Set destination to VRAM address 0x0000
-        vdp.address = 0x0000;
-        vdp.access_type = Some(AccessType::VramWrite);
+        vdp.command = CommandLatch::from_parts(0x01, 0x0000, 0);
         vdp.dma_pending = true;
 
         // Provide a source data callback (simulated ROM)
@@ -2788,8 +2738,7 @@ mod tests {
         vdp.registers[0x17] = 0x80;
 
         // Set destination address and access type
-        vdp.address = 0x0000;
-        vdp.access_type = Some(AccessType::VramWrite);
+        vdp.command = CommandLatch::from_parts(0x01, 0x0000, 0);
         vdp.dma_fill_pending = true;
 
         // The fill value comes from data port write
@@ -3550,8 +3499,7 @@ mod tests {
         vdp.registers[0x15] = 0x00;
         vdp.registers[0x16] = 0x00;
         vdp.registers[0x17] = 0x00;
-        vdp.address = 0xE000;
-        vdp.access_type = Some(AccessType::VramWrite);
+        vdp.command = CommandLatch::from_parts(0x01, 0xE000, 0xE000 & 0xC000);
         vdp.dma_pending = true;
 
         vdp.run_dma(&mut |_addr| 0xBEEF);
@@ -3582,8 +3530,7 @@ mod tests {
         vdp.registers[0x13] = 0x40;
         vdp.registers[0x14] = 0x00;
         vdp.registers[0x17] = 0x80; // fill
-        vdp.address = 0x0000;
-        vdp.access_type = Some(AccessType::VramWrite);
+        vdp.command = CommandLatch::from_parts(0x01, 0x0000, 0);
 
         vdp.execute_dma_fill(0xABCD);
 
@@ -3628,7 +3575,7 @@ mod tests {
         assert_eq!(vdp.registers[0x13], 0);
         assert_eq!(vdp.registers[0x14], 0);
         // Destination advanced by auto-increment per byte.
-        assert_eq!(vdp.address, 0x2010);
+        assert_eq!(vdp.command.address(), 0x2010);
         // The copy is not a 68K DMA and does not wait for a data-port write.
         assert!(!vdp.dma_pending);
         assert!(!vdp.dma_fill_pending);
@@ -3648,7 +3595,7 @@ mod tests {
             &vdp.vram[0x0400..0x0408],
             &[0x11, 0, 0x22, 0, 0x33, 0, 0x44, 0]
         );
-        assert_eq!(vdp.address, 0x0408);
+        assert_eq!(vdp.command.address(), 0x0408);
         assert_eq!(vdp.registers[0x15], 0x04);
         assert_eq!(vdp.registers[0x16], 0x01);
     }
@@ -3679,7 +3626,7 @@ mod tests {
         assert_eq!(vdp.vram[0x0000], 0x34);
         assert_eq!(vdp.registers[0x15], 0x01);
         assert_eq!(vdp.registers[0x16], 0x00);
-        assert_eq!(vdp.address, 0x0001);
+        assert_eq!(vdp.command.address(), 0x0001);
     }
 
     /// A length of zero means 0x10000 bytes, as for the other DMA modes on
@@ -3729,7 +3676,7 @@ mod tests {
 
         assert!(vdp.cram.iter().all(|&c| c == 0));
         assert_eq!(vdp.vram[0x0000], 0);
-        assert_eq!(vdp.address, 8);
+        assert_eq!(vdp.command.address(), 8);
     }
 
     /// A copy holds DMA-busy for longer than a fill of the same length, since
@@ -3988,5 +3935,106 @@ mod tests {
             &bg,
             "the sprite behind the X=0 mask is hidden"
         );
+    }
+
+    // ---- Control-port command latch (GPGX parity) ----
+
+    /// Writes a two-word command.
+    fn command(vdp: &mut Vdp, first: u16, second: u16) {
+        vdp.write_control(first, None);
+        vdp.write_control(second, None);
+    }
+
+    #[test]
+    fn status_read_clears_pending_first_word() {
+        let mut vdp = Vdp::new();
+        vdp.write_control(0x4000, None); // first word only
+        let _ = vdp.read_status();
+        // Taken as a register write, not as the second word.
+        vdp.write_control(0x8F02, None);
+        assert_eq!(vdp.registers[0x0F], 0x02);
+        assert_eq!(vdp.auto_increment, 2);
+    }
+
+    #[test]
+    fn register_write_after_command_stops_data_writes() {
+        let mut vdp = Vdp::new();
+        vdp.write_control(0x8F02, None);
+        command(&mut vdp, 0x4000, 0x0000); // VRAM write @ 0
+        vdp.write_control(0x8F02, None); // CD1-CD0 become 10: no target
+        let _ = vdp.write_data(0xABCD, None);
+        assert_eq!(&vdp.vram[0..2], &[0, 0]);
+    }
+
+    #[test]
+    fn cram_and_vsram_addresses_wrap() {
+        let mut vdp = Vdp::new();
+        vdp.write_control(0x8F02, None);
+        command(&mut vdp, 0xC080, 0x0000); // CRAM write @ 0x80 -> entry 0
+        let _ = vdp.write_data(0x0EEE, None);
+        assert_eq!(vdp.cram[0], 0x0EEE);
+
+        command(&mut vdp, 0x4002, 0x0010); // VSRAM write @ 2
+        let _ = vdp.write_data(0x0123, None);
+        command(&mut vdp, 0x4082, 0x0010); // VSRAM write @ 0x82 -> entry 1
+        let _ = vdp.write_data(0x0456, None);
+        assert_eq!(vdp.vsram[1], 0x0456);
+        command(&mut vdp, 0x4000, 0x0010);
+        let _ = vdp.write_data(0x0077, None);
+        command(&mut vdp, 0x0050, 0x0010); // VSRAM read @ 0x50: past the end -> entry 0
+        assert_eq!(vdp.read_data(), 0x0077);
+        command(&mut vdp, 0x0080, 0x0020); // CRAM read @ 0x80 -> entry 0
+        assert_eq!(vdp.read_data(), 0x0EEE);
+    }
+
+    #[test]
+    fn odd_vram_address_swaps_bytes_into_aligned_word() {
+        let mut vdp = Vdp::new();
+        vdp.write_control(0x8F02, None);
+        command(&mut vdp, 0x4001, 0x0000); // VRAM write @ 1
+        let _ = vdp.write_data(0x1234, None);
+        assert_eq!(&vdp.vram[0..3], &[0x34, 0x12, 0x00]);
+        command(&mut vdp, 0x7FFF, 0x0003); // VRAM write @ 0xFFFF -> word 0xFFFE
+        let _ = vdp.write_data(0xBEEF, None);
+        assert_eq!(&vdp.vram[0xFFFE..], &[0xEF, 0xBE]);
+        command(&mut vdp, 0x3FFF, 0x0003); // VRAM read @ 0xFFFF -> word 0xFFFE
+        assert_eq!(vdp.read_data(), 0xEFBE);
+        command(&mut vdp, 0x0000, 0x0030); // 8-bit VRAM read @ 0 -> byte 1
+        assert_eq!(vdp.read_data(), 0x0012);
+    }
+
+    #[test]
+    fn snapshot_mid_command_round_trips() {
+        let mut vdp = Vdp::new();
+        vdp.write_control(0x8F02, None);
+        command(&mut vdp, 0x4000, 0x0002); // VRAM write @ 0x8000
+        vdp.write_control(0x4010, None); // first word of the next command
+        let snap = vdp.snapshot();
+        assert!(matches!(snap.control_state, ControlState::PendingSecond(_)));
+        let mut restored = Vdp::new();
+        restored.restore(&snap);
+        assert_eq!(restored.command, vdp.command);
+        restored.write_control(0x0000, None); // second word: A15-A14 = 0
+        let _ = restored.write_data(0x5566, None);
+        assert_eq!(&restored.vram[0x10..0x12], &[0x55, 0x66]);
+    }
+
+    #[test]
+    fn pre_latch_snapshot_mid_command_restores() {
+        // Save states written before the latch stored the unapplied first
+        // word and no A15-A14 latch.
+        let vdp = Vdp::new();
+        let mut snap = vdp.snapshot();
+        snap.control_state = ControlState::PendingSecond(0x4020);
+        snap.address = 0x8000;
+        snap.control_code = 0;
+        snap.addr_latch = None;
+        snap.auto_increment = 2;
+        let mut restored = Vdp::new();
+        restored.restore(&snap);
+        assert!(restored.command.pending());
+        restored.write_control(0x0001, None); // VRAM write, A15-A14 = 01
+        let _ = restored.write_data(0x7788, None);
+        assert_eq!(&restored.vram[0x4020..0x4022], &[0x77, 0x88]);
     }
 }
