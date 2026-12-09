@@ -19,6 +19,7 @@ use crate::scheduler::Region;
 use crate::timing::MASTER_TICKS_PER_LINE_H40;
 pub use crate::vdp_command::AccessType;
 use crate::vdp_command::{self, CommandLatch, ControlWrite, DmaKind};
+use crate::vdp_interlace::{self, FieldState, InterlaceMode};
 
 /// Active display height in V28 mode (NTSC and PAL default).
 const ACTIVE_HEIGHT_V28: usize = 224;
@@ -137,6 +138,7 @@ pub struct VdpSnapshot {
     pub h_interrupt_counter: i16,
     pub h_interrupt_pending: bool,
     pub control_code: u8,
+    /// Current interlaced field is odd (status bit 4).
     pub odd_frame: bool,
     /// Latched V-interrupt-pending (VIP) flag — see [`Vdp::vint_pending`].
     pub vint_pending: bool,
@@ -173,6 +175,11 @@ pub struct VdpSnapshot {
     /// takes it from `address`.
     #[serde(default)]
     pub addr_latch: Option<u16>,
+    /// Interlace scan mode taken at the last frame boundary (see
+    /// [`Vdp::interlace_mode`]). `None` in save states written before it was
+    /// latched; restore then decodes it from register 0x0C.
+    #[serde(default)]
+    pub interlace: Option<InterlaceMode>,
 }
 
 /// Maximum sprites evaluated per frame (H40 mode).
@@ -269,16 +276,14 @@ pub struct Vdp {
     /// every frame (and from the registers on `restore`), NOT persistent state,
     /// so it is intentionally excluded from `VdpSnapshot`.
     frame_width: u16,
-    /// Whether interlace mode 2 (LSM=0b11, reg 0x0C bits 2:1) is latched for the
-    /// current frame, causing both fields to be woven into one framebuffer at
-    /// double vertical resolution.
+    /// Whether the framebuffer being rendered holds an interlace mode 2 frame
+    /// (both fields woven at double vertical resolution).
     ///
-    /// Like `frame_width`, this is captured once at the start of each frame
-    /// (scanline 0 of `render_scanline`) so a mid-frame reg 0x0C LSM write cannot
-    /// reshape the framebuffer mid-render; a mode change only takes effect at the
-    /// next frame boundary. It is a per-frame derived cache recomputed every frame
-    /// (and from the registers on `restore`), NOT persistent state, so it is
-    /// intentionally excluded from `VdpSnapshot` (preserving snapshot byte-exactness).
+    /// Like `frame_width`, this is captured at scanline 0 of `render_scanline`
+    /// (from `field`, which the frame boundary already set) and describes the
+    /// framebuffer contents. It is kept apart from `field` because the frame
+    /// boundary that takes the next frame's mode runs before the frontend
+    /// reads the finished frame. It is a derived cache, not serialized.
     frame_interlace_double: bool,
     /// V-blank flag.
     in_vblank: bool,
@@ -292,8 +297,9 @@ pub struct Vdp {
     h_interrupt_counter: i16,
     /// H-interrupt pending flag — set when counter expires and H-int is enabled.
     h_interrupt_pending: bool,
-    /// Odd frame toggle — flipped each frame for interlace/status register.
-    odd_frame: bool,
+    /// Interlace scan mode and current field, taken at each frame boundary
+    /// (see [`vdp_interlace`]).
+    field: FieldState,
     /// Latched V-interrupt-pending (VIP) flag.
     ///
     /// The VDP raises this at the start of V-blank when the V-interrupt is
@@ -392,7 +398,7 @@ impl Vdp {
             dma_fill_pending: false,
             h_interrupt_counter: 0,
             h_interrupt_pending: false,
-            odd_frame: false,
+            field: FieldState::new(),
             vint_pending: false,
             dma_busy_cpu_cycles: 0,
             sprite_overflow: false,
@@ -797,11 +803,9 @@ impl Vdp {
         if self.in_vblank {
             status |= 0x0008;
         }
-        // Bit 4: Odd frame flag. Hardware only reports the field flag while
-        // interlace is enabled; in non-interlaced modes this bit reads 0.
-        if self.interlace_enabled() && self.odd_frame {
-            status |= 0x0010;
-        }
+        // Bit 4: field flag (ODD). Set on odd fields of an interlaced frame,
+        // 0 in progressive scan; taken at the frame boundary like GPGX.
+        status |= self.field.status_bits();
         // Bit 2: H-blank
         if self.in_hblank {
             status |= 0x0004;
@@ -877,34 +881,28 @@ impl Vdp {
         // The 8-bit V counter cannot represent every line of a >256-line frame,
         // so hardware repeats a value range mid-frame. The wrap point differs by
         // region.
-        let v = if self.region.is_pal() {
-            // PAL (313 lines): counts 0x00-0xFF, 0x00-0x02, then jumps back to
-            // 0xCA-0xFF. That is 256 + 3 + 54 = 313 distinct lines.
+        // The internal V counter is 9 bits; its low byte repeats a range
+        // mid-frame because a frame has more than 256 lines. After the jump the
+        // counter runs 0x1E5-0x1FF (NTSC) or 0x1CA-0x1FF (PAL) with bit 8 set,
+        // which interlaced modes expose in bit 0.
+        let vc: u16 = if self.region.is_pal() {
+            // PAL (313 lines): 0x000-0x102, then 0x1CA-0x1FF. Line 0x103 maps
+            // to 0x1CA and line 0x138 (312) to 0x1FF.
             if self.scanline <= 0x102 {
-                self.scanline as u8
+                self.scanline
             } else {
-                // After line 0x102 the counter resumes at 0xCA: line 0x103 → 0xCA
-                // and line 0x138 (312) → 0xFF, i.e. subtract 0x39.
-                (self.scanline.wrapping_sub(0x39)) as u8
+                self.scanline.wrapping_add(0xC7) & 0x01FF
             }
         } else {
-            // NTSC (262 lines): 0x00-0xEA for lines 0-234, then jumps to 0xE5.
+            // NTSC (262 lines): 0x000-0x0EA for lines 0-234, then 0x1E5-0x1FF.
             if self.scanline <= 0xEA {
-                self.scanline as u8
+                self.scanline
             } else {
-                (self.scanline.wrapping_sub(6)) as u8
+                self.scanline.wrapping_add(0xFA) & 0x01FF
             }
         };
-
-        // Interlace V-counter behavior (Charles MacDonald, vdp.txt): in
-        // interlace mode 2 the external V counter is shifted left one bit with
-        // bit 0 replaced by the field flag, doubling the reported vertical
-        // count. Interlace mode 1 keeps the same resolution, so V is unchanged.
-        let v = if self.interlace_double() {
-            ((u16::from(v) << 1) | u16::from(self.odd_frame)) as u8
-        } else {
-            v
-        };
+        // Interlaced modes rebuild the external byte (GPGX `vdp_hvc_r`).
+        let v = self.field.external_v_counter(vc);
 
         // H counter: real intra-line beam position with the documented mid-line
         // jump, chosen by the current H40/H32 mode. Use `is_h40()` — the single
@@ -1317,7 +1315,19 @@ impl Vdp {
     pub const fn end_frame(&mut self) {
         self.scanline = 0;
         self.in_hblank = false;
-        self.odd_frame = !self.odd_frame;
+        self.field.start_frame(self.registers[0x0C]);
+    }
+
+    /// Interlace scan mode in force for the current frame.
+    #[must_use]
+    pub const fn interlace_mode(&self) -> InterlaceMode {
+        self.field.mode()
+    }
+
+    /// Whether the current interlaced field is odd (status bit 4).
+    #[must_use]
+    pub const fn odd_field(&self) -> bool {
+        self.field.odd()
     }
 
     // ---- Rendering ----
@@ -1336,33 +1346,6 @@ impl Vdp {
     #[must_use]
     const fn is_h40(&self) -> bool {
         (self.registers[0x0C] & (RS0 | RS1)) == (RS0 | RS1)
-    }
-
-    /// Interlace mode select (LSM1:LSM0) from mode register 4 (reg 0x0C bits
-    /// 2:1). Values: 0b00 = no interlace, 0b01 = interlace mode 1 (same res),
-    /// 0b10 = prohibited (treated as no interlace), 0b11 = interlace mode 2
-    /// (double vertical resolution).
-    #[inline]
-    #[must_use]
-    const fn lsm(&self) -> u8 {
-        (self.registers[0x0C] >> 1) & 0x03
-    }
-
-    /// Whether interlacing is active — LSM0 (reg 0x0C bit 1) set selects
-    /// interlace mode 1 or mode 2. The prohibited encoding 0b10 leaves LSM0
-    /// clear, so it correctly reads as non-interlaced.
-    #[inline]
-    #[must_use]
-    const fn interlace_enabled(&self) -> bool {
-        self.lsm() & 0x01 != 0
-    }
-
-    /// Whether interlace mode 2 (double vertical resolution) is active — only
-    /// LSM1:LSM0 == 0b11 (both reg 0x0C bits 2 and 1 set).
-    #[inline]
-    #[must_use]
-    const fn interlace_double(&self) -> bool {
-        self.lsm() == 0x03
     }
 
     /// Returns the horizontal screen width based on the current mode.
@@ -1555,14 +1538,9 @@ impl Vdp {
         im2: bool,
     ) -> u8 {
         // IM2 doubles the cell height: 16 rows / 64-byte tile stride vs 8 / 32.
-        let (last_row, tile_stride) = if im2 { (15u8, 64usize) } else { (7u8, 32usize) };
-        let actual_row = if vflip { last_row - row } else { row };
         let actual_col = if hflip { 7 - col } else { col };
-
-        // Each row = 4 bytes; tile stride is 32 (normal) or 64 (IM2) bytes.
-        let tile_addr = usize::from(tile_index) * tile_stride + usize::from(actual_row) * 4;
-        let byte_offset = usize::from(actual_col / 2);
-        let addr = (tile_addr + byte_offset) & (VRAM_SIZE - 1);
+        let row_addr = vdp_interlace::pattern_row_address(tile_index, row, vflip, im2);
+        let addr = row_addr | usize::from(actual_col / 2);
         let byte = self.vram[addr];
 
         if actual_col & 1 == 0 {
@@ -1640,7 +1618,7 @@ impl Vdp {
         // both fields into a double-height buffer.
         if line == 0 {
             self.frame_width = self.screen_width();
-            self.frame_interlace_double = self.interlace_double();
+            self.frame_interlace_double = self.field.mode().is_double();
         }
         // Interlace mode 2 weaves BOTH fields into one framebuffer every frame:
         // for a source scanline `line`, emit output rows out_y in {2*line, 2*line+1}
@@ -2060,11 +2038,9 @@ impl Vdp {
             let word2 = self.vram_read_word(entry_addr + 4);
             let word3 = self.vram_read_word(entry_addr + 6);
 
-            // In interlace mode 2 the sprite Y field is the un-doubled top (so it
-            // is offset by 0x100 = 256, not 128) and each vertical cell spans 16
-            // doubled lines. Otherwise the classic 8px-cell, -128 offset applies.
+            // Each vertical cell spans 8 lines, or 16 doubled lines in interlace
+            // mode 2; `sprite_row` applies the matching Y width and offset.
             let cell: u8 = if im2 { 16 } else { 8 };
-            let sprite_y = (word0 & 0x03FF).wrapping_sub(if im2 { 0x100 } else { 128 });
             let v_size = ((word1 >> 8) & 0x03) as u8 + 1; // 1-4 tiles
             let h_size = ((word1 >> 10) & 0x03) as u8 + 1;
             let link = (word1 & 0x7F) as u8;
@@ -2072,7 +2048,8 @@ impl Vdp {
             let sprite_height = u16::from(v_size) * u16::from(cell);
 
             // Check if this sprite intersects the current output row
-            if out_y >= sprite_y && out_y < sprite_y.wrapping_add(sprite_height) {
+            if let Some(row_in_sprite) = vdp_interlace::sprite_row(out_y, word0, sprite_height, im2)
+            {
                 // Per-line sprite COUNT limit reached: this is an overflow
                 // condition (like exceeding the dot budget) — latch it and stop.
                 if sprites_on_line >= max_per_line {
@@ -2144,7 +2121,8 @@ impl Vdp {
                 // IM2 masks the tile name to 10 bits (vs 11 normally).
                 let base_tile = word2 & if im2 { 0x03FF } else { 0x07FF };
 
-                let row_in_sprite = (out_y.wrapping_sub(sprite_y)) as u8;
+                // `sprite_row` bounds the row by the height (at most 64).
+                let row_in_sprite = row_in_sprite as u8;
                 let actual_row = if vflip {
                     v_size * cell - 1 - row_in_sprite
                 } else {
@@ -2255,7 +2233,7 @@ impl Vdp {
             h_interrupt_counter: self.h_interrupt_counter,
             h_interrupt_pending: self.h_interrupt_pending,
             control_code: self.command.code(),
-            odd_frame: self.odd_frame,
+            odd_frame: self.field.odd(),
             vint_pending: self.vint_pending,
             dma_busy_cpu_cycles: self.dma_busy_cpu_cycles,
             region: self.region,
@@ -2265,6 +2243,7 @@ impl Vdp {
             fifo_len: self.fifo_len,
             fifo_drain_counter: self.fifo_drain_counter,
             addr_latch: Some(self.command.addr_latch()),
+            interlace: Some(self.field.mode()),
         }
     }
 
@@ -2297,7 +2276,10 @@ impl Vdp {
         self.dma_fill_pending = snap.dma_fill_pending;
         self.h_interrupt_counter = snap.h_interrupt_counter;
         self.h_interrupt_pending = snap.h_interrupt_pending;
-        self.odd_frame = snap.odd_frame;
+        let interlace = snap
+            .interlace
+            .unwrap_or_else(|| InterlaceMode::from_mode_register(snap.registers[0x0C]));
+        self.field = FieldState::from_parts(interlace, snap.odd_frame);
         self.vint_pending = snap.vint_pending;
         self.dma_busy_cpu_cycles = snap.dma_busy_cpu_cycles;
         self.region = snap.region;
@@ -2307,11 +2289,11 @@ impl Vdp {
         self.fifo_len = snap.fifo_len;
         self.fifo_drain_counter = snap.fifo_drain_counter;
         // frame_width and frame_interlace_double are derived per-frame caches
-        // (not serialized). Recompute them from the restored registers so the
+        // (not serialized). Recompute them from the restored state so the
         // returned framebuffer dimensions are coherent even before the next frame
         // renders.
         self.frame_width = self.screen_width();
-        self.frame_interlace_double = self.interlace_double();
+        self.frame_interlace_double = self.field.mode().is_double();
     }
 }
 
@@ -3178,15 +3160,156 @@ mod tests {
     fn status_register_odd_frame_toggles() {
         let mut vdp = Vdp::new();
         // The field flag (status bit 4) is only reported while interlace is
-        // enabled, so select interlace mode 1 (reg 0x0C LSM0 = bit 1).
+        // enabled, and the mode is taken at the frame boundary: select
+        // interlace mode 1 (reg 0x0C LSM0 = bit 1) and start a frame.
         vdp.registers[0x0C] |= 0x02;
+        assert_eq!(
+            vdp.read_status() & 0x0010,
+            0,
+            "mode not taken until the frame boundary"
+        );
+        vdp.end_frame();
         let status1 = vdp.read_status();
+        assert_eq!(status1 & 0x0010, 0, "first interlaced field is even");
         vdp.end_frame();
         let status2 = vdp.read_status();
         assert_ne!(
             status1 & 0x0010,
             status2 & 0x0010,
             "odd frame bit should toggle"
+        );
+        assert!(vdp.odd_field());
+    }
+
+    #[test]
+    fn interlace_mode_latched_at_frame_boundary() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x0C] = 0x81 | 0x06;
+        vdp.end_frame();
+        vdp.end_frame();
+        assert_eq!(vdp.interlace_mode(), InterlaceMode::Double);
+        assert_ne!(vdp.read_status() & 0x0010, 0);
+        // A mid-frame switch to progressive scan does not change the field flag
+        // or the V counter shape until the next frame.
+        vdp.registers[0x0C] = 0x81;
+        vdp.scanline = 1;
+        assert_ne!(vdp.read_status() & 0x0010, 0);
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x02);
+        vdp.end_frame();
+        assert_eq!(vdp.interlace_mode(), InterlaceMode::Off);
+        assert_eq!(vdp.read_status() & 0x0010, 0);
+        vdp.scanline = 1;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x01);
+    }
+
+    #[test]
+    fn progressive_scan_never_reports_odd_field() {
+        let mut vdp = Vdp::new();
+        for _ in 0..4 {
+            vdp.end_frame();
+            assert_eq!(vdp.read_status() & 0x0010, 0);
+            assert!(!vdp.odd_field());
+        }
+    }
+
+    #[test]
+    fn hv_counter_interlace_mode1_shows_bit8_in_bit0() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x0C] = 0x02;
+        vdp.end_frame();
+        // NTSC line 0x0EB is counter 0x1E5 (bit 8 set): bit 0 reads 1.
+        vdp.scanline = 0xEB;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0xE5);
+        vdp.scanline = 0xEC;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0xE7);
+        // Active display (bit 8 clear): bit 0 reads 0.
+        vdp.scanline = 0x21;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x20);
+    }
+
+    #[test]
+    fn hv_counter_interlace_mode2_rotates_v() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x0C] = 0x06;
+        vdp.end_frame();
+        vdp.end_frame();
+        assert!(vdp.odd_field(), "field parity must not reach the counter");
+        vdp.scanline = 0x10;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x20);
+        vdp.scanline = 0x80;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x01);
+        vdp.scanline = 0xEB;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0xCB);
+    }
+
+    #[test]
+    fn hv_counter_pal_interlace_mode1() {
+        let mut vdp = Vdp::new();
+        vdp.set_region(Region::Pal);
+        vdp.registers[0x0C] = 0x02;
+        vdp.end_frame();
+        // PAL lines 0x100-0x102 are counter 0x100-0x102 (bit 8 set).
+        vdp.scanline = 0x102;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0x03);
+        // Line 0x103 jumps to 0x1CA.
+        vdp.scanline = 0x103;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0xCB);
+        vdp.scanline = 0x138;
+        assert_eq!(vdp.read_hv_counter(0) >> 8, 0xFF);
+    }
+
+    #[test]
+    fn snapshot_round_trips_field_state() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x0C] = 0x06;
+        vdp.end_frame();
+        vdp.end_frame();
+        // Change the register mid-frame: the latched mode must survive restore.
+        vdp.registers[0x0C] = 0x00;
+        let snap = vdp.snapshot();
+        let mut other = Vdp::new();
+        other.restore(&snap);
+        assert_eq!(other.interlace_mode(), InterlaceMode::Double);
+        assert!(other.odd_field());
+        assert_eq!(other.framebuffer_height(), other.active_height() * 2);
+
+        // A save state from before the mode was latched decodes register 0x0C.
+        let mut old = snap;
+        old.interlace = None;
+        old.registers[0x0C] = 0x02;
+        other.restore(&old);
+        assert_eq!(other.interlace_mode(), InterlaceMode::Normal);
+        old.registers[0x0C] = 0x00;
+        other.restore(&old);
+        assert!(!other.odd_field(), "odd field dropped outside interlace");
+    }
+
+    #[test]
+    fn sprite_straddling_top_edge_draws_lower_rows() {
+        let mut vdp = Vdp::new();
+        vdp.registers[1] = 0x44; // display on, Mode 5
+        vdp.registers[0x0C] = 0x81; // H40
+        vdp.registers[5] = 0x70; // SAT at 0xE000
+        vdp.cram[1] = 0x000E; // red
+        // Pattern 1: row r filled with colour 1 only on rows >= 4.
+        for row in 4..8 {
+            for b in 0..4 {
+                vdp.vram[32 + row * 4 + b] = 0x11;
+            }
+        }
+        // Sprite 0: Y = 0x80 - 4 (rows 4-7 on lines 0-3), 1x1, pattern 1, X = 0x80.
+        let sat = 0xE000;
+        let words = [0x007C_u16, 0x0000, 0x0001, 0x0080];
+        for (i, w) in words.iter().enumerate() {
+            vdp.vram[sat + i * 2] = (w >> 8) as u8;
+            vdp.vram[sat + i * 2 + 1] = *w as u8;
+        }
+        vdp.render_scanline(0);
+        let fb = vdp.framebuffer();
+        assert_eq!(
+            &fb[0..4],
+            &Vdp::color_to_rgba(0x000E),
+            "row 4 of the sprite is on line 0"
         );
     }
 

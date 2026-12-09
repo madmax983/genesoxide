@@ -33,6 +33,7 @@ use crate::eeprom::Eeprom;
 use crate::rom::SramLayout;
 use crate::scheduler::Region;
 use crate::vdp::{AccessType, ControlState, VdpSnapshot};
+use crate::vdp_interlace::InterlaceMode;
 
 /// NTSC frames per second, used to convert history seconds to a frame budget.
 const FRAMES_PER_SECOND: u64 = 60;
@@ -139,6 +140,7 @@ pub struct VdpMeta {
     pub fifo_len: u8,
     pub fifo_drain_counter: u16,
     pub addr_latch: Option<u16>,
+    pub interlace: Option<InterlaceMode>,
 }
 
 impl VdpMeta {
@@ -170,6 +172,7 @@ impl VdpMeta {
             fifo_len: v.fifo_len,
             fifo_drain_counter: v.fifo_drain_counter,
             addr_latch: v.addr_latch,
+            interlace: v.interlace,
         }
     }
 
@@ -200,6 +203,7 @@ impl VdpMeta {
         v.fifo_len = self.fifo_len;
         v.fifo_drain_counter = self.fifo_drain_counter;
         v.addr_latch = self.addr_latch;
+        v.interlace = self.interlace;
     }
 
     const fn estimated_bytes(&self) -> usize {
