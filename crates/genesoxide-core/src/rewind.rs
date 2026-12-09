@@ -138,6 +138,7 @@ pub struct VdpMeta {
     pub prev_line_sprite_overflow: bool,
     pub fifo_len: u8,
     pub fifo_drain_counter: u16,
+    pub addr_latch: Option<u16>,
 }
 
 impl VdpMeta {
@@ -168,6 +169,7 @@ impl VdpMeta {
             prev_line_sprite_overflow: v.prev_line_sprite_overflow,
             fifo_len: v.fifo_len,
             fifo_drain_counter: v.fifo_drain_counter,
+            addr_latch: v.addr_latch,
         }
     }
 
@@ -197,6 +199,7 @@ impl VdpMeta {
         v.prev_line_sprite_overflow = self.prev_line_sprite_overflow;
         v.fifo_len = self.fifo_len;
         v.fifo_drain_counter = self.fifo_drain_counter;
+        v.addr_latch = self.addr_latch;
     }
 
     const fn estimated_bytes(&self) -> usize {

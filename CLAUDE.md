@@ -54,8 +54,13 @@ audio is generated, not silent.
   and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
   `verus/z80_arbiter.rs` (Z80 bus arbitration), `verus/open_bus.rs` (open-bus reads),
   `verus/bus.rs` (68000 memory map: exact disjoint regions, A24-A31 ignored, work-RAM
-  mirroring; Z80-space decode `z80_window_target` and the bank shift register) and `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
-  effective-address categories). The VDP command parser spec is still aspirational.
+  mirroring; Z80-space decode `z80_window_target` and the bank shift register), `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
+  effective-address categories) and `verus/vdp_command.rs` (VDP control-port command latch:
+  invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
+  save-state replay).
+- VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
+  CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
+  clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
   decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
@@ -65,7 +70,7 @@ audio is generated, not silent.
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus` and `cpu::decode` have property tests of
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode` and `vdp_command` have property tests of
   their invariants. Proptests on CPU instruction semantics are still aspirational.
 
 ## Key Constants
