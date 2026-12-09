@@ -141,6 +141,8 @@ pub struct VdpMeta {
     pub fifo_drain_counter: u16,
     pub addr_latch: Option<u16>,
     pub interlace: Option<InterlaceMode>,
+    pub fifo_words: [u16; 4],
+    pub fifo_index: u8,
 }
 
 impl VdpMeta {
@@ -173,6 +175,8 @@ impl VdpMeta {
             fifo_drain_counter: v.fifo_drain_counter,
             addr_latch: v.addr_latch,
             interlace: v.interlace,
+            fifo_words: v.fifo_words,
+            fifo_index: v.fifo_index,
         }
     }
 
@@ -204,6 +208,8 @@ impl VdpMeta {
         v.fifo_drain_counter = self.fifo_drain_counter;
         v.addr_latch = self.addr_latch;
         v.interlace = self.interlace;
+        v.fifo_words = self.fifo_words;
+        v.fifo_index = self.fifo_index;
     }
 
     const fn estimated_bytes(&self) -> usize {
@@ -1016,6 +1022,8 @@ mod tests {
         target.vdp.prev_line_sprite_overflow = true;
         target.vdp.fifo_len = 3;
         target.vdp.fifo_drain_counter = 77;
+        target.vdp.fifo_words = [0x1111, 0x2222, 0x3333, 0x4444];
+        target.vdp.fifo_index = 2;
         target.region = Region::Pal;
         target.overseas = false;
         target.region_override = Some(Region::Pal);
@@ -1059,6 +1067,8 @@ mod tests {
         );
         assert_eq!(recon.vdp.fifo_len, target.vdp.fifo_len);
         assert_eq!(recon.vdp.fifo_drain_counter, target.vdp.fifo_drain_counter);
+        assert_eq!(recon.vdp.fifo_words, target.vdp.fifo_words);
+        assert_eq!(recon.vdp.fifo_index, target.vdp.fifo_index);
         assert_eq!(recon.region, target.region);
         assert_eq!(recon.overseas, target.overseas);
         assert_eq!(recon.region_override, target.region_override);

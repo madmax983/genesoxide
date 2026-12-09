@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod timing;
 pub mod vdp;
 pub mod vdp_command;
+pub mod vdp_dma;
 pub mod vdp_interlace;
 pub mod ym2612;
 pub mod z80;

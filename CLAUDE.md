@@ -57,8 +57,9 @@ audio is generated, not silent.
   mirroring; Z80-space decode `z80_window_target` and the bank shift register), `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
   effective-address categories), `verus/vdp_command.rs` (VDP control-port command latch:
   invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
-  save-state replay) and `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
-  mode 2 pattern/sprite geometry).
+  save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
+  mode 2 pattern/sprite geometry) and `verus/vdp_dma.rs` (DMA length, 128 KB source window,
+  end-of-DMA source registers, fill/copy `addr ^ 1`).
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -66,6 +67,9 @@ audio is generated, not silent.
   (`Vdp::end_frame`), as in GPGX; status bit 4, the HV counter and rendering read that latched
   state. Mode 2 output weaves both fields into one 448/480-line buffer. See
   `docs/adr/0006-interlace-field-state.md`.
+- DMA engine (`vdp_dma.rs`) and per-frame active height (`Vdp::frame_height`, latched at
+  line 0) follow GPGX; audio filter rates come from the region's master clock
+  (`AudioOutputConfig::spec_for_region`). See `docs/adr/0007-dma-engine-and-frame-height.md`.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
   decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
@@ -75,7 +79,7 @@ audio is generated, not silent.
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `vdp_command` and `vdp_interlace` have property tests of
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `vdp_command`, `vdp_interlace` and `vdp_dma` have property tests of
   their invariants. Proptests on CPU instruction semantics are still aspirational.
 
 ## Key Constants
