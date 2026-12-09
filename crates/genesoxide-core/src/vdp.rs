@@ -19,6 +19,7 @@ use crate::scheduler::Region;
 use crate::timing::MASTER_TICKS_PER_LINE_H40;
 pub use crate::vdp_command::AccessType;
 use crate::vdp_command::{self, CommandLatch, ControlWrite, DmaKind};
+use crate::vdp_dma;
 use crate::vdp_interlace::{self, FieldState, InterlaceMode};
 
 /// Active display height in V28 mode (NTSC and PAL default).
@@ -180,6 +181,13 @@ pub struct VdpSnapshot {
     /// latched; restore then decodes it from register 0x0C.
     #[serde(default)]
     pub interlace: Option<InterlaceMode>,
+    /// The last four words written to the VDP bus, the FIFO's data (see
+    /// [`Vdp::fifo_words`]). Zero in save states written before it existed.
+    #[serde(default)]
+    pub fifo_words: [u16; 4],
+    /// Slot of `fifo_words` the next bus write fills (0..=3).
+    #[serde(default)]
+    pub fifo_index: u8,
 }
 
 /// Maximum sprites evaluated per frame (H40 mode).
@@ -276,6 +284,18 @@ pub struct Vdp {
     /// every frame (and from the registers on `restore`), NOT persistent state,
     /// so it is intentionally excluded from `VdpSnapshot`.
     frame_width: u16,
+    /// Active display height (224 V28 / 240 PAL V30) latched for the current
+    /// frame (REG-2).
+    ///
+    /// Genesis Plus GX applies a V28/V30 change (reg 0x01 bit 3) only at the
+    /// next frame boundary (`bitmap.viewport.changed |= 2`, taken in
+    /// `system_frame_gen`). This is captured at the start of line 0 in
+    /// [`Vdp::begin_scanline`], before that line's CPU time, and every user of
+    /// the frame's shape reads it: the framebuffer height, the render loop, the
+    /// H-interrupt counter's VBlank reload window, the window plane's bottom
+    /// edge, and the core's VBlank entry line. Like `frame_width` it is a
+    /// per-frame derived cache, recomputed on `restore` and not serialized.
+    frame_height: u16,
     /// Whether the framebuffer being rendered holds an interlace mode 2 frame
     /// (both fields woven at double vertical resolution).
     ///
@@ -345,6 +365,13 @@ pub struct Vdp {
     /// [`Vdp::write_data`]), a deliberate documented approximation that keeps
     /// memory contents and read-back deterministic.
     fifo_len: u8,
+    /// The last four words written to the VDP bus (data port and 68000 DMA),
+    /// as the write FIFO's four entries hold them. GPGX keeps the same ring
+    /// (`fifo[]`, `fifo_idx`): a VRAM fill takes its byte from the newest entry
+    /// and a CRAM/VSRAM fill takes the oldest one. Serialized.
+    fifo_words: [u16; 4],
+    /// Slot of `fifo_words` the next bus write fills; the oldest entry.
+    fifo_index: u8,
     /// CPU cycles remaining until the next FIFO slot drains one queued entry.
     fifo_drain_counter: u16,
     /// Extra CPU cycles the 68000 owes because a data-port write found the FIFO
@@ -391,6 +418,7 @@ impl Vdp {
             region: Region::Ntsc,
             framebuffer: Box::new([0; FRAME_RGBA_BYTES_MAX]),
             frame_width: FRAME_WIDTH as u16,
+            frame_height: ACTIVE_HEIGHT_V28 as u16,
             frame_interlace_double: false,
             in_vblank: false,
             in_hblank: false,
@@ -405,6 +433,8 @@ impl Vdp {
             sprite_collision: false,
             prev_line_sprite_overflow: false,
             fifo_len: 0,
+            fifo_words: [0; 4],
+            fifo_index: 0,
             fifo_drain_counter: 0,
             pending_write_stall: 0,
             line_events: Vec::new(),
@@ -414,16 +444,17 @@ impl Vdp {
     }
 
     /// Returns the length in bytes of the active framebuffer for the current
-    /// frame: `frame_width * active_height() * 4`. The width is the latched
-    /// native display width (320 in H40, 256 in H32); the height is 224 in V28
-    /// or 240 in PAL V30. Both dimensions are packed at the latched width stride.
+    /// frame: `frame_width * framebuffer_height() * 4`. The width is the latched
+    /// native display width (320 in H40, 256 in H32); the height is the latched
+    /// 224 (V28) or 240 (PAL V30), doubled in interlace mode 2. Both dimensions
+    /// are packed at the latched width stride.
     #[must_use]
     const fn framebuffer_len(&self) -> usize {
         self.frame_width as usize * self.framebuffer_height() * 4
     }
 
     /// Physical output height of the current frame's framebuffer, in pixels.
-    /// Equals [`Vdp::active_height`] normally, doubled when interlace mode 2
+    /// Equals [`Vdp::frame_height`] normally, doubled when interlace mode 2
     /// (LSM=0b11, reg 0x0C bits 2:1) is latched for this frame (both fields
     /// woven into one buffer). Mirrors the per-frame non-serialized `frame_width`
     /// cache: latched at frame start so it is stable for the whole frame.
@@ -431,16 +462,16 @@ impl Vdp {
     #[must_use]
     pub const fn framebuffer_height(&self) -> usize {
         if self.frame_interlace_double {
-            self.active_height() * 2
+            self.frame_height as usize * 2
         } else {
-            self.active_height()
+            self.frame_height as usize
         }
     }
 
     /// Returns a reference to the active RGBA framebuffer for the current frame.
     ///
     /// The slice covers exactly the current active display area
-    /// (`frame_width × active_height()`): 320×224 in H40/V28, 256×224 in H32/V28,
+    /// (`frame_width × frame_height()`): 320×224 in H40/V28, 256×224 in H32/V28,
     /// or 320×240 in H40/PAL-V30. It is packed with a row stride equal to the
     /// latched active width (not the physical 320-wide allocation), and the
     /// backing buffer is always allocated at the 320×240 maximum, so only the
@@ -479,9 +510,13 @@ impl Vdp {
         self.region = region;
     }
 
-    /// Active display height in scanlines, derived purely from the region and
-    /// reg 0x01 bit 3 (M2 / V30 select): 240 lines in PAL V30 mode, otherwise
-    /// 224 (V28). V30 is only valid on PAL hardware; on NTSC the bit is ignored.
+    /// Active display height in scanlines selected by the registers right now,
+    /// derived purely from the region and reg 0x01 bit 3 (M2 / V30 select): 240
+    /// lines in PAL V30 mode, otherwise 224 (V28). V30 is only valid on PAL
+    /// hardware; on NTSC the bit is ignored.
+    ///
+    /// A change takes effect at the next frame boundary: the frame in progress
+    /// uses [`Vdp::frame_height`].
     #[must_use]
     pub const fn active_height(&self) -> usize {
         if self.is_pal() && (self.registers[0x01] & 0x08 != 0) {
@@ -489,6 +524,16 @@ impl Vdp {
         } else {
             ACTIVE_HEIGHT_V28
         }
+    }
+
+    /// Active display height latched for the frame in progress (224 or 240).
+    ///
+    /// Taken from [`Vdp::active_height`] at the start of line 0, so a V28/V30
+    /// switch written mid-frame changes neither the VBlank line nor the
+    /// framebuffer height until the next frame, as in Genesis Plus GX.
+    #[must_use]
+    pub const fn frame_height(&self) -> u16 {
+        self.frame_height
     }
 
     /// Returns the current scanline.
@@ -568,6 +613,8 @@ impl Vdp {
     /// command address, decoded as GPGX does (see [`crate::vdp_command`]).
     /// Used by the data port and by 68K-to-VDP DMA.
     const fn bus_write(&mut self, value: u16) {
+        self.fifo_words[self.fifo_index as usize] = value;
+        self.fifo_index = (self.fifo_index + 1) & 3;
         let addr = self.command.address();
         match self.command.access() {
             Some(AccessType::VramWrite) => {
@@ -604,11 +651,14 @@ impl Vdp {
         // A data-port access ends any half-written command.
         self.command.clear_pending();
 
-        // Check if this data write triggers a VRAM fill DMA. A fill is charged
-        // via the DMA-busy cycle budget, not the FIFO, so no FIFO entry here.
+        // Check if this data write triggers a DMA fill. As in GPGX the word is
+        // first written normally, then the fill runs. The fill is charged via
+        // the DMA-busy cycle budget, not the FIFO timing, so no stall here.
         if self.dma_fill_pending {
             self.dma_fill_pending = false;
-            self.execute_dma_fill(value);
+            self.bus_write(value);
+            self.command.advance(self.auto_increment);
+            self.execute_dma_fill();
             return 0;
         }
 
@@ -886,9 +936,16 @@ impl Vdp {
         // counter runs 0x1E5-0x1FF (NTSC) or 0x1CA-0x1FF (PAL) with bit 8 set,
         // which interlaced modes expose in bit 0.
         let vc: u16 = if self.region.is_pal() {
-            // PAL (313 lines): 0x000-0x102, then 0x1CA-0x1FF. Line 0x103 maps
-            // to 0x1CA and line 0x138 (312) to 0x1FF.
-            if self.scanline <= 0x102 {
+            // PAL (313 lines) V28: 0x000-0x102, then 0x1CA-0x1FF. Line 0x103
+            // maps to 0x1CA and line 0x138 (312) to 0x1FF. In V30 the counter
+            // runs to 0x10A first, then 0x1D2-0x1FF (GPGX `vc_table`, which
+            // follows register 0x01 at once rather than at the frame boundary).
+            let vc_max = if self.registers[0x01] & 0x08 != 0 {
+                0x10A
+            } else {
+                0x102
+            };
+            if self.scanline <= vc_max {
                 self.scanline
             } else {
                 self.scanline.wrapping_add(0xC7) & 0x01FF
@@ -1144,19 +1201,19 @@ impl Vdp {
 
     /// Executes a pending 68K-to-VRAM/CRAM/VSRAM DMA transfer.
     ///
-    /// `read_word` is a callback that reads a 16-bit word from the 68K address space.
-    /// The DMA source address is assembled from registers 0x15-0x17 and shifted left
-    /// by 1 to form a byte address. Length comes from registers 0x13-0x14 (in words).
+    /// `read_word` is a callback that reads a 16-bit word from the 68K address
+    /// space. As in Genesis Plus GX (see [`crate::vdp_dma`]): the length in
+    /// words comes from registers 0x13/0x14 with 0 meaning 0x10000; the source
+    /// is the byte address built from registers 0x15-0x17 and advances inside
+    /// the 128 KB window register 0x17 selects; afterwards registers 0x15/0x16
+    /// hold the start plus the length register value and 0x13/0x14 are 0.
     pub fn run_dma(&mut self, read_word: &mut dyn FnMut(u32) -> u16) {
         if !self.dma_pending {
             return;
         }
         self.dma_pending = false;
 
-        let length = u32::from(self.registers[0x13]) | (u32::from(self.registers[0x14]) << 8);
-        if length == 0 {
-            return;
-        }
+        let length = vdp_dma::length(self.registers[0x13], self.registers[0x14]);
 
         // Hold the bus (assert DMA-busy and stall the 68000) for the transfer's
         // cycle cost. The data is moved in one shot below, but the busy window
@@ -1164,101 +1221,113 @@ impl Vdp {
         // polls DMA-busy, or spreads a transfer across V-blank stays in sync.
         self.dma_busy_cpu_cycles = self.dma_cost_cycles(length, false);
 
-        let src_base = u32::from(self.registers[0x15])
-            | (u32::from(self.registers[0x16]) << 8)
-            | (u32::from(self.registers[0x17] & 0x7F) << 16);
-        // Source is a word address; shift left by 1 for byte address
-        let mut src_addr = src_base << 1;
-
+        let window = self.registers[0x17];
+        let mut source = vdp_dma::source_68k(self.registers[0x15], self.registers[0x16], window);
         for _ in 0..length {
-            let word = read_word(src_addr);
+            let word = read_word(source);
             self.bus_write(word);
             self.command.advance(self.auto_increment);
-            src_addr = src_addr.wrapping_add(2);
+            source = vdp_dma::next_source_68k(source, window);
         }
 
-        // Update DMA source registers to reflect final position
-        let final_src = src_addr >> 1;
-        self.registers[0x15] = final_src as u8;
-        self.registers[0x16] = (final_src >> 8) as u8;
-        self.registers[0x17] = (self.registers[0x17] & 0x80) | ((final_src >> 16) as u8 & 0x7F);
-        // Zero the length registers
+        self.finish_dma();
+    }
+
+    /// Leaves the DMA registers as the hardware does at the end of any DMA
+    /// (GPGX `vdp_dma_update`): 0x15/0x16 advanced by the length register
+    /// value, 0x17 untouched, and the length registers 0x13/0x14 at 0.
+    const fn finish_dma(&mut self) {
+        let (src_lo, src_hi) = vdp_dma::source_regs_after(
+            self.registers[0x15],
+            self.registers[0x16],
+            self.registers[0x13],
+            self.registers[0x14],
+        );
+        self.registers[0x15] = src_lo;
+        self.registers[0x16] = src_hi;
         self.registers[0x13] = 0;
         self.registers[0x14] = 0;
     }
 
-    /// Executes a VRAM fill DMA. The fill value's HIGH byte is written to
-    /// successive VRAM addresses.
-    fn execute_dma_fill(&mut self, value: u16) {
-        let length = u32::from(self.registers[0x13]) | (u32::from(self.registers[0x14]) << 8);
-        let fill_byte = (value >> 8) as u8;
+    /// Executes a DMA fill, after the data-port write that started it has
+    /// been written normally (GPGX `vdp_dma_fill`).
+    ///
+    /// The fill then runs for the length in registers 0x13/0x14 (0 means
+    /// 0x10000), advancing the command address by the auto-increment each
+    /// step, with the target chosen by CD3-CD0:
+    ///
+    /// - VRAM: writes the high byte of the newest FIFO entry (the word just
+    ///   written) to the other byte of each address (`addr ^ 1`);
+    /// - CRAM / VSRAM: writes the *oldest* FIFO entry, a hardware quirk: the
+    ///   word written three bus writes before the one that started the fill;
+    /// - anything else writes nothing, but the address still advances.
+    ///
+    /// The source registers advance by the length as for any DMA.
+    fn execute_dma_fill(&mut self) {
+        let length = vdp_dma::length(self.registers[0x13], self.registers[0x14]);
 
         // Hold the bus for the fill's duration (see `run_dma`).
-        self.dma_busy_cpu_cycles = self.dma_cost_cycles(length.max(1), false);
+        self.dma_busy_cpu_cycles = self.dma_cost_cycles(length, false);
 
-        // First, write the full word to the current VRAM word (A0 swaps the
-        // bytes, as a data-port write).
-        let addr = self.command.address();
-        let index = vdp_command::vram_word_addr(addr);
-        let [hi, lo] = vdp_command::vram_write_data(addr, value).to_be_bytes();
-        self.vram[index] = hi;
-        self.vram[index + 1] = lo;
-        self.command.advance(self.auto_increment);
-
-        // Then fill remaining length-1 locations with the high byte
-        for _ in 1..length {
-            self.vram[usize::from(self.command.address())] = fill_byte;
+        let newest = self.fifo_words[usize::from((self.fifo_index + 3) & 3)];
+        let oldest = self.fifo_words[usize::from(self.fifo_index)];
+        let target = self.command.code() & 0x0F;
+        for _ in 0..length {
+            let addr = self.command.address();
+            match target {
+                0x01 => self.vram[vdp_dma::vram_byte(addr)] = (newest >> 8) as u8,
+                0x03 => self.cram[vdp_command::cram_index(addr)] = oldest & 0x0EEE,
+                0x05 => {
+                    if let Some(index) = vdp_command::vsram_write_index(addr) {
+                        self.vsram[index] = oldest & 0x07FF;
+                    }
+                }
+                _ => {}
+            }
             self.command.advance(self.auto_increment);
         }
 
-        self.registers[0x13] = 0;
-        self.registers[0x14] = 0;
+        self.finish_dma();
     }
 
     /// Executes a VRAM→VRAM copy DMA (reg 0x17 bits 7-6 = `0b11`).
     ///
     /// Triggered directly by the second control-port word; unlike a fill it
-    /// does not wait for a data-port write. Per Charles MacDonald's VDP notes
-    /// and Genesis Plus GX:
+    /// does not wait for a data-port write. As in Genesis Plus GX
+    /// (`vdp_dma_copy`, see [`crate::vdp_dma`]):
     ///
     /// - The source is a VRAM *byte* address in regs 0x15/0x16 (not shifted,
     ///   reg 0x17's low bits are ignored) and advances by one per byte.
     /// - The destination is the command address and advances by the
     ///   auto-increment (reg 0x0F) per byte. Both wrap within 64 KB.
+    /// - Each step copies byte `source ^ 1` to byte `addr ^ 1`: the other byte
+    ///   of each word, as fills do.
     /// - Length (regs 0x13/0x14) counts bytes; 0 means 0x10000.
     /// - The copy is byte-serial, so overlapping forward copies replicate data.
-    /// - Only a VRAM code (CD4 set, CD3-CD1 clear) copies; with any other code
-    ///   nothing is written but the destination address still advances.
+    /// - Only a code with CD4 set copies (CD3-CD0 are ignored); with any other
+    ///   code nothing is written but the destination address still advances.
     ///
     /// Afterwards the source registers hold the final source address and the
     /// length registers are zero. DMA-busy is held at the copy rate (half the
     /// fill rate, as each byte is a read plus a write).
     fn execute_dma_copy(&mut self) {
-        let raw_length = u32::from(self.registers[0x13]) | (u32::from(self.registers[0x14]) << 8);
-        let length = if raw_length == 0 {
-            0x1_0000
-        } else {
-            raw_length
-        };
+        let length = vdp_dma::length(self.registers[0x13], self.registers[0x14]);
 
         self.dma_busy_cpu_cycles = self.dma_cost_cycles(length, true);
 
         let mut source = u16::from(self.registers[0x15]) | (u16::from(self.registers[0x16]) << 8);
-        let vram_target = self.command.code() & 0x1E == 0x10;
+        let copies = self.command.code() & 0x10 != 0;
 
         for _ in 0..length {
-            if vram_target {
-                self.vram[usize::from(self.command.address())] = self.vram[usize::from(source)];
+            if copies {
+                self.vram[vdp_dma::vram_byte(self.command.address())] =
+                    self.vram[vdp_dma::vram_byte(source)];
             }
             source = source.wrapping_add(1);
             self.command.advance(self.auto_increment);
         }
 
-        let [src_hi, src_lo] = source.to_be_bytes();
-        self.registers[0x15] = src_lo;
-        self.registers[0x16] = src_hi;
-        self.registers[0x13] = 0;
-        self.registers[0x14] = 0;
+        self.finish_dma();
     }
 
     // ---- Scanline timing ----
@@ -1268,6 +1337,10 @@ impl Vdp {
     pub fn begin_scanline(&mut self, line: u16) {
         self.scanline = line;
         self.in_hblank = true;
+        if line == 0 {
+            // REG-2: the frame's active height is fixed before line 0 runs.
+            self.frame_height = self.active_height() as u16;
+        }
 
         // Reset the mid-line raster recording for this line. `Vec::clear`
         // retains capacity, so an active line that records events does not
@@ -1279,7 +1352,7 @@ impl Vdp {
         // lazily-captured baseline sees untouched start-of-line state.
         self.line_events.clear();
         self.line_baseline = None;
-        self.recording_line = (line as usize) < self.active_height() && self.display_enabled();
+        self.recording_line = line < self.frame_height && self.display_enabled();
 
         // H-interrupt counter (reg 0x0A) behaviour, per the Genesis Software
         // Manual / Charles MacDonald VDP notes: the counter is reloaded from
@@ -1288,15 +1361,14 @@ impl Vdp {
         // zero it reloads and, if H-interrupts are enabled (reg 0 bit 4),
         // latches an H-interrupt.
         //
-        // The active/blanking boundary is region-aware via `active_height()`
+        // The active/blanking boundary is the frame's latched `frame_height`
         // (224 in NTSC/V28, 240 in PAL V30, from PR #12's region model), so the
-        // VBlank reload window is `line >= active_height()` — the correct region's
+        // VBlank reload window is `line >= frame_height` — the correct region's
         // vertical blanking. Reloading throughout VBlank (not only at line 0) is
         // what makes the first HINT of the next frame land on the correct line:
         // the counter always re-arms to its programmed period before active
         // display resumes.
-        let active_height = self.active_height() as u16;
-        if line == 0 || line >= active_height {
+        if line == 0 || line >= self.frame_height {
             self.h_interrupt_counter = i16::from(self.registers[0x0A]);
         } else {
             // Active scanlines (1..active_height): decrement counter.
@@ -1433,7 +1505,7 @@ impl Vdp {
         let lines = cells * 8;
         if reg & 0x80 != 0 {
             // Window below the split line
-            (lines, self.active_height() as u16)
+            (lines, self.frame_height)
         } else {
             // Window above the split line
             (0, lines)
@@ -1646,7 +1718,7 @@ impl Vdp {
     fn render_row(&mut self, line: u16, out_y: u16, im2: bool) {
         let width = self.frame_width;
         let stride = width as usize;
-        let active_height = self.active_height();
+        let active_height = self.frame_height as usize;
         if line as usize >= active_height || !self.display_enabled() {
             // During V-blank or if display disabled, fill with background.
             let bg = self.background_color();
@@ -2244,6 +2316,8 @@ impl Vdp {
             fifo_drain_counter: self.fifo_drain_counter,
             addr_latch: Some(self.command.addr_latch()),
             interlace: Some(self.field.mode()),
+            fifo_words: self.fifo_words,
+            fifo_index: self.fifo_index,
         }
     }
 
@@ -2288,11 +2362,14 @@ impl Vdp {
         self.prev_line_sprite_overflow = snap.prev_line_sprite_overflow;
         self.fifo_len = snap.fifo_len;
         self.fifo_drain_counter = snap.fifo_drain_counter;
-        // frame_width and frame_interlace_double are derived per-frame caches
-        // (not serialized). Recompute them from the restored state so the
-        // returned framebuffer dimensions are coherent even before the next frame
-        // renders.
+        self.fifo_words = snap.fifo_words;
+        self.fifo_index = snap.fifo_index & 3;
+        // frame_width, frame_height and frame_interlace_double are derived
+        // per-frame caches (not serialized). Recompute them from the restored
+        // state so the returned framebuffer dimensions are coherent even before
+        // the next frame renders.
         self.frame_width = self.screen_width();
+        self.frame_height = self.active_height() as u16;
         self.frame_interlace_double = self.field.mode().is_double();
     }
 }
@@ -2723,18 +2800,24 @@ mod tests {
         vdp.command = CommandLatch::from_parts(0x01, 0x0000, 0);
         vdp.dma_fill_pending = true;
 
-        // The fill value comes from data port write
-        // High byte (0xFF) gets written to each address
+        // The data-port write is written normally first, then the fill writes
+        // its high byte (0xFF) to the other byte (`addr ^ 1`) of the next 8
+        // addresses, as in GPGX.
         vdp.write_data(0xFF00, None);
 
-        // First word should be the full write value
+        // First word holds the full write value.
         assert_eq!(vdp.vram[0], 0xFF);
         assert_eq!(vdp.vram[1], 0x00);
-        // Remaining 7 addresses should have the high byte (0xFF)
-        for i in 1..8 {
-            let addr = i * 2; // auto-increment is 2
-            assert_eq!(vdp.vram[addr], 0xFF, "VRAM fill at addr {addr}");
+        // Then 8 fill bytes at 2, 4, .., 16 (auto-increment 2), each landing
+        // on the odd byte of its word.
+        for i in 1..=8 {
+            let addr = i * 2;
+            assert_eq!(vdp.vram[addr + 1], 0xFF, "VRAM fill at addr {addr}");
+            assert_eq!(vdp.vram[addr], 0x00, "even byte of {addr} untouched");
         }
+        assert_eq!(vdp.vram[19], 0x00, "fill wrote more than its length");
+        // Source registers advance by the length even for a fill.
+        assert_eq!(vdp.registers[0x15], 0x08);
 
         // DMA fill pending should be cleared
         assert!(!vdp.dma_fill_pending);
@@ -3655,7 +3738,7 @@ mod tests {
         vdp.registers[0x17] = 0x80; // fill
         vdp.command = CommandLatch::from_parts(0x01, 0x0000, 0);
 
-        vdp.execute_dma_fill(0xABCD);
+        vdp.execute_dma_fill();
 
         assert!(vdp.dma_busy_cpu_cycles() > 0);
         assert_ne!(vdp.read_status() & 0x0002, 0);
@@ -3714,26 +3797,32 @@ mod tests {
         start_vram_copy(&mut vdp, 0x0100, 0x0400, 4, 2);
 
         // Source is read byte-consecutively; destination steps by reg 0x0F.
+        // Both sides address the other byte of each word (`^ 1`, as in GPGX):
+        // step k copies byte (0x100 + k) ^ 1 to byte (0x400 + 2k) ^ 1.
         assert_eq!(
             &vdp.vram[0x0400..0x0408],
-            &[0x11, 0, 0x22, 0, 0x33, 0, 0x44, 0]
+            &[0, 0x22, 0, 0x11, 0, 0x44, 0, 0x33]
         );
         assert_eq!(vdp.command.address(), 0x0408);
         assert_eq!(vdp.registers[0x15], 0x04);
         assert_eq!(vdp.registers[0x16], 0x01);
     }
 
-    /// The copy is byte-serial, so an overlapping forward copy replicates the
-    /// first byte — the classic hardware "VRAM copy fill" trick.
+    /// The copy is byte-serial, so an overlapping forward copy replicates one
+    /// byte — the classic hardware "VRAM copy fill" trick. With both sides at
+    /// `^ 1`, step k reads (0x3000 + k) ^ 1 and writes (0x3001 + k) ^ 1, so the
+    /// chain starts from byte 0x3001 and visits 0x3000, 0x3003, 0x3002, ...
     #[test]
     fn dma_vram_copy_overlapping_is_byte_serial() {
         let mut vdp = setup_vdp_for_rendering();
-        vdp.vram[0x3000] = 0x5A;
+        vdp.vram[0x3001] = 0x5A;
 
         start_vram_copy(&mut vdp, 0x3000, 0x3001, 8, 1);
 
-        assert!(vdp.vram[0x3000..=0x3008].iter().all(|&b| b == 0x5A));
-        assert_eq!(vdp.vram[0x3009], 0);
+        assert!(vdp.vram[0x3000..=0x3007].iter().all(|&b| b == 0x5A));
+        assert_eq!(vdp.vram[0x3008], 0, "step 7 writes 0x3009, not 0x3008");
+        assert_eq!(vdp.vram[0x3009], 0x5A);
+        assert_eq!(vdp.vram[0x300A], 0);
     }
 
     #[test]
@@ -3757,13 +3846,14 @@ mod tests {
     #[test]
     fn dma_vram_copy_zero_length_means_64k() {
         let mut vdp = setup_vdp_for_rendering();
-        vdp.vram[0xFFFF] = 0x77;
+        vdp.vram[0xFFFE] = 0x77;
 
-        // Increment 0 keeps writing the same destination, so it ends holding
-        // the last source byte read — 0xFFFF only if all 0x10000 were copied.
+        // Increment 0 keeps writing the same destination byte (0x8000 ^ 1), so
+        // it ends holding the last source byte read — 0xFFFF ^ 1 only if all
+        // 0x10000 were copied.
         start_vram_copy(&mut vdp, 0x0000, 0x8000, 0, 0);
 
-        assert_eq!(vdp.vram[0x8000], 0x77);
+        assert_eq!(vdp.vram[0x8001], 0x77);
         assert_eq!(vdp.registers[0x15], 0x00);
         assert_eq!(vdp.registers[0x16], 0x00);
     }
@@ -3809,7 +3899,7 @@ mod tests {
         let mut fill = setup_vdp_for_rendering();
         fill.registers[0x13] = 0x00;
         fill.registers[0x14] = 0x04; // 1024
-        fill.execute_dma_fill(0);
+        fill.execute_dma_fill();
         let fill_cost = fill.dma_busy_cpu_cycles();
 
         let mut vdp = setup_vdp_for_rendering();
@@ -4159,5 +4249,313 @@ mod tests {
         restored.write_control(0x0001, None); // VRAM write, A15-A14 = 01
         let _ = restored.write_data(0x7788, None);
         assert_eq!(&restored.vram[0x4020..0x4022], &[0x77, 0x88]);
+    }
+
+    // ---- REG-2: active height latched per frame ----
+
+    /// A PAL VDP with display on, Mode 5, and H-interrupts every `period` lines.
+    fn pal_vdp_with_hint(v30: bool, period: u8) -> Vdp {
+        let mut vdp = Vdp::new();
+        vdp.set_region(Region::Pal);
+        vdp.registers[0x01] = if v30 { 0x4C } else { 0x44 };
+        vdp.registers[0x0A] = period;
+        vdp.registers[0x00] = 0x10;
+        vdp
+    }
+
+    #[test]
+    fn v30_enabled_during_vblank_waits_for_next_frame() {
+        let mut vdp = pal_vdp_with_hint(false, 5);
+        for line in 0..230 {
+            vdp.begin_scanline(line);
+        }
+        assert_eq!(vdp.frame_height(), 224);
+        vdp.write_control(0x8100 | 0x4C, None); // V30 on during VBlank
+        assert_eq!(vdp.active_height(), 240);
+
+        // Regression: line 230 stays a VBlank line of this V28 frame. The old
+        // live height made it "active", so the H-int counter decremented and the
+        // finished frame reported 240 rows, 16 of them never rendered.
+        vdp.h_interrupt_counter = 2;
+        vdp.begin_scanline(230);
+        assert_eq!(
+            vdp.h_interrupt_counter, 5,
+            "VBlank line reloads the counter"
+        );
+        assert!(!vdp.recording_line);
+        assert_eq!(vdp.framebuffer_height(), 224);
+        assert_eq!(vdp.framebuffer().len(), 320 * 224 * 4);
+
+        // The next frame takes the new height.
+        vdp.end_frame();
+        vdp.begin_scanline(0);
+        assert_eq!(vdp.frame_height(), 240);
+        assert_eq!(vdp.framebuffer_height(), 240);
+    }
+
+    #[test]
+    fn v30_disabled_mid_frame_keeps_lines_active_until_frame_end() {
+        let mut vdp = pal_vdp_with_hint(true, 0xFF);
+        vdp.begin_scanline(0);
+        assert_eq!(vdp.frame_height(), 240);
+        vdp.write_control(0x8100 | 0x44, None); // back to V28 at line 0
+        for line in 1..=230 {
+            vdp.begin_scanline(line);
+        }
+        // Line 230 is still active display in this V30 frame.
+        assert!(vdp.recording_line);
+        assert_eq!(vdp.h_interrupt_counter, 0xFF - 230);
+        let (_, bottom) = {
+            vdp.registers[0x12] = 0x80; // window below line 0
+            vdp.window_v_range()
+        };
+        assert_eq!(bottom, 240);
+        vdp.render_scanline(230);
+        assert_eq!(vdp.framebuffer_height(), 240);
+
+        vdp.end_frame();
+        vdp.begin_scanline(0);
+        assert_eq!(vdp.frame_height(), 224);
+    }
+
+    #[test]
+    fn ntsc_ignores_v30_at_frame_start() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x01] = 0x4C;
+        vdp.begin_scanline(0);
+        assert_eq!(vdp.frame_height(), 224);
+    }
+
+    #[test]
+    fn restore_recomputes_frame_height() {
+        let mut vdp = pal_vdp_with_hint(true, 0);
+        vdp.begin_scanline(0);
+        let snap = vdp.snapshot();
+        let mut restored = Vdp::new();
+        restored.restore(&snap);
+        assert_eq!(restored.frame_height(), 240);
+        assert_eq!(restored.framebuffer_height(), 240);
+    }
+
+    proptest::proptest! {
+        /// Whatever reg 0x01 writes land mid-frame, the frame keeps the height
+        /// latched at line 0, and the next frame takes the height selected then.
+        #[test]
+        fn frame_height_is_constant_within_a_frame(
+            pal in proptest::bool::ANY,
+            start_v30 in proptest::bool::ANY,
+            writes in proptest::collection::vec((0u16..313, proptest::bool::ANY), 0..8),
+        ) {
+            let mut vdp = Vdp::new();
+            vdp.set_region(if pal { Region::Pal } else { Region::Ntsc });
+            vdp.registers[0x01] = if start_v30 { 0x4C } else { 0x44 };
+            let total = if pal { 313 } else { 262 };
+            vdp.begin_scanline(0);
+            let latched = vdp.frame_height();
+            proptest::prop_assert_eq!(latched as usize, vdp.active_height());
+            proptest::prop_assert!(latched == 224 || (pal && latched == 240));
+            for line in 1..total {
+                for &(at, v30) in &writes {
+                    if at == line {
+                        vdp.write_control(0x8100 | if v30 { 0x4C } else { 0x44 }, None);
+                    }
+                }
+                vdp.begin_scanline(line);
+                proptest::prop_assert_eq!(vdp.frame_height(), latched);
+                proptest::prop_assert_eq!(vdp.framebuffer_height(), latched as usize);
+                let in_active = line < latched;
+                proptest::prop_assert_eq!(vdp.recording_line, in_active);
+            }
+            vdp.end_frame();
+            vdp.begin_scanline(0);
+            proptest::prop_assert_eq!(vdp.frame_height() as usize, vdp.active_height());
+        }
+    }
+
+    // ---- DMA engine parity with GPGX (length 0, windows, fill targets) ----
+
+    /// Starts a 68000-to-VDP DMA to `target` (a write code: 0x01 VRAM, 0x03
+    /// CRAM, 0x05 VSRAM) at `addr`, from 68000 word address `src_word` in the
+    /// window `reg17`, through the control port.
+    fn start_68k_dma(vdp: &mut Vdp, target: u8, addr: u16, src_word: u16, reg17: u8, len: u16) {
+        let [len_hi, len_lo] = len.to_be_bytes();
+        let [src_hi, src_lo] = src_word.to_be_bytes();
+        vdp.write_control(0x9300 | u16::from(len_lo), None);
+        vdp.write_control(0x9400 | u16::from(len_hi), None);
+        vdp.write_control(0x9500 | u16::from(src_lo), None);
+        vdp.write_control(0x9600 | u16::from(src_hi), None);
+        vdp.write_control(0x9700 | u16::from(reg17 & 0x7F), None);
+        let code = target | 0x20;
+        vdp.write_control((u16::from(code & 0x03) << 14) | (addr & 0x3FFF), None);
+        vdp.write_control((u16::from(code & 0x3C) << 2) | (addr >> 14), None);
+        assert!(vdp.dma_pending, "DMA must be armed");
+    }
+
+    #[test]
+    fn dma_68k_zero_length_moves_64k_words() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.write_control(0x8F00, None); // increment 0: every word to CRAM 0
+        start_68k_dma(&mut vdp, 0x03, 0, 0, 0, 0);
+        let mut reads = 0u32;
+        vdp.run_dma(&mut |_| {
+            reads += 1;
+            reads as u16
+        });
+        // Regression: length 0 used to transfer nothing.
+        assert_eq!(reads, 0x1_0000);
+        assert_eq!(vdp.cram[0], 0); // the last word read was 0x10000 as u16
+        assert_eq!((vdp.registers[0x15], vdp.registers[0x16]), (0, 0));
+    }
+
+    #[test]
+    fn dma_68k_source_wraps_inside_128k_window() {
+        let mut vdp = setup_vdp_for_rendering();
+        // Window 0x020000-0x03FFFF, starting on its last word.
+        start_68k_dma(&mut vdp, 0x01, 0, 0xFFFF, 0x01, 3);
+        let mut addrs = Vec::new();
+        vdp.run_dma(&mut |a| {
+            addrs.push(a);
+            0
+        });
+        assert_eq!(addrs, [0x03_FFFE, 0x02_0000, 0x02_0002]);
+        // 0x15/0x16 = 0xFFFF + 3 (mod 0x10000); 0x17 is never written.
+        assert_eq!((vdp.registers[0x15], vdp.registers[0x16]), (0x02, 0x00));
+        assert_eq!(vdp.registers[0x17], 0x01);
+        assert_eq!((vdp.registers[0x13], vdp.registers[0x14]), (0, 0));
+    }
+
+    /// Arms a fill to `target` at `addr` with length `len` and increment `inc`.
+    fn arm_fill(vdp: &mut Vdp, target: u8, addr: u16, len: u16, inc: u8) {
+        let [len_hi, len_lo] = len.to_be_bytes();
+        vdp.write_control(0x8F00 | u16::from(inc), None);
+        vdp.write_control(0x9300 | u16::from(len_lo), None);
+        vdp.write_control(0x9400 | u16::from(len_hi), None);
+        vdp.write_control(0x9780, None);
+        let code = target | 0x20;
+        vdp.write_control((u16::from(code & 0x03) << 14) | (addr & 0x3FFF), None);
+        vdp.write_control((u16::from(code & 0x3C) << 2) | (addr >> 14), None);
+        assert!(vdp.dma_fill_pending);
+    }
+
+    #[test]
+    fn dma_fill_zero_length_fills_64k_bytes() {
+        let mut vdp = setup_vdp_for_rendering();
+        arm_fill(&mut vdp, 0x01, 0, 0, 1);
+        vdp.write_data(0xA5_3C, None);
+        // The fill steps through every address once, so every byte is 0xA5
+        // (the normal write's low byte at 1 is overwritten by step 0).
+        assert!(vdp.vram.iter().all(|&b| b == 0xA5));
+        assert_eq!(
+            vdp.command.address(),
+            1,
+            "0x10000 steps of 1 after the write"
+        );
+    }
+
+    /// The well-known fill quirk: with increment 1 the first fill byte lands on
+    /// the even byte, so the word written normally keeps only its low byte.
+    #[test]
+    fn dma_fill_increment_one_writes_other_byte() {
+        let mut vdp = setup_vdp_for_rendering();
+        arm_fill(&mut vdp, 0x01, 0x0100, 4, 1);
+        vdp.write_data(0x7711, None);
+        // Normal write: 0x100 = 77, 0x101 = 11. Fill addresses 0x101..0x104
+        // write bytes 0x100, 0x103, 0x102, 0x105.
+        assert_eq!(
+            &vdp.vram[0x0100..0x0107],
+            &[0x77, 0x11, 0x77, 0x77, 0x00, 0x77, 0x00]
+        );
+    }
+
+    #[test]
+    fn dma_fill_cram_and_vsram_use_oldest_fifo_word() {
+        for (target, mask) in [(0x03u8, 0x0EEEu16), (0x05, 0x07FF)] {
+            let mut vdp = setup_vdp_for_rendering();
+            // Three earlier bus writes (to CRAM/VSRAM 0x40, out of the way).
+            vdp.write_control(0x8F02, None);
+            let code = target;
+            vdp.write_control((u16::from(code & 0x03) << 14) | 0x40, None);
+            vdp.write_control(u16::from(code & 0x3C) << 2, None);
+            for w in [0x0246, 0x0ACE, 0x0123] {
+                let _ = vdp.write_data(w, None);
+            }
+            arm_fill(&mut vdp, target, 0x00, 3, 2);
+            vdp.write_data(0x0FFF, None);
+            let mem: &[u16] = if target == 0x03 {
+                &vdp.cram
+            } else {
+                &vdp.vsram
+            };
+            // Entry 0 is the normal write; the fill writes 1..=3 with the
+            // oldest of the four FIFO words (0x0246).
+            assert_eq!(mem[0], 0x0FFF & mask);
+            assert_eq!(&mem[1..4], &[0x0246 & mask; 3], "target {target:#x}");
+            assert_eq!(mem[4], 0);
+            assert!(vdp.vram.iter().all(|&b| b == 0), "no VRAM writes");
+        }
+    }
+
+    #[test]
+    fn dma_fill_invalid_target_only_advances_address() {
+        let mut vdp = setup_vdp_for_rendering();
+        // CD3-CD0 = 0b0111 is no write target.
+        arm_fill(&mut vdp, 0x07, 0x0010, 5, 2);
+        let _ = vdp.write_data(0xFFFF, None);
+        assert!(vdp.vram.iter().all(|&b| b == 0));
+        assert!(vdp.cram.iter().all(|&c| c == 0));
+        assert_eq!(vdp.command.address(), 0x0010 + 2 + 5 * 2);
+    }
+
+    /// GPGX copies whenever CD4 is set; CD3-CD0 are ignored.
+    #[test]
+    fn dma_vram_copy_ignores_cd3_to_cd0() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.vram[0x0201] = 0x42;
+        vdp.write_control(0x8F01, None);
+        vdp.write_control(0x9301, None);
+        vdp.write_control(0x9400, None);
+        vdp.write_control(0x9500, None);
+        vdp.write_control(0x9602, None);
+        vdp.write_control(0x97C0, None);
+        // CD = 0x31: CD5 (DMA), CD4 (copy) and CD0.
+        vdp.write_control(0x4000 | 0x0600, None);
+        vdp.write_control(0x00C0, None);
+        assert_eq!(vdp.vram[0x0601], 0x42);
+    }
+
+    #[test]
+    fn fifo_words_survive_snapshot() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.write_control(0x4000, None);
+        vdp.write_control(0x0000, None);
+        for w in [1, 2, 3, 4, 5] {
+            let _ = vdp.write_data(w, None);
+        }
+        let mut restored = Vdp::new();
+        restored.restore(&vdp.snapshot());
+        assert_eq!(restored.fifo_words, [5, 2, 3, 4]);
+        assert_eq!(restored.fifo_index, 1);
+    }
+
+    /// PAL V30 jumps after 0x10A (to 0x1D2), not after V28's 0x102.
+    #[test]
+    fn hv_counter_v_wrap_pal_v30() {
+        let mut vdp = Vdp::new();
+        vdp.set_region(Region::Pal);
+        vdp.registers[0x01] = 0x4C; // display on, Mode 5, V30
+        for (line, v) in [
+            (0x102u16, 0x02u8),
+            (0x103, 0x03),
+            (0x10A, 0x0A),
+            (0x10B, 0xD2),
+            (312, 0xFF),
+        ] {
+            vdp.scanline = line;
+            assert_eq!((vdp.read_hv_counter(0) >> 8) as u8, v, "line {line:#x}");
+        }
+        // V28 keeps the 0x102 jump.
+        vdp.registers[0x01] = 0x44;
+        vdp.scanline = 0x103;
+        assert_eq!((vdp.read_hv_counter(0) >> 8) as u8, 0xCA);
     }
 }

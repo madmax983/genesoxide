@@ -497,7 +497,40 @@ impl AudioOutputConfig {
         }
     }
 
+    /// Describes the concrete filter/mix path for a console of `region`.
+    ///
+    /// Every rate-dependent stage is derived from that region's master clock:
+    /// the YM native rate (`master / 1008`) sets the Legacy YM cutoff and the
+    /// side/pan decay factors, the Model 1 VA2 fixed low-pass coefficients
+    /// (designed at the NTSC YM and PSG rates) are re-derived so the analog
+    /// cutoff stays at 3.39 kHz, and the key-on delays are converted to master
+    /// ticks at that clock. For NTSC this is exactly
+    /// [`AudioOutputConfig::spec_for_rates`] at the NTSC YM rate.
+    #[must_use]
+    pub fn spec_for_region(self, region: Region, output_rate_hz: f32) -> AudioOutputSpec {
+        let master_clock = region.master_clock();
+        let mut spec = self.spec_for_rates(ym_native_rate_hz(master_clock), output_rate_hz);
+        if master_clock == MASTER_CLOCK_NTSC {
+            return spec;
+        }
+        // Fixed coefficients are tuned to NTSC rates; each native rate scales
+        // with the master clock, so one ratio rescales both the YM and PSG ones.
+        let rate_scale = MASTER_CLOCK_NTSC as f64 / master_clock as f64;
+        if self.profile == AudioOutputProfile::Model1Va2 {
+            spec.ym_filter = rescale_first_order_low_pass(spec.ym_filter, rate_scale);
+            spec.psg_filter = rescale_first_order_low_pass(spec.psg_filter, rate_scale);
+        }
+        spec.ym_channel_key_delay_ticks = std::array::from_fn(|idx| {
+            key_delay_ticks_at(self.ym_channel_key_delay_ms[idx], master_clock)
+        });
+        spec
+    }
+
     /// Describes the concrete filter/mix path for this config.
+    ///
+    /// `ym_native_rate_hz` sets the rate-dependent YM stages. The Model 1 VA2
+    /// fixed coefficients and the key-on delay ticks assume the NTSC master
+    /// clock; use [`AudioOutputConfig::spec_for_region`] for a PAL console.
     #[must_use]
     pub fn spec_for_rates(self, ym_native_rate_hz: f32, output_rate_hz: f32) -> AudioOutputSpec {
         let mut spec = match self.profile {
@@ -807,11 +840,44 @@ fn align_side_polarity(side: f32, delayed_side: f32, sign_align_mix: f32) -> f32
 }
 
 fn key_delay_ticks(delay_ms: f32) -> u64 {
+    key_delay_ticks_at(delay_ms, MASTER_CLOCK_NTSC)
+}
+
+/// Converts a key-on delay in milliseconds to master ticks at `master_clock` Hz.
+fn key_delay_ticks_at(delay_ms: f32, master_clock: u64) -> u64 {
     if delay_ms <= 0.0 {
         return 0;
     }
 
-    ((delay_ms / 1000.0) * MASTER_CLOCK_NTSC as f32).round() as u64
+    ((delay_ms / 1000.0) * master_clock as f32).round() as u64
+}
+
+/// YM2612 native sample rate (one output per 1008 master ticks) for a console
+/// running at `master_clock` Hz.
+fn ym_native_rate_hz(master_clock: u64) -> f32 {
+    master_clock as f32 / YM_AUDIO_TICKS as f32
+}
+
+/// Re-derives a bilinear first-order low-pass designed at sample rate `fs` for
+/// the rate `fs / rate_scale`, keeping its analog cutoff frequency.
+///
+/// The bilinear design has `k = tan(pi * fc / fs)`, `b0 = b1 = k / (1 + k)` and
+/// `a1 = (k - 1) / (k + 1)`, so `k = (1 + a1) / (1 - a1)` recovers the design and
+/// `pi * fc / fs` scales by `rate_scale`. Any other filter shape is returned
+/// unchanged.
+fn rescale_first_order_low_pass(filter: AudioFilterSpec, rate_scale: f64) -> AudioFilterSpec {
+    let AudioFilterSpec::FirstOrder { a1, .. } = filter else {
+        return filter;
+    };
+    let a1 = f64::from(a1);
+    let k = (1.0 + a1) / (1.0 - a1);
+    let k = (k.atan() * rate_scale).tan();
+    let b0 = (k / (1.0 + k)) as f32;
+    AudioFilterSpec::FirstOrder {
+        b0,
+        b1: b0,
+        a1: ((k - 1.0) / (k + 1.0)) as f32,
+    }
 }
 
 fn ym_pan_channel_from_addr(port: u8, addr: u8) -> Option<usize> {
@@ -1898,10 +1964,11 @@ impl GenesisCore {
     }
 
     fn rebuild_audio_output_pipeline(&mut self) {
-        let ym_native_rate_hz = MASTER_CLOCK_NTSC as f32 / YM_AUDIO_TICKS as f32;
+        // REG-3: every rate-dependent stage follows the console's own master
+        // clock, so a PAL console keeps the same analog cutoffs as NTSC.
         let spec = self
             .audio_output_config
-            .spec_for_rates(ym_native_rate_hz, self.audio_sample_rate as f32);
+            .spec_for_region(self.region, self.audio_sample_rate as f32);
         self.ym_filter_left = AudioFilterState::from_spec(spec.ym_filter);
         self.ym_filter_right = AudioFilterState::from_spec(spec.ym_filter);
         self.psg_filter = AudioFilterState::from_spec(spec.psg_filter);
@@ -2904,11 +2971,13 @@ impl GenesisCore {
         self.z80.int_line = false;
 
         // Region-aware frame geometry: total lines come from the region (262
-        // NTSC / 313 PAL); the active (visible) count is the VDP's current
-        // vertical mode (224 V28 / 240 PAL V30), latched once at frame start so
-        // a mid-frame register write cannot change the frame's shape.
+        // NTSC / 313 PAL); the active (visible) count is the VDP's vertical mode
+        // (224 V28 / 240 PAL V30), which `begin_scanline(0)` latches into
+        // `frame_height` so a mid-frame register write cannot change the frame's
+        // shape (REG-2). Reading the latch keeps the core's VBlank line and the
+        // VDP's render/H-interrupt/framebuffer view of the frame identical.
         let total_scanlines = self.region.total_scanlines();
-        let active_scanlines = self.vdp.active_height() as u16;
+        let mut active_scanlines = self.vdp.frame_height();
 
         for scanline in 0..total_scanlines {
             let scanline_start_tick = self.audio_master_tick;
@@ -2917,6 +2986,9 @@ impl GenesisCore {
 
             // Begin scanline timing
             self.vdp.begin_scanline(scanline);
+            if scanline == 0 {
+                active_scanlines = self.vdp.frame_height();
+            }
 
             // Lower the Z80 /INT after one scanline of assertion.
             //
@@ -4533,6 +4605,7 @@ mod tests {
     mod arbitration;
     mod open_bus;
     use super::*;
+    use crate::scheduler::MASTER_CLOCK_PAL;
     use crate::z80::execute::Bus as _;
 
     fn core_bus_with_master_tick(core: &mut GenesisCore, master_tick: u64) -> CoreBus<'_> {
@@ -6005,6 +6078,149 @@ mod tests {
         assert_eq!(core.frame_period_ns(), FRAME_PERIOD_NS_PAL);
     }
 
+    // ---- REG-3: audio filter cutoffs follow the region's master clock ----
+
+    /// Analog cutoff (Hz) of a bilinear first-order low-pass run at `rate_hz`.
+    fn first_order_cutoff_hz(filter: AudioFilterSpec, rate_hz: f64) -> f64 {
+        let AudioFilterSpec::FirstOrder { a1, .. } = filter else {
+            panic!("expected a first-order filter, got {filter:?}");
+        };
+        let a1 = f64::from(a1);
+        ((1.0 + a1) / (1.0 - a1)).atan() * rate_hz / std::f64::consts::PI
+    }
+
+    #[test]
+    fn ntsc_region_spec_is_unchanged() {
+        let ntsc_rate = MASTER_CLOCK_NTSC as f32 / YM_AUDIO_TICKS as f32;
+        for config in [
+            AudioOutputConfig::default(),
+            AudioOutputConfig::model1_va2()
+                .with_ym_channel_key_delay_ms([1.0, 0.0, 2.5, 0.0, 0.0, 5.0]),
+            AudioOutputConfig::ghz_colored(),
+        ] {
+            assert_eq!(
+                config.spec_for_region(Region::Ntsc, 44_100.0),
+                config.spec_for_rates(ntsc_rate, 44_100.0)
+            );
+        }
+    }
+
+    #[test]
+    fn pal_model1_filters_keep_the_ntsc_analog_cutoff() {
+        let config = AudioOutputConfig::model1_va2();
+        let ntsc = config.spec_for_region(Region::Ntsc, 44_100.0);
+        let pal = config.spec_for_region(Region::Pal, 44_100.0);
+        assert_ne!(
+            pal.ym_filter, ntsc.ym_filter,
+            "PAL needs its own coefficients"
+        );
+        assert_ne!(pal.psg_filter, ntsc.psg_filter);
+        let master = |r: Region| r.master_clock() as f64;
+        for (ticks, ntsc_f, pal_f) in [
+            (YM_AUDIO_TICKS, ntsc.ym_filter, pal.ym_filter),
+            (PSG_AUDIO_TICKS, ntsc.psg_filter, pal.psg_filter),
+        ] {
+            let ntsc_hz = first_order_cutoff_hz(ntsc_f, master(Region::Ntsc) / ticks as f64);
+            let pal_hz = first_order_cutoff_hz(pal_f, master(Region::Pal) / ticks as f64);
+            assert!((ntsc_hz - 3_390.0).abs() < 5.0, "NTSC cutoff {ntsc_hz}");
+            assert!(
+                (pal_hz - ntsc_hz).abs() < 0.05,
+                "PAL {pal_hz} vs NTSC {ntsc_hz}"
+            );
+            // Regression: the NTSC coefficients run at the PAL rate put the
+            // cutoff ~0.9% low.
+            let stale_hz = first_order_cutoff_hz(ntsc_f, master(Region::Pal) / ticks as f64);
+            assert!((stale_hz - ntsc_hz).abs() > 25.0, "stale {stale_hz}");
+        }
+    }
+
+    #[test]
+    fn pal_legacy_ym_filter_uses_pal_native_rate() {
+        let config = AudioOutputConfig::default();
+        let pal_rate = MASTER_CLOCK_PAL as f32 / YM_AUDIO_TICKS as f32;
+        let pal = config.spec_for_region(Region::Pal, 48_000.0);
+        assert_eq!(
+            pal.ym_filter,
+            biquad_low_pass_filter_spec(LEGACY_YM_CUTOFF_HZ, pal_rate)
+        );
+        assert_ne!(
+            pal.ym_filter,
+            config.spec_for_region(Region::Ntsc, 48_000.0).ym_filter
+        );
+    }
+
+    #[test]
+    fn pal_key_delays_and_decays_use_pal_clock() {
+        let config = AudioOutputConfig::model1_va2()
+            .with_ym_channel_key_delay_ms([5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .with_ym_channel_pan_edge_decay_ms([12.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let pal = config.spec_for_region(Region::Pal, 44_100.0);
+        assert_eq!(
+            pal.ym_channel_key_delay_ticks[0],
+            (0.005 * MASTER_CLOCK_PAL as f32).round() as u64
+        );
+        assert_eq!(pal.ym_channel_key_delay_ticks[1], 0);
+        assert_eq!(
+            pal.ym_channel_pan_edge_decay_factors[0],
+            pan_edge_decay_factor(12.0, MASTER_CLOCK_PAL as f32 / YM_AUDIO_TICKS as f32)
+        );
+    }
+
+    #[test]
+    fn pal_core_builds_pal_audio_pipeline() {
+        let config = AudioOutputConfig::model1_va2()
+            .with_ym_channel_key_delay_ms([5.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut core = GenesisCore::new();
+        core.execute(Command::SetAudioOutputConfig(Box::new(config)));
+        core.execute(Command::SetRegionOverride(Some(Region::Pal)));
+        core.execute(Command::LoadRom(rom_with_region("E")));
+        let rate = core.audio_sample_rate as f32;
+        let expected = config.spec_for_region(Region::Pal, rate);
+        assert_eq!(
+            core.audio_ym_channel_key_delay_ticks,
+            expected.ym_channel_key_delay_ticks
+        );
+
+        // A restored NTSC snapshot rebuilds the pipeline for NTSC again.
+        let mut ntsc = GenesisCore::new();
+        ntsc.execute(Command::SetAudioOutputConfig(Box::new(config)));
+        ntsc.execute(Command::LoadRom(rom_with_region("U")));
+        core.restore(&ntsc.snapshot());
+        assert_eq!(
+            core.audio_ym_channel_key_delay_ticks,
+            config
+                .spec_for_region(Region::Ntsc, rate)
+                .ym_channel_key_delay_ticks
+        );
+    }
+
+    proptest::proptest! {
+        /// Rescaling keeps the analog cutoff, stays stable, and round-trips.
+        #[test]
+        fn rescaled_low_pass_keeps_cutoff(
+            cutoff_hz in 20.0f64..20_000.0,
+            rate_hz in 44_100.0f64..250_000.0,
+            scale in 0.9f64..1.1,
+        ) {
+            let filter = first_order_low_pass_filter_spec(cutoff_hz as f32, rate_hz as f32);
+            let scaled = rescale_first_order_low_pass(filter, scale);
+            let AudioFilterSpec::FirstOrder { b0, b1, a1 } = scaled else {
+                panic!("rescaled filter changed shape");
+            };
+            proptest::prop_assert_eq!(b0, b1);
+            proptest::prop_assert!(a1.abs() < 1.0 && b0 > 0.0 && b0 < 1.0);
+            // DC gain of a low-pass stays 1.
+            let dc = f64::from(b0 + b1) / (1.0 + f64::from(a1));
+            proptest::prop_assert!((dc - 1.0).abs() < 1e-4);
+            let before = first_order_cutoff_hz(filter, rate_hz);
+            let after = first_order_cutoff_hz(scaled, rate_hz / scale);
+            proptest::prop_assert!((after - before).abs() <= before * 1e-4 + 1e-3);
+            let back = rescale_first_order_low_pass(scaled, 1.0 / scale);
+            let again = first_order_cutoff_hz(back, rate_hz);
+            proptest::prop_assert!((again - before).abs() <= before * 1e-4 + 1e-3);
+        }
+    }
+
     #[test]
     fn v30_active_height_only_on_pal() {
         // PAL + reg 0x01 bit 3 set → 240 lines; framebuffer is 320*240*4 bytes.
@@ -6012,6 +6228,10 @@ mod tests {
         pal.execute(Command::SetRegionOverride(Some(Region::Pal)));
         pal.execute(Command::LoadRom(rom_with_region("E")));
         pal.vdp.write_control(0x8100 | 0x48, None); // reg 0x01 = display on (0x40) + V30 (0x08)
+        pal.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        // REG-2: the new height is latched at the next frame start.
+        assert_eq!(pal.frame_dimensions(), (320, 224));
+        pal.execute(Command::StepFrame);
         assert_eq!(pal.frame_dimensions(), (320, 240));
         assert_eq!(pal.framebuffer_rgba().len(), 320 * 240 * 4);
 
@@ -6019,6 +6239,8 @@ mod tests {
         let mut ntsc = GenesisCore::new();
         ntsc.execute(Command::LoadRom(rom_with_region("U")));
         ntsc.vdp.write_control(0x8100 | 0x48, None);
+        ntsc.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        ntsc.execute(Command::StepFrame);
         assert_eq!(ntsc.frame_dimensions(), (320, 224));
         assert_eq!(ntsc.framebuffer_rgba().len(), 320 * 224 * 4);
 
@@ -6027,6 +6249,8 @@ mod tests {
         pal_v28.execute(Command::SetRegionOverride(Some(Region::Pal)));
         pal_v28.execute(Command::LoadRom(rom_with_region("E")));
         pal_v28.vdp.write_control(0x8100 | 0x40, None); // display on, V28
+        pal_v28.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        pal_v28.execute(Command::StepFrame);
         assert_eq!(pal_v28.frame_dimensions(), (320, 224));
         assert_eq!(pal_v28.framebuffer_rgba().len(), 320 * 224 * 4);
     }
@@ -6041,6 +6265,7 @@ mod tests {
         // that survives the snapshot/restore of the horizontal-mode register
         // (reg 0x0C); the V30 assertion below is about the 240-line height.
         core.vdp.write_control(0x8C00 | 0x81, None); // reg 0x0C = H40
+        core.execute(Command::StepFrame); // REG-2: V30 takes effect at frame start
         assert_eq!(core.frame_dimensions(), (320, 240));
 
         let snap = core.snapshot();
