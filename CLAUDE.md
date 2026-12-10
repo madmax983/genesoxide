@@ -7,7 +7,7 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 - **genesoxide-core**: Pure emulation library. No I/O, no windowing. Owns all hardware state.
   - Frontends drive via `Command` enum, poll via `CoreQuery`
   - Extract framebuffer: `core.framebuffer_rgba()` (320x224 RGBA)
-  - All state serializable for snapshots
+  - All state serializable for snapshots; `save_state()` / `load_state()` for files
 - **genesoxide-config**: TOML config, `GenesisConfig::load_or_default()`
 - **genesoxide-desktop**: CLI frontend. Winit + Pixels + cpal + ringbuf + Gilrs.
 - **genesoxide-test-harness**: ROM-based integration tests, golden frame comparison.
@@ -59,8 +59,10 @@ audio is generated, not silent.
   invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
   save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
   mode 2 pattern/sprite geometry), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
-  end-of-DMA source registers, fill/copy `addr ^ 1`) and `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
-  value and flags as integer arithmetic; condition codes after CMP mean their comparison).
+  end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
+  value and flags as integer arithmetic; condition codes after CMP mean their comparison) and
+  `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
+  their specs, so a load reaches `restore` only with correctly sized buffers).
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -71,6 +73,11 @@ audio is generated, not silent.
 - DMA engine (`vdp_dma.rs`) and per-frame active height (`Vdp::frame_height`, latched at
   line 0) follow GPGX; audio filter rates come from the region's master clock
   (`AudioOutputConfig::spec_for_region`). See `docs/adr/0007-dma-engine-and-frame-height.md`.
+- Save states: `GenesisCore::save_state` / `load_state` wrap the snapshot in a versioned,
+  ROM-CRC-tagged, checksummed container (`save_state.rs`, bincode payload). Loads are
+  all-or-nothing and reset the rewind timeline. bincode is positional: any change to the
+  snapshot's serialized shape must bump `save_state::FORMAT_VERSION`. Desktop: F5 save, F7 load,
+  F6 next slot (`<rom>.ss0`-`.ss9`). See `docs/adr/0010-save-state-files.md`.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
   decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
@@ -80,7 +87,7 @@ audio is generated, not silent.
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace` and `vdp_dma` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma` and `save_state` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the
