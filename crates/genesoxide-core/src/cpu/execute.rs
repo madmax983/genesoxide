@@ -9,6 +9,7 @@
 //! displacements) directly from the instruction stream via the bus.
 
 use super::StatusRegister;
+use super::alu;
 use super::decode::{self, AddressingMode, Instruction, InstructionSize};
 use super::engine::Cpu;
 
@@ -557,139 +558,66 @@ const fn set_flags_nz(sr: &mut StatusRegister, result: u32, size: InstructionSiz
     sr.set_flag(StatusRegister::C, false);
 }
 
-/// Sets all flags (X, N, Z, V, C) for an ADD operation.
-fn set_flags_add(sr: &mut StatusRegister, src: u32, dst: u32, result: u32, size: InstructionSize) {
-    let s = mask_value(src, size);
-    let d = mask_value(dst, size);
-    let r = mask_value(result, size);
-    let msb = msb_mask(size);
-
-    sr.set_flag(StatusRegister::N, r & msb != 0);
-    sr.set_flag(StatusRegister::Z, r == 0);
-
-    // Overflow: both operands same sign, result different sign
-    let overflow = (s & msb == d & msb) && (r & msb != s & msb);
-    sr.set_flag(StatusRegister::V, overflow);
-
-    // Carry: unsigned overflow
-    let carry = match size {
-        InstructionSize::Byte => (u32::from(s as u8) + u32::from(d as u8)) > 0xFF,
-        InstructionSize::Word => (u32::from(s as u16) + u32::from(d as u16)) > 0xFFFF,
-        InstructionSize::Long => (u64::from(s) + u64::from(d)) > 0xFFFF_FFFF,
-    };
-    sr.set_flag(StatusRegister::C, carry);
-    sr.set_flag(StatusRegister::X, carry);
+/// Writes an add/subtract result's N, Z, V and C into the SR.
+const fn apply_nzvc(sr: &mut StatusRegister, r: alu::AluResult) {
+    sr.set_flag(StatusRegister::N, r.n);
+    sr.set_flag(StatusRegister::Z, r.z);
+    sr.set_flag(StatusRegister::V, r.v);
+    sr.set_flag(StatusRegister::C, r.c);
 }
 
-/// Sets X, N, V, C flags for an extended add (ADDX): dst + src + `x_in`.
-///
-/// Z flag is NOT touched here — the caller handles sticky-Z semantics.
-fn set_flags_addx(
+/// ADD/ADDI/ADDQ: `dst + src`; sets X, N, Z, V, C and returns the result.
+const fn flags_add(sr: &mut StatusRegister, src: u32, dst: u32, size: InstructionSize) -> u32 {
+    let r = alu::add(src, dst, false, size);
+    apply_nzvc(sr, r);
+    sr.set_flag(StatusRegister::X, r.c);
+    r.value
+}
+
+/// ADDX: `dst + src + x`; sets X, N, V, C and clears Z on a non-zero result
+/// (Z stays set across a multi-precision chain only while every part is 0).
+const fn flags_addx(
     sr: &mut StatusRegister,
     src: u32,
     dst: u32,
-    x_in: u32,
-    result: u32,
+    x: bool,
     size: InstructionSize,
-) {
-    let s = mask_value(src, size);
-    let d = mask_value(dst, size);
-    let r = mask_value(result, size);
-    let msb = msb_mask(size);
-
-    sr.set_flag(StatusRegister::N, r & msb != 0);
-    // Z: not set here — caller preserves sticky-Z
-
-    // Overflow: same two-operand formula works (src and dst signs vs result)
-    let overflow = (!(s ^ d)) & (s ^ r) & msb != 0;
-    sr.set_flag(StatusRegister::V, overflow);
-
-    // Carry: three-operand unsigned overflow
-    let carry = match size {
-        InstructionSize::Byte => d + s + x_in > 0xFF,
-        InstructionSize::Word => d + s + x_in > 0xFFFF,
-        InstructionSize::Long => u64::from(d) + u64::from(s) + u64::from(x_in) > 0xFFFF_FFFF,
-    };
-    sr.set_flag(StatusRegister::C, carry);
-    sr.set_flag(StatusRegister::X, carry);
+) -> u32 {
+    let r = alu::add(src, dst, x, size);
+    let sticky_z = r.z && sr.flag(StatusRegister::Z);
+    apply_nzvc(sr, r);
+    sr.set_flag(StatusRegister::Z, sticky_z);
+    sr.set_flag(StatusRegister::X, r.c);
+    r.value
 }
 
-/// Sets X, N, V, C flags for an extended sub (SUBX/NEGX): dst - src - `x_in`.
-///
-/// Z flag is NOT touched here — the caller handles sticky-Z semantics.
-fn set_flags_subx(
+/// SUB/SUBI/SUBQ/NEG: `dst - src`; sets X, N, Z, V, C and returns the result.
+const fn flags_sub(sr: &mut StatusRegister, src: u32, dst: u32, size: InstructionSize) -> u32 {
+    let r = alu::sub(src, dst, false, size);
+    apply_nzvc(sr, r);
+    sr.set_flag(StatusRegister::X, r.c);
+    r.value
+}
+
+/// SUBX/NEGX: `dst - src - x`; sets X, N, V, C with sticky Z, like ADDX.
+const fn flags_subx(
     sr: &mut StatusRegister,
     src: u32,
     dst: u32,
-    x_in: u32,
-    result: u32,
+    x: bool,
     size: InstructionSize,
-) {
-    let s = mask_value(src, size);
-    let d = mask_value(dst, size);
-    let r = mask_value(result, size);
-    let msb = msb_mask(size);
-
-    sr.set_flag(StatusRegister::N, r & msb != 0);
-    // Z: not set here — caller preserves sticky-Z
-
-    // Overflow: operands different sign and result sign differs from dest
-    let overflow = (s & msb != d & msb) && (r & msb != d & msb);
-    sr.set_flag(StatusRegister::V, overflow);
-
-    // Borrow: three-operand unsigned underflow
-    let borrow = u64::from(s) + u64::from(x_in) > u64::from(d);
-    sr.set_flag(StatusRegister::C, borrow);
-    sr.set_flag(StatusRegister::X, borrow);
+) -> u32 {
+    let r = alu::sub(src, dst, x, size);
+    let sticky_z = r.z && sr.flag(StatusRegister::Z);
+    apply_nzvc(sr, r);
+    sr.set_flag(StatusRegister::Z, sticky_z);
+    sr.set_flag(StatusRegister::X, r.c);
+    r.value
 }
 
-/// Sets all flags (X, N, Z, V, C) for a SUB operation (dst - src).
-const fn set_flags_sub(
-    sr: &mut StatusRegister,
-    src: u32,
-    dst: u32,
-    result: u32,
-    size: InstructionSize,
-) {
-    let s = mask_value(src, size);
-    let d = mask_value(dst, size);
-    let r = mask_value(result, size);
-    let msb = msb_mask(size);
-
-    sr.set_flag(StatusRegister::N, r & msb != 0);
-    sr.set_flag(StatusRegister::Z, r == 0);
-
-    // Overflow: operands different sign and result sign differs from dest
-    let overflow = (s & msb != d & msb) && (r & msb != d & msb);
-    sr.set_flag(StatusRegister::V, overflow);
-
-    // Borrow (carry)
-    let borrow = s > d;
-    sr.set_flag(StatusRegister::C, borrow);
-    sr.set_flag(StatusRegister::X, borrow);
-}
-
-/// Sets NZVC flags for a CMP operation (like SUB but no X flag change).
-const fn set_flags_cmp(
-    sr: &mut StatusRegister,
-    src: u32,
-    dst: u32,
-    result: u32,
-    size: InstructionSize,
-) {
-    let s = mask_value(src, size);
-    let d = mask_value(dst, size);
-    let r = mask_value(result, size);
-    let msb = msb_mask(size);
-
-    sr.set_flag(StatusRegister::N, r & msb != 0);
-    sr.set_flag(StatusRegister::Z, r == 0);
-
-    let overflow = (s & msb != d & msb) && (r & msb != d & msb);
-    sr.set_flag(StatusRegister::V, overflow);
-
-    let borrow = s > d;
-    sr.set_flag(StatusRegister::C, borrow);
+/// CMP/CMPA/CMPI/CMPM: flags of `dst - src`; X is unchanged.
+const fn flags_cmp(sr: &mut StatusRegister, src: u32, dst: u32, size: InstructionSize) {
+    apply_nzvc(sr, alu::sub(src, dst, false, size));
 }
 
 // ── Condition code evaluation ────────────────────────────────────────────
@@ -697,30 +625,13 @@ const fn set_flags_cmp(
 /// Evaluates a 68000 condition code (4-bit field from Bcc/DBcc/Scc).
 #[must_use]
 const fn evaluate_condition(sr: StatusRegister, condition: u8) -> bool {
-    let c = sr.flag(StatusRegister::C);
-    let v = sr.flag(StatusRegister::V);
-    let z = sr.flag(StatusRegister::Z);
-    let n = sr.flag(StatusRegister::N);
-
-    match condition & 0xF {
-        0x0 => true,           // T (true/always)
-        0x1 => false,          // F (false/never)
-        0x2 => !c && !z,       // HI (higher)
-        0x3 => c || z,         // LS (lower or same)
-        0x4 => !c,             // CC (carry clear)
-        0x5 => c,              // CS (carry set)
-        0x6 => !z,             // NE (not equal)
-        0x7 => z,              // EQ (equal)
-        0x8 => !v,             // VC (overflow clear)
-        0x9 => v,              // VS (overflow set)
-        0xA => !n,             // PL (plus)
-        0xB => n,              // MI (minus)
-        0xC => n == v,         // GE (greater or equal)
-        0xD => n != v,         // LT (less than)
-        0xE => !z && (n == v), // GT (greater than)
-        0xF => z || (n != v),  // LE (less or equal)
-        _ => false,
-    }
+    alu::condition(
+        sr.flag(StatusRegister::N),
+        sr.flag(StatusRegister::Z),
+        sr.flag(StatusRegister::V),
+        sr.flag(StatusRegister::C),
+        condition,
+    )
 }
 
 // ── SR update with mode-switching ────────────────────────────────────────
@@ -1218,8 +1129,7 @@ fn exec_add(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         // <ea> + Dn -> Dn
         let src = read_ea(cpu, ea, size, bus);
         let dst = mask_value(cpu.d[reg], size);
-        let result = dst.wrapping_add(src);
-        set_flags_add(&mut cpu.sr, src, dst, result, size);
+        let result = flags_add(&mut cpu.sr, src, dst, size);
         match size {
             InstructionSize::Byte => cpu.d[reg] = (cpu.d[reg] & !0xFF) | (result & 0xFF),
             InstructionSize::Word => cpu.d[reg] = (cpu.d[reg] & !0xFFFF) | (result & 0xFFFF),
@@ -1229,8 +1139,7 @@ fn exec_add(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         // Dn + <ea> -> <ea>
         let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
         let src = mask_value(cpu.d[reg], size);
-        let result = dst.wrapping_add(src);
-        set_flags_add(&mut cpu.sr, src, dst, result, size);
+        let result = flags_add(&mut cpu.sr, src, dst, size);
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
@@ -1271,8 +1180,7 @@ fn exec_addi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     };
     let ea = src_ea(opcode);
     let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
-    let result = dst.wrapping_add(imm);
-    set_flags_add(&mut cpu.sr, imm, dst, result, size);
+    let result = flags_add(&mut cpu.sr, imm, dst, size);
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
@@ -1304,8 +1212,7 @@ fn exec_addq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         AddressingMode::DataDirect(reg) => {
             let dst = mask_value(cpu.d[reg as usize], size);
-            let result = dst.wrapping_add(imm);
-            set_flags_add(&mut cpu.sr, imm, dst, result, size);
+            let result = flags_add(&mut cpu.sr, imm, dst, size);
             match size {
                 InstructionSize::Byte => {
                     cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF);
@@ -1318,8 +1225,7 @@ fn exec_addq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         _ => {
             let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
-            let result = dst.wrapping_add(imm);
-            set_flags_add(&mut cpu.sr, imm, dst, result, size);
+            let result = flags_add(&mut cpu.sr, imm, dst, size);
             write_to_addr(bus, addr, size, result);
         }
     }
@@ -1330,21 +1236,13 @@ fn exec_addx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let rx = ((opcode >> 9) & 7) as u8;
     let ry = (opcode & 7) as u8;
     let rm = (opcode >> 3) & 1; // 0 = data reg, 1 = -(Ay), -(Ax)
-    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
+    let x_bit = cpu.sr.flag(StatusRegister::X);
 
     if rm == 0 {
         // Data register
         let src = mask_value(cpu.d[ry as usize], size);
         let dst = mask_value(cpu.d[rx as usize], size);
-        let result = dst.wrapping_add(src).wrapping_add(x_bit);
-        let old_z = cpu.sr.flag(StatusRegister::Z);
-        set_flags_addx(&mut cpu.sr, src, dst, x_bit, result, size);
-        // ADDX: Z is only cleared, never set (sticky for multi-precision)
-        if mask_value(result, size) == 0 {
-            cpu.sr.set_flag(StatusRegister::Z, old_z);
-        } else {
-            cpu.sr.set_flag(StatusRegister::Z, false);
-        }
+        let result = flags_addx(&mut cpu.sr, src, dst, x_bit, size);
         match size {
             InstructionSize::Byte => {
                 cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF);
@@ -1362,14 +1260,7 @@ fn exec_addx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         let dst_ea = AddressingMode::AddrPreDec(rx);
         let src = read_ea(cpu, src_ea, size, bus);
         let (dst, addr) = read_ea_with_addr(cpu, dst_ea, size, bus);
-        let result = dst.wrapping_add(src).wrapping_add(x_bit);
-        let old_z = cpu.sr.flag(StatusRegister::Z);
-        set_flags_addx(&mut cpu.sr, src, dst, x_bit, result, size);
-        if mask_value(result, size) == 0 {
-            cpu.sr.set_flag(StatusRegister::Z, old_z);
-        } else {
-            cpu.sr.set_flag(StatusRegister::Z, false);
-        }
+        let result = flags_addx(&mut cpu.sr, src, dst, x_bit, size);
         write_to_addr(bus, addr, size, result);
         // ADDX -(Ay),-(Ax) memory form (MC68000UM): 18 (b/w) / 30 (long).
         if size == InstructionSize::Long {
@@ -1389,8 +1280,7 @@ fn exec_sub(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         // Dn - <ea> (actually: Dn := Dn - <ea>)
         let src = read_ea(cpu, ea, size, bus);
         let dst = mask_value(cpu.d[reg], size);
-        let result = dst.wrapping_sub(src);
-        set_flags_sub(&mut cpu.sr, src, dst, result, size);
+        let result = flags_sub(&mut cpu.sr, src, dst, size);
         match size {
             InstructionSize::Byte => cpu.d[reg] = (cpu.d[reg] & !0xFF) | (result & 0xFF),
             InstructionSize::Word => cpu.d[reg] = (cpu.d[reg] & !0xFFFF) | (result & 0xFFFF),
@@ -1400,8 +1290,7 @@ fn exec_sub(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
         // <ea> - Dn -> <ea> (actually: <ea> := <ea> - Dn)
         let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
         let src = mask_value(cpu.d[reg], size);
-        let result = dst.wrapping_sub(src);
-        set_flags_sub(&mut cpu.sr, src, dst, result, size);
+        let result = flags_sub(&mut cpu.sr, src, dst, size);
         match ea {
             AddressingMode::DataDirect(r) => match size {
                 InstructionSize::Byte => {
@@ -1440,8 +1329,7 @@ fn exec_subi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     };
     let ea = src_ea(opcode);
     let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
-    let result = dst.wrapping_sub(imm);
-    set_flags_sub(&mut cpu.sr, imm, dst, result, size);
+    let result = flags_sub(&mut cpu.sr, imm, dst, size);
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
@@ -1472,8 +1360,7 @@ fn exec_subq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         AddressingMode::DataDirect(reg) => {
             let dst = mask_value(cpu.d[reg as usize], size);
-            let result = dst.wrapping_sub(imm);
-            set_flags_sub(&mut cpu.sr, imm, dst, result, size);
+            let result = flags_sub(&mut cpu.sr, imm, dst, size);
             match size {
                 InstructionSize::Byte => {
                     cpu.d[reg as usize] = (cpu.d[reg as usize] & !0xFF) | (result & 0xFF);
@@ -1486,8 +1373,7 @@ fn exec_subq(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         }
         _ => {
             let (dst, addr) = read_ea_with_addr(cpu, ea, size, bus);
-            let result = dst.wrapping_sub(imm);
-            set_flags_sub(&mut cpu.sr, imm, dst, result, size);
+            let result = flags_sub(&mut cpu.sr, imm, dst, size);
             write_to_addr(bus, addr, size, result);
         }
     }
@@ -1498,20 +1384,12 @@ fn exec_subx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let rx = ((opcode >> 9) & 7) as u8;
     let ry = (opcode & 7) as u8;
     let rm = (opcode >> 3) & 1;
-    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
+    let x_bit = cpu.sr.flag(StatusRegister::X);
 
     if rm == 0 {
         let src = mask_value(cpu.d[ry as usize], size);
         let dst = mask_value(cpu.d[rx as usize], size);
-        let result = dst.wrapping_sub(src).wrapping_sub(x_bit);
-        let old_z = cpu.sr.flag(StatusRegister::Z);
-        set_flags_subx(&mut cpu.sr, src, dst, x_bit, result, size);
-        // SUBX: Z is only cleared, never set (sticky for multi-precision)
-        if mask_value(result, size) == 0 {
-            cpu.sr.set_flag(StatusRegister::Z, old_z);
-        } else {
-            cpu.sr.set_flag(StatusRegister::Z, false);
-        }
+        let result = flags_subx(&mut cpu.sr, src, dst, x_bit, size);
         match size {
             InstructionSize::Byte => {
                 cpu.d[rx as usize] = (cpu.d[rx as usize] & !0xFF) | (result & 0xFF);
@@ -1528,14 +1406,7 @@ fn exec_subx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
         let dst_ea = AddressingMode::AddrPreDec(rx);
         let src = read_ea(cpu, src_ea, size, bus);
         let (dst, addr) = read_ea_with_addr(cpu, dst_ea, size, bus);
-        let result = dst.wrapping_sub(src).wrapping_sub(x_bit);
-        let old_z = cpu.sr.flag(StatusRegister::Z);
-        set_flags_subx(&mut cpu.sr, src, dst, x_bit, result, size);
-        if mask_value(result, size) == 0 {
-            cpu.sr.set_flag(StatusRegister::Z, old_z);
-        } else {
-            cpu.sr.set_flag(StatusRegister::Z, false);
-        }
+        let result = flags_subx(&mut cpu.sr, src, dst, x_bit, size);
         write_to_addr(bus, addr, size, result);
         // SUBX -(Ay),-(Ax) memory form (MC68000UM): 18 (b/w) / 30 (long).
         if size == InstructionSize::Long {
@@ -1627,8 +1498,10 @@ fn exec_divu(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 fn exec_divs(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let reg = ((opcode >> 9) & 7) as usize;
     let ea = src_ea(opcode);
-    let divisor = i32::from(read_ea(cpu, ea, InstructionSize::Word, bus) as i16);
-    let dividend = cpu.d[reg] as i32;
+    // Divide in i64: 0x8000_0000 / -1 overflows i32 (and would panic), but is
+    // an ordinary 16-bit quotient overflow on the 68000.
+    let divisor = i64::from(read_ea(cpu, ea, InstructionSize::Word, bus) as i16);
+    let dividend = i64::from(cpu.d[reg] as i32);
 
     if divisor == 0 {
         let c = 38 + ea_calc_cycles(ea, InstructionSize::Word);
@@ -1673,8 +1546,7 @@ fn exec_clr(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
 fn exec_neg(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let (val, addr) = read_ea_with_addr(cpu, ea, size, bus);
-    let result = 0u32.wrapping_sub(val);
-    set_flags_sub(&mut cpu.sr, val, 0, result, size);
+    let result = flags_sub(&mut cpu.sr, val, 0, size);
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
@@ -1694,16 +1566,8 @@ fn exec_neg(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
 fn exec_negx(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let (val, addr) = read_ea_with_addr(cpu, ea, size, bus);
-    let x_bit: u32 = u32::from(cpu.sr.flag(StatusRegister::X));
-    let result = 0u32.wrapping_sub(val).wrapping_sub(x_bit);
-    let old_z = cpu.sr.flag(StatusRegister::Z);
-    set_flags_subx(&mut cpu.sr, val, 0, x_bit, result, size);
-    // NEGX: Z is only cleared, never set (sticky for multi-precision)
-    if mask_value(result, size) == 0 {
-        cpu.sr.set_flag(StatusRegister::Z, old_z);
-    } else {
-        cpu.sr.set_flag(StatusRegister::Z, false);
-    }
+    let x_bit = cpu.sr.flag(StatusRegister::X);
+    let result = flags_subx(&mut cpu.sr, val, 0, x_bit, size);
     match ea {
         AddressingMode::DataDirect(r) => match size {
             InstructionSize::Byte => {
@@ -2397,8 +2261,7 @@ fn exec_cmp(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bus
     let ea = src_ea(opcode);
     let src = read_ea(cpu, ea, size, bus);
     let dst = mask_value(cpu.d[reg], size);
-    let result = dst.wrapping_sub(src);
-    set_flags_cmp(&mut cpu.sr, src, dst, result, size);
+    flags_cmp(&mut cpu.sr, src, dst, size);
     // CMP <ea>,Dn: byte/word = 4+ea, long = 6+ea (no +2 reg/imm bonus).
     alu_ea_to_dn_cycles(ea, size, false)
 }
@@ -2408,8 +2271,7 @@ fn exec_cmpa(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let ea = src_ea(opcode);
     let src = sign_extend(read_ea(cpu, ea, size, bus), size);
     let dst = cpu.read_a(reg);
-    let result = dst.wrapping_sub(src);
-    set_flags_cmp(&mut cpu.sr, src, dst, result, InstructionSize::Long);
+    flags_cmp(&mut cpu.sr, src, dst, InstructionSize::Long);
     // CMPA: 6 + ea for both word and long, no reg/imm +2 (MC68000UM).
     cmpa_cycles(ea, size)
 }
@@ -2422,8 +2284,7 @@ fn exec_cmpi(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     };
     let ea = src_ea(opcode);
     let dst = read_ea(cpu, ea, size, bus);
-    let result = dst.wrapping_sub(imm);
-    set_flags_cmp(&mut cpu.sr, imm, dst, result, size);
+    flags_cmp(&mut cpu.sr, imm, dst, size);
     // CMPI: Dn byte/word = 8, long = 14; memory byte/word = 8+ea, long = 12+ea.
     cmpi_cycles(ea, size)
 }
@@ -2433,8 +2294,7 @@ fn exec_cmpm(cpu: &mut Cpu, opcode: u16, size: InstructionSize, bus: &mut dyn Bu
     let ax = ((opcode >> 9) & 7) as u8;
     let src = read_ea(cpu, AddressingMode::AddrPostInc(ay), size, bus);
     let dst = read_ea(cpu, AddressingMode::AddrPostInc(ax), size, bus);
-    let result = dst.wrapping_sub(src);
-    set_flags_cmp(&mut cpu.sr, src, dst, result, size);
+    flags_cmp(&mut cpu.sr, src, dst, size);
     if size == InstructionSize::Long {
         20
     } else {

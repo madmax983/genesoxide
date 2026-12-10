@@ -13,6 +13,8 @@
 
 pub mod decode;
 pub mod execute;
+#[cfg(test)]
+mod prop_tests;
 
 pub use decode::{Instruction, decode};
 pub use execute::{Bus, execute_instruction};
