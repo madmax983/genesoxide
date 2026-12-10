@@ -162,6 +162,9 @@ fn grid() {
             Press(Button::Down),
             Press(Button::A),
             SETTLE,
+            // "Display Mode" dialog: keep 320x224.
+            Press(Button::A),
+            SETTLE,
         ],
     );
 }
@@ -186,6 +189,7 @@ fn striped_sprites() {
 fn checkerboard() {
     let mut script = vec![BOOT, Press(Button::Down), Press(Button::A), SETTLE];
     script.extend(std::iter::repeat_n(Press(Button::Down), 7));
-    script.extend([Press(Button::A), SETTLE]);
+    // Second A answers the "Display Mode" dialog with 320x224.
+    script.extend([Press(Button::A), SETTLE, Press(Button::A), SETTLE]);
     check_scene("checkerboard", &script);
 }
