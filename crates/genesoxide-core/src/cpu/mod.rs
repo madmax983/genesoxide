@@ -9,9 +9,12 @@
 //!
 //! In the Genesis, it runs at ~7.67 MHz (master clock / 7).
 
+mod alu;
 mod decode;
 mod engine;
 pub mod execute;
+#[cfg(test)]
+mod prop_tests;
 
 pub use decode::{AddressingMode, Instruction, InstructionSize, decode};
 pub use engine::Cpu;

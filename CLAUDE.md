@@ -58,8 +58,9 @@ audio is generated, not silent.
   effective-address categories), `verus/vdp_command.rs` (VDP control-port command latch:
   invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
   save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
-  mode 2 pattern/sprite geometry) and `verus/vdp_dma.rs` (DMA length, 128 KB source window,
-  end-of-DMA source registers, fill/copy `addr ^ 1`).
+  mode 2 pattern/sprite geometry), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
+  end-of-DMA source registers, fill/copy `addr ^ 1`) and `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
+  value and flags as integer arithmetic; condition codes after CMP mean their comparison).
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -79,8 +80,11 @@ audio is generated, not silent.
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `vdp_command`, `vdp_interlace` and `vdp_dma` have property tests of
-  their invariants. Proptests on CPU instruction semantics are still aspirational.
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace` and `vdp_dma` have
+  property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
+  registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
+  DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the
+  SR. See `docs/adr/0008-cpu-alu-proof-and-instruction-proptests.md`.
 
 ## Key Constants
 
