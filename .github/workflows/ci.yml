@@ -72,7 +72,7 @@ jobs:
   # files), fetched at the commit pinned in scripts/fetch-sst-corpus.sh. The
   # committed subset above gives fast per-opcode signal; this job gates every
   # vector the core can run (exception frames and the documented LINK A7
-  # divergence are skipped, see docs/adr/0008-test-rom-corpora.md).
+  # divergence are skipped, see docs/adr/0009-test-rom-corpora.md).
   m68k-corpus:
     runs-on: ubuntu-latest
     steps:

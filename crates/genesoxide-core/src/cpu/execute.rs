@@ -1609,7 +1609,7 @@ fn exec_divu(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         // Overflow: register unchanged, V=1, C=0, N=1, Z=0. The PRM calls
         // N/Z undefined; MAME's microcoded 68000 (the MIT SingleStepTests
         // m68000 corpus) sets N and clears Z, and GPGX sets N because Blood
-        // Shot depends on it. See docs/adr/0008-test-rom-corpora.md.
+        // Shot depends on it. See docs/adr/0009-test-rom-corpora.md.
         cpu.sr.set_flag(StatusRegister::V, true);
         cpu.sr.set_flag(StatusRegister::N, true);
         cpu.sr.set_flag(StatusRegister::Z, false);

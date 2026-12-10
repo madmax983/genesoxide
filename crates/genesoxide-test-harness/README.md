@@ -84,7 +84,7 @@ load it as 320x224 RGBA in any image tool.
 
 Two freely licensed ROMs run through the real core. CI builds them from pinned
 commits; this repository never contains their binaries. See
-`docs/adr/0008-test-rom-corpora.md`.
+`docs/adr/0009-test-rom-corpora.md`.
 
 | Test | ROM | License | How CI gets it | Asserts |
 |------|-----|---------|----------------|---------|

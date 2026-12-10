@@ -1,4 +1,4 @@
-# ADR 0008: Freely licensed CPU corpora and test ROMs in CI
+# ADR 0009: Freely licensed CPU corpora and test ROMs in CI
 
 - **Status:** Accepted (2026-12-10)
 - **Context:** Mark asked whether there are golden test ROMs we can fetch and

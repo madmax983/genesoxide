@@ -108,4 +108,4 @@ cargo test -p genesoxide-test-harness
 Third-party ROMs are built in CI from pinned commits and never committed; tests read
 them from `GENESOXIDE_BCD_VERIFIER_ROM` / `GENESOXIDE_240P_ROM`. 68000 vectors are
 from SingleStepTests/m68000; `LINK A7` is a documented divergence (core follows GPGX).
-See `docs/adr/0008-test-rom-corpora.md`.
+See `docs/adr/0009-test-rom-corpora.md`.

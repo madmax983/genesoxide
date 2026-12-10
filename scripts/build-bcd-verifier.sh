@@ -8,7 +8,7 @@
 #
 # The ROM (GPL-3) and the assembler it needs (Macroassembler AS, GPL-2) are
 # built from pinned commits and never committed to this repository. CI runs
-# this in the `test-roms` job; see docs/adr/0008-test-rom-corpora.md.
+# this in the `test-roms` job; see docs/adr/0009-test-rom-corpora.md.
 #
 # Requirements: bash, git, make, gcc, g++.
 set -euo pipefail

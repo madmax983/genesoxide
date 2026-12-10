@@ -14,7 +14,7 @@ test vectors, consumed by `crates/genesoxide-test-harness/tests/m68k_suite.rs`.
 - Path in upstream: `v1/<OP>.json.bin`.
 
 Until 2026-12 these vectors came from SingleStepTests/680x0, which has no
-license file. See `docs/adr/0008-test-rom-corpora.md`.
+license file. See `docs/adr/0009-test-rom-corpora.md`.
 
 ## What is vendored
 

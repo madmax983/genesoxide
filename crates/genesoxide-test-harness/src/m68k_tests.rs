@@ -506,7 +506,7 @@ const LINK_A7: u32 = 0x4E57;
 /// The one case is `LINK A7`: MAME's microcoded core (which generated the
 /// corpus) pushes A7's value from before the decrement, while GPGX (and the
 /// older 680x0 corpus) push the decremented A7. See
-/// `docs/adr/0008-test-rom-corpora.md`.
+/// `docs/adr/0009-test-rom-corpora.md`.
 #[must_use]
 pub const fn is_reference_divergence(test: &TestCase) -> bool {
     test.initial.prefetch[0] == LINK_A7
