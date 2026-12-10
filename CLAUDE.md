@@ -102,6 +102,14 @@ cargo test -p genesoxide-test-harness
 
 ## Test Tiers
 
-1. CPU instruction tests (68kTT, Flamewing) — gate before VDP
-2. VDP register/rendering tests — golden frame comparison
+1. CPU instruction tests — gate before VDP: SingleStepTests 68000 (MIT, vendored
+   subset + full corpus in the `m68k-corpus` CI job) and Z80 (MIT), plus
+   Flamewing's BCD verifier ROM (GPL-3, built in CI)
+2. VDP register/rendering tests — golden frame comparison (`RomBuilder` scenes and
+   the 240p Test Suite, GPL-2, built in CI)
 3. Full game: Sonic the Hedgehog boots and plays
+
+Third-party ROMs are built in CI from pinned commits and never committed; tests read
+them from `GENESOXIDE_BCD_VERIFIER_ROM` / `GENESOXIDE_240P_ROM`. 68000 vectors are
+from SingleStepTests/m68000; `LINK A7` is a documented divergence (core follows GPGX).
+See `docs/adr/0009-test-rom-corpora.md`.

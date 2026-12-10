@@ -25,17 +25,10 @@ fn full_data_dir() -> PathBuf {
     manifest.join("../../tests/m68000-tests-full/v1")
 }
 
-/// Committed vendored opcode files (converted from the SingleStepTests 680x0
-/// corpus by `examples/sst_json2bin.rs`). These MUST be present in a clean
+/// Committed vendored opcode files: the first 150 vectors of each file in the
+/// MIT-licensed SingleStepTests/m68000 corpus (see `tests/m68000-tests/README.md`
+/// and `scripts/fetch-sst-corpus.sh`). These MUST be present in a clean
 /// checkout — a missing one is a hard failure, not a silent skip.
-///
-/// NOTE: four opcodes (BSET, BTST, LINK, DIVU) that were previously EXCLUDED for
-/// known core discrepancies are now FIXED in the 68000 core and vendored/covered
-/// here at 100%:
-///   * BSET / BTST — bit-op cycle counts corrected (BTST Dn,#imm = 10; BSET
-///     register-dest is bit-dependent 6/8·10/12).
-///   * LINK        — the `LINK A7` quirk now pushes the decremented SP (SP-4).
-///   * DIVU        — overflow now PRESERVES the incoming N/Z flags.
 const VENDORED: &[&str] = &[
     "ABCD.json.bin",
     "ADD.w.json.bin",
@@ -70,6 +63,12 @@ const VENDORED: &[&str] = &[
     "SWAP.json.bin",
     "Scc.json.bin",
     "TST.l.json.bin",
+    "BCHG.json.bin",
+    "BCLR.json.bin",
+    "MOVEtoSR.json.bin",
+    "MOVEtoCCR.json.bin",
+    "NBCD.json.bin",
+    "SBCD.json.bin",
 ];
 
 /// Helper: run all test cases from a single .json.bin file.
@@ -97,14 +96,14 @@ fn run_instruction_tests(filename: &str) {
     let all = m68k_tests::load_test_file(&path);
     let skipped = all
         .iter()
-        .filter(|t| m68k_tests::is_exception_test(t))
+        .filter(|t| m68k_tests::is_skipped_vector(t))
         .count();
     let (passed, failed, failures) = m68k_tests::run_test_file_filtered(&path, 10, true);
     let total = passed + failed;
 
     if failed > 0 {
         let mut msg = format!(
-            "\n{filename}: {failed}/{total} FAILED ({skipped} exception vectors skipped)\n"
+            "\n{filename}: {failed}/{total} FAILED ({skipped} exception/divergence vectors skipped)\n"
         );
         for f in &failures {
             let _ = write!(msg, "\n  Test: {}\n", f.test_name);
@@ -126,7 +125,9 @@ fn run_instruction_tests(filename: &str) {
         panic!("{msg}");
     }
 
-    eprintln!("{filename}: {passed}/{total} passed ({skipped} exception vectors skipped)");
+    eprintln!(
+        "{filename}: {passed}/{total} passed ({skipped} exception/divergence vectors skipped)"
+    );
 }
 
 // ── Smoke tests — simplest instructions first ───────────────────────────
@@ -872,14 +873,22 @@ fn full_suite() {
 }
 
 /// Runs all tests but skips exception-generating cases (address errors,
-/// privilege violations). This reveals non-exception bugs in the executor.
+/// privilege violations) and documented reference divergences. This is the
+/// CI gate for the full corpus (the `m68k-corpus` job).
 /// Use: `cargo test -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --nocapture --ignored`
 #[test]
 #[ignore = "full upstream corpus; run explicitly with --ignored"]
 fn no_exception_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
-    // `scripts/fetch-sst-corpus.sh --full`.
+    // `scripts/fetch-sst-corpus.sh --full` (or `--m68k-full`, as CI does).
     let dir = full_data_dir();
+    // CI sets GENESOXIDE_REQUIRE_CORPUS so a failed fetch fails the job
+    // instead of passing with nothing tested.
+    assert!(
+        dir.exists() || std::env::var_os("GENESOXIDE_REQUIRE_CORPUS").is_none(),
+        "GENESOXIDE_REQUIRE_CORPUS is set but {} is missing",
+        dir.display()
+    );
     if !dir.exists() {
         eprintln!(
             "Skipping m68k no-exception suite: directory not found at {}. \
@@ -909,7 +918,7 @@ fn no_exception_suite() {
         let all_tests = m68k_tests::load_test_file(&path);
         let skipped = all_tests
             .iter()
-            .filter(|t| m68k_tests::is_exception_test(t))
+            .filter(|t| m68k_tests::is_skipped_vector(t))
             .count();
         total_skipped += skipped;
 
@@ -919,7 +928,7 @@ fn no_exception_suite() {
 
         if failed > 0 {
             eprintln!(
-                "FAIL  {filename}: {failed}/{} failed ({skipped} exception tests skipped)",
+                "FAIL  {filename}: {failed}/{} failed ({skipped} exception/divergence vectors skipped)",
                 passed + failed
             );
             for f in &failures {
@@ -932,7 +941,7 @@ fn no_exception_suite() {
             failed_instructions.push(filename.to_string());
         } else {
             eprintln!(
-                "PASS  {filename}: {passed}/{passed} passed ({skipped} exception tests skipped)"
+                "PASS  {filename}: {passed}/{passed} passed ({skipped} exception/divergence vectors skipped)"
             );
         }
     }
@@ -950,5 +959,10 @@ fn no_exception_suite() {
     }
     eprintln!("════════════════════════════════════════════");
 
+    assert!(
+        std::env::var_os("GENESOXIDE_REQUIRE_CORPUS").is_none() || entries.len() >= 120,
+        "expected the full corpus (~127 files), found {}",
+        entries.len()
+    );
     assert_eq!(total_failed, 0, "{total_failed} non-exception tests failed");
 }

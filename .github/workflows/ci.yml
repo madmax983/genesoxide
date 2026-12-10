@@ -68,6 +68,140 @@ jobs:
       - name: Coverage summary (honest skip report)
         run: cargo test -p genesoxide-test-harness --test coverage_summary -- --nocapture
 
+  # Full MIT-licensed SingleStepTests/m68000 corpus (~317k vectors, 127 opcode
+  # files), fetched at the commit pinned in scripts/fetch-sst-corpus.sh. The
+  # committed subset above gives fast per-opcode signal; this job gates every
+  # vector the core can run (exception frames and the documented LINK A7
+  # divergence are skipped, see docs/adr/0009-test-rom-corpora.md).
+  m68k-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch full 68000 corpus
+        run: scripts/fetch-sst-corpus.sh --m68k-full
+
+      - name: Run full 68000 corpus
+        env:
+          GENESOXIDE_REQUIRE_CORPUS: "1"
+        run: cargo test --release -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --ignored --nocapture
+
+  # The 240p Test Suite (GPL-2) only builds with the 2014 SGDK 1.11 fork, whose
+  # toolchain ships as Windows binaries, so it is built the way its author's
+  # own CI builds it. The ROM is cached by the pinned commits and handed to the
+  # test-roms job as an artifact; it is never committed.
+  build-240p:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      SUITE_COMMIT: 94e6f1a35752bb0365dcd60befb171ad5019af14
+      SGDK_COMMIT: ea1e49d156ec071c8759517a56d781cce8543d6c
+    steps:
+      - name: Restore cached ROM
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: rom-240p
+          key: rom-240p-${{ env.SUITE_COMMIT }}-${{ env.SGDK_COMMIT }}
+
+      - name: Checkout 240p Test Suite
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ArtemioUrbina/240pTestSuite
+          ref: ${{ env.SUITE_COMMIT }}
+          path: suite
+          persist-credentials: false
+
+      - name: Checkout SGDK 1.11 (240p fork)
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ArtemioUrbina/SGDK_1_11_Suite
+          ref: ${{ env.SGDK_COMMIT }}
+          path: sgdk
+          persist-credentials: false
+
+      - name: Build ROM
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: cmd
+        working-directory: suite/240psuite/Genesis/240p
+        run: |
+          set GDK=%GITHUB_WORKSPACE:\=/%/sgdk
+          set GDK_WIN=%GITHUB_WORKSPACE%\sgdk
+          set SCD_LOADER=%CD:\=/%/segacdfiles/LukeProjectCD
+          PATH %GDK_WIN%\bin;%PATH%
+          rem SGDK 1.11's cygwin make sometimes dies on a fork error; retry.
+          set count=10
+          :retry
+          call make -f %GDK_WIN%\makefile.gen
+          if %errorlevel%==0 goto built
+          set /a count=%count%-1
+          if %count% gtr 0 goto retry
+          exit /b 1
+          :built
+          if not exist ..\..\..\..\rom-240p mkdir ..\..\..\..\rom-240p
+          copy /y out\240pSuite-1.XX.bin ..\..\..\..\rom-240p\240pSuite.bin
+
+      - name: Upload ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: rom-240p
+          path: rom-240p/240pSuite.bin
+          if-no-files-found: error
+          retention-days: 7
+
+  # Freely licensed test ROMs, built from pinned commits (never committed) and
+  # run through the real core: Flamewing's BCD verifier (GPL-3) and the 240p
+  # Test Suite (GPL-2) golden screens. GENESOXIDE_REQUIRE_TEST_ROMS turns a
+  # missing ROM into a failure instead of a skip.
+  test-roms:
+    runs-on: ubuntu-latest
+    needs: build-240p
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Restore cached BCD verifier ROM
+        id: bcd-cache
+        uses: actions/cache@v4
+        with:
+          path: test-roms/68k-bcd-verifier/bcd-verifier.bin
+          key: rom-bcd-${{ hashFiles('scripts/build-bcd-verifier.sh') }}
+
+      - name: Build BCD verifier ROM
+        if: steps.bcd-cache.outputs.cache-hit != 'true'
+        run: scripts/build-bcd-verifier.sh test-roms
+
+      - name: Download 240p Test Suite ROM
+        uses: actions/download-artifact@v4
+        with:
+          name: rom-240p
+          path: test-roms/240p
+
+      - name: Run test ROMs
+        env:
+          GENESOXIDE_REQUIRE_TEST_ROMS: "1"
+          GENESOXIDE_BCD_VERIFIER_ROM: ${{ github.workspace }}/test-roms/68k-bcd-verifier/bcd-verifier.bin
+          GENESOXIDE_240P_ROM: ${{ github.workspace }}/test-roms/240p/240pSuite.bin
+        run: |
+          cargo test --release -p genesoxide-test-harness --test bcd_verifier -- --nocapture
+          cargo test --release -p genesoxide-test-harness --test suite_240p -- --nocapture
+
   # Formal verification: Verus proofs of the safety properties of small,
   # critical state machines (see verus/). Each file mirrors a runtime module
   # and proves its contracts; the runtime module's proptests cover the same
@@ -96,17 +230,9 @@ jobs:
             echo "::endgroup::"
           done
 
-# ── Opt-in: full SingleStepTests corpus ─────────────────────────────────────
-# The vendored subsets above give per-opcode CI signal. To validate against the
-# FULL upstream corpus (~300k cases per instruction, gitignored, not fetched by
-# default), run a job like the following. Left commented because it downloads a
-# large dataset and is not part of the default gate:
+# ── Opt-in: full Z80 SingleStepTests corpus ─────────────────────────────────
+# The full 68000 corpus runs in the m68k-corpus job above. The full Z80 corpus
+# (~1.6M vectors) stays opt-in:
 #
-#   full-corpus:
-#     runs-on: ubuntu-latest
-#     steps:
-#       - uses: actions/checkout@v4
-#       - uses: dtolnay/rust-toolchain@stable
-#       - run: scripts/fetch-sst-corpus.sh --full
-#       - run: cargo test -p genesoxide-test-harness --test m68k_suite full_suite -- --ignored --nocapture
-#       - run: cargo test -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
+#   scripts/fetch-sst-corpus.sh --full
+#   cargo test -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture

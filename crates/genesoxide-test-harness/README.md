@@ -79,3 +79,30 @@ The pixel assertions still run while blessing, so goldens can only be written if
 the render already satisfies the VDP rules. Review the resulting `.rgba` diff
 before committing. Goldens are raw RGBA (no PNG dependency); to eyeball one,
 load it as 320x224 RGBA in any image tool.
+
+## Third-party test ROMs (built in CI, never committed)
+
+Two freely licensed ROMs run through the real core. CI builds them from pinned
+commits; this repository never contains their binaries. See
+`docs/adr/0009-test-rom-corpora.md`.
+
+| Test | ROM | License | How CI gets it | Asserts |
+|------|-----|---------|----------------|---------|
+| `tests/bcd_verifier.rs` | [Flamewing's 68k BCD verifier](https://github.com/flamewing/68k-bcd-verifier) | GPL-3 | `scripts/build-bcd-verifier.sh` (Macroassembler AS + make), job `test-roms` | zero ABCD/SBCD/NBCD value or flag errors over every input |
+| `tests/suite_240p.rs` | [240p Test Suite](https://github.com/ArtemioUrbina/240pTestSuite) | GPL-2 | SGDK 1.11 fork on `windows-latest`, job `build-240p` | scripted menu screens match `tests/goldens/240p/*.rgba` |
+
+Each test reads its ROM path from an environment variable and skips without it:
+
+```sh
+scripts/build-bcd-verifier.sh /tmp/test-roms   # prints the ROM path
+GENESOXIDE_BCD_VERIFIER_ROM=/tmp/test-roms/68k-bcd-verifier/bcd-verifier.bin \
+  cargo test --release -p genesoxide-test-harness --test bcd_verifier -- --nocapture
+
+# The 240p ROM is the `rom-240p` artifact of a CI run.
+GENESOXIDE_240P_ROM=/path/to/240pSuite.bin \
+  cargo test --release -p genesoxide-test-harness --test suite_240p -- --nocapture
+```
+
+`GENESOXIDE_REQUIRE_TEST_ROMS=1` (set in CI) turns a missing ROM into a
+failure. Regenerate the 240p goldens after an intentional rendering change with
+`GENESOXIDE_BLESS=1`, and look at the result before committing it.
