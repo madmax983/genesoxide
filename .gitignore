@@ -25,3 +25,6 @@ tests/z80-tests/
 # m68k single-step test vectors — full opt-in corpus (downloaded, not checked in).
 # NOTE: the committed vendored subset lives under tests/m68000-tests/.
 tests/m68000-tests-full/
+
+# Third-party test ROMs built by scripts/build-bcd-verifier.sh / CI (GPL, never committed).
+test-roms/

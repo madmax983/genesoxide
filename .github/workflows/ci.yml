@@ -198,6 +198,7 @@ jobs:
           GENESOXIDE_REQUIRE_TEST_ROMS: "1"
           GENESOXIDE_BCD_VERIFIER_ROM: ${{ github.workspace }}/test-roms/68k-bcd-verifier/bcd-verifier.bin
           GENESOXIDE_240P_ROM: ${{ github.workspace }}/test-roms/240p/240pSuite.bin
+          GENESOXIDE_240P_DUMP: "1"
         run: |
           cargo test --release -p genesoxide-test-harness --test bcd_verifier -- --nocapture
           cargo test --release -p genesoxide-test-harness --test suite_240p -- --nocapture
