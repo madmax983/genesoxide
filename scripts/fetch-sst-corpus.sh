@@ -13,10 +13,12 @@
 #                               written as plain JSON to
 #                               tests/z80-tests-vendored/v1/v1/<op>.json
 #                             - m68k: first 150 vectors of a curated opcode set,
-#                               converted to the binary .json.bin format at
+#                               truncated (format unchanged) to
 #                               tests/m68000-tests/v1/<OP>.json.bin
 #                           These directories ARE committed; this mode only needs
 #                           to be run to refresh/extend them.
+#
+#   --m68k-full             Fetch only the full 68000 corpus (used by CI).
 #
 #   --full                  Fetch the ENTIRE upstream corpora (all opcodes, all
 #                           vectors) into GITIGNORED directories used by the
@@ -30,12 +32,11 @@
 #
 # Sources:
 #   z80    github.com/SingleStepTests/z80        (v1/<name>.json, uncompressed, MIT)
-#   680x0  github.com/SingleStepTests/680x0      (68000/v1/<name>.json.gz, gzipped;
-#                                                  NO explicit upstream LICENSE — see
-#                                                  tests/m68000-tests/README.md)
+#   m68000 github.com/SingleStepTests/m68000     (v1/<name>.json.bin, MIT, generated
+#                                                  from MAME's microcoded 68000; pinned
+#                                                  to M68K_COMMIT below)
 #
-# Requirements: bash, curl, python3, and (for m68k) the committed converter example
-#   cargo run -p genesoxide-test-harness --example sst_json2bin
+# Requirements: bash, curl, git, python3.
 #
 set -euo pipefail
 
@@ -44,9 +45,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 MODE="vendored"
-if [[ "${1:-}" == "--full" ]]; then
-    MODE="full"
-fi
+case "${1:-}" in
+    --full) MODE="full" ;;
+    --m68k-full) MODE="m68k-full" ;;
+esac
 
 # Vendored truncation (ignored in --full mode). z80 JSON is far bulkier per
 # vector than the packed m68k .json.bin, so it gets a smaller cap to keep the
@@ -55,9 +57,11 @@ M68K_MAX_VECTORS=150
 Z80_MAX_VECTORS=100
 
 Z80_RAW="https://raw.githubusercontent.com/SingleStepTests/z80/main/v1"
-M68K_RAW="https://raw.githubusercontent.com/SingleStepTests/680x0/main/68000/v1"
+# Pinned: the vendored subset and the CI full-corpus job must test the same data.
+M68K_COMMIT="64b253116a3de04aaac4346c43680960dc9b67e5"
+M68K_REPO="https://github.com/SingleStepTests/m68000"
+M68K_RAW="https://raw.githubusercontent.com/SingleStepTests/m68000/$M68K_COMMIT/v1"
 Z80_API="https://api.github.com/repos/SingleStepTests/z80/contents/v1"
-M68K_API="https://api.github.com/repos/SingleStepTests/680x0/contents/68000/v1"
 
 # ── Curated vendored opcode sets (representative coverage) ────────────────
 # z80: bare filenames WITHOUT the .json extension (spaces are literal here;
@@ -68,16 +72,15 @@ Z80_VENDORED=(
     "cb 00" "cb 40" "cb c0" "ed 42" "ed 41" "ed b0"
     "dd 21" "dd cb __ 46"
 )
-# m68k: upstream opcode base names (converter appends .json.bin on output).
-# NOTE: BTST/BSET (cycle timing), LINK (LINK A7 quirk) and DIVU (overflow N/Z)
-# were previously omitted for known core discrepancies; those core bugs are now
-# fixed, so the four opcodes are vendored and covered at 100%.
+# m68k: upstream opcode base names (.json.bin is appended). Must match the
+# VENDORED list in crates/genesoxide-test-harness/tests/m68k_suite.rs.
 M68K_VENDORED=(
     "MOVE.b" "MOVE.l" "MOVEA.l" "MOVEM.l" "ADD.w" "ADDA.l" "SUB.w" "ADDX.w"
     "CMP.l" "AND.w" "OR.l" "EOR.w" "NOT.l" "ASL.w" "LSR.l" "ROXL.w"
     "Bcc" "DBcc" "JSR" "RTS" "PEA" "Scc" "SWAP"
     "EXG" "LEA" "TST.l" "CLR.w" "MULU" "ABCD"
     "BTST" "BSET" "LINK" "DIVU"
+    "BCHG" "BCLR" "MOVEtoSR" "MOVEtoCCR" "NBCD" "SBCD"
 )
 
 # URL-encode spaces (the only special char in these names) as %20.
@@ -86,9 +89,25 @@ urlenc() { printf '%s' "$1" | sed 's/ /%20/g'; }
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
-convert_m68k() { # <in.json.gz> <out.json.bin> [max]
-    local in="$1" out="$2" max="${3:-}"
-    ( cd "$ROOT" && cargo run -q -p genesoxide-test-harness --example sst_json2bin -- "$in" "$out" $max )
+# Keep the first N tests of a packed m68000 .json.bin file. Each test block's
+# first u32 is its total length, so blocks are copied without decoding.
+truncate_m68k() { # <in.json.bin> <out.json.bin> <n>
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import struct, sys
+src, dst, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = open(src, "rb").read()
+magic, total = struct.unpack_from("<II", data, 0)
+assert magic == 0x1A3F5D71, "not an m68000 .json.bin file"
+keep = min(n, total)
+pos = 8
+for _ in range(keep):
+    size, test_magic = struct.unpack_from("<II", data, pos)
+    assert test_magic == 0xABC12367, "bad test block"
+    pos += size
+with open(dst, "wb") as f:
+    f.write(struct.pack("<II", magic, keep))
+    f.write(data[8:pos])
+PY
 }
 
 # Truncate a JSON array file to its first N elements (in place) via python3.
@@ -120,11 +139,10 @@ fetch_m68k_vendored() {
     local outdir="$ROOT/tests/m68000-tests/v1"
     mkdir -p "$outdir"
     for op in "${M68K_VENDORED[@]}"; do
-        local enc; enc="$(urlenc "$op")"
-        local gz="$tmpdir/$op.json.gz"
+        local raw="$tmpdir/$op.json.bin"
         echo "m68k $op.json.bin"
-        curl -fsSL "$M68K_RAW/$enc.json.gz" -o "$gz"
-        convert_m68k "$gz" "$outdir/$op.json.bin" "$M68K_MAX_VECTORS"
+        curl -fsSL "$M68K_RAW/$op.json.bin" -o "$raw"
+        truncate_m68k "$raw" "$outdir/$op.json.bin" "$M68K_MAX_VECTORS"
     done
 }
 
@@ -148,17 +166,14 @@ fetch_z80_full() {
 
 fetch_m68k_full() {
     local outdir="$ROOT/tests/m68000-tests-full/v1"   # gitignored
+    local clone="$tmpdir/m68000"
+    echo "Fetching full 68000 corpus at $M68K_COMMIT…"
+    git init -q "$clone"
+    git -C "$clone" fetch -q --depth 1 "$M68K_REPO" "$M68K_COMMIT"
+    git -C "$clone" checkout -q FETCH_HEAD
     mkdir -p "$outdir"
-    echo "Enumerating full 68000 corpus…"
-    while IFS= read -r name; do
-        [[ "$name" == *.json.gz ]] || continue
-        local base="${name%.json.gz}"
-        local enc; enc="$(urlenc "$base")"
-        local gz="$tmpdir/$base.json.gz"
-        echo "m68k $base.json.bin"
-        curl -fsSL "$M68K_RAW/$enc.json.gz" -o "$gz"
-        convert_m68k "$gz" "$outdir/$base.json.bin"
-    done < <(list_api "$M68K_API")
+    cp "$clone"/v1/*.json.bin "$outdir"/
+    echo "m68k $(find "$outdir" -name '*.json.bin' | wc -l) files"
 }
 
 case "$MODE" in
@@ -170,6 +185,9 @@ case "$MODE" in
     full)
         echo "== FULL corpus (gitignored, opt-in) =="
         fetch_z80_full
+        fetch_m68k_full
+        ;;
+    m68k-full)
         fetch_m68k_full
         ;;
 esac

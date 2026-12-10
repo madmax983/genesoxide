@@ -65,6 +65,54 @@ pub fn compare_framebuffers(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+/// Environment variable that makes a missing external test ROM a hard failure.
+///
+/// CI's `test-roms` jobs set it, so a broken ROM build fails the job instead of
+/// passing with the test skipped.
+pub const REQUIRE_TEST_ROMS_ENV: &str = "GENESOXIDE_REQUIRE_TEST_ROMS";
+
+/// Environment variable holding the path of Flamewing's BCD verifier ROM.
+pub const BCD_VERIFIER_ROM_ENV: &str = "GENESOXIDE_BCD_VERIFIER_ROM";
+
+/// Environment variable holding the path of the 240p Test Suite ROM.
+pub const SUITE_240P_ROM_ENV: &str = "GENESOXIDE_240P_ROM";
+
+/// Loads an external (built-in-CI, never committed) test ROM named by `env_var`.
+///
+/// Returns `None` when the variable is unset, so local runs skip. When
+/// [`REQUIRE_TEST_ROMS_ENV`] is set, a missing variable or unreadable file
+/// panics instead.
+///
+/// # Panics
+///
+/// Panics if [`REQUIRE_TEST_ROMS_ENV`] is set and the ROM cannot be read.
+#[must_use]
+pub fn external_test_rom(env_var: &str) -> Option<Vec<u8>> {
+    let required = std::env::var_os(REQUIRE_TEST_ROMS_ENV).is_some();
+    let Some(path) = std::env::var_os(env_var) else {
+        assert!(
+            !required,
+            "{REQUIRE_TEST_ROMS_ENV} is set but {env_var} is not"
+        );
+        eprintln!(
+            "[genesoxide] {env_var} not set; skipping (see crates/genesoxide-test-harness/README.md)"
+        );
+        return None;
+    };
+    match std::fs::read(&path) {
+        Ok(rom) => Some(rom),
+        Err(e) => {
+            assert!(
+                !required,
+                "cannot read {env_var}={}: {e}",
+                Path::new(&path).display()
+            );
+            eprintln!("[genesoxide] cannot read {env_var}: {e}; skipping");
+            None
+        }
+    }
+}
+
 /// Loads a ROM from a file path, if it exists.
 ///
 /// Returns `None` if the file doesn't exist (test ROMs may not be present
@@ -90,9 +138,9 @@ use std::path::{Path, PathBuf};
 /// contain.
 ///
 /// Fewer than this means the committed data was stripped — a hard fail.
-/// The committed set is 33 opcodes (including the now-fixed BTST/BSET/LINK/DIVU);
-/// this floor keeps a small margin so a partial strip still fails loudly.
-pub const M68K_VENDORED_MIN: usize = 29;
+/// The committed set is 39 opcodes; this floor keeps a small margin so a
+/// partial strip still fails loudly.
+pub const M68K_VENDORED_MIN: usize = 35;
 /// Minimum number of committed z80 vendored opcode files a clean checkout MUST
 /// contain.
 pub const Z80_VENDORED_MIN: usize = 25;
@@ -222,8 +270,8 @@ pub fn coverage_report() -> String {
             "OPT-IN"
         },
         &format!(
-            "{m68k_full} files; fetch: scripts/fetch-sst-corpus.sh --full then \
-             --test m68k_suite full_suite -- --ignored"
+            "{m68k_full} files; CI job m68k-corpus; fetch: scripts/fetch-sst-corpus.sh \
+             --m68k-full then --test m68k_suite no_exception_suite -- --ignored"
         ),
     );
 
@@ -262,6 +310,26 @@ pub fn coverage_report() -> String {
         "ALWAYS-RUN",
         &format!("{goldens} committed .rgba scenes (video_golden)"),
     );
+
+    for (area, env_var, test) in [
+        (
+            "BCD verifier ROM (GPL-3)",
+            BCD_VERIFIER_ROM_ENV,
+            "bcd_verifier",
+        ),
+        (
+            "240p Test Suite ROM (GPL-2)",
+            SUITE_240P_ROM_ENV,
+            "suite_240p",
+        ),
+    ] {
+        let present = std::env::var_os(env_var).is_some_and(|p| Path::new(&p).exists());
+        row(
+            area,
+            if present { "ACTIVE" } else { "OPT-IN" },
+            &format!("built in CI job test-roms; set {env_var} to run --test {test}"),
+        );
+    }
 
     row(
         "sonic_boot (commercial)",

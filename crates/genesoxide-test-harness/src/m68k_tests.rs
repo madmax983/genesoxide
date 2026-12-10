@@ -497,13 +497,36 @@ pub const fn is_exception_test(test: &TestCase) -> bool {
     test.expected.ssp < test.initial.ssp
 }
 
+/// `LINK A7,#d16`: the only opcode where the corpus and GPGX disagree.
+const LINK_A7: u32 = 0x4E57;
+
+/// Returns true for a vector whose expected result is a documented reference
+/// divergence, where genesoxide follows Genesis Plus GX instead of the corpus.
+///
+/// The one case is `LINK A7`: MAME's microcoded core (which generated the
+/// corpus) pushes A7's value from before the decrement, while GPGX (and the
+/// older 680x0 corpus) push the decremented A7. See
+/// `docs/adr/0008-test-rom-corpora.md`.
+#[must_use]
+pub const fn is_reference_divergence(test: &TestCase) -> bool {
+    test.initial.prefetch[0] == LINK_A7
+}
+
+/// Returns true if a filtered run skips this vector: it raises an exception the
+/// core does not model, or it is a documented reference divergence.
+#[must_use]
+pub const fn is_skipped_vector(test: &TestCase) -> bool {
+    is_exception_test(test) || is_reference_divergence(test)
+}
+
 /// Runs all tests from a file. Returns (passed, failed, Vec<first N failures>).
 #[must_use]
 pub fn run_test_file(path: &Path, max_failures: usize) -> (usize, usize, Vec<TestFailure>) {
     run_test_file_filtered(path, max_failures, false)
 }
 
-/// Runs tests from a file, optionally skipping exception-generating tests.
+/// Runs tests from a file, optionally skipping the vectors [`is_skipped_vector`]
+/// selects (exceptions and documented reference divergences).
 /// Returns (passed, failed, Vec<first N failures>).
 #[must_use]
 pub fn run_test_file_filtered(
@@ -517,7 +540,7 @@ pub fn run_test_file_filtered(
     let mut failures = Vec::new();
 
     for test in &tests {
-        if skip_exceptions && is_exception_test(test) {
+        if skip_exceptions && is_skipped_vector(test) {
             continue;
         }
         match run_test(test) {

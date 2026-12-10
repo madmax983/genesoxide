@@ -1606,12 +1606,13 @@ fn exec_divu(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let remainder = dividend % divisor;
 
     if quotient > 0xFFFF {
-        // Overflow: register unchanged, V=1, C=0. N and Z are PRESERVED at
-        // their incoming values — the real MC68000 does not modify N/Z on a
-        // DIVU overflow. Empirically verified against all 625 SingleStepTests
-        // DIVU overflow vectors (initial N/Z == expected N/Z in every case;
-        // the "undefined" N=1/Z=0 used by some emulators does NOT match silicon).
+        // Overflow: register unchanged, V=1, C=0, N=1, Z=0. The PRM calls
+        // N/Z undefined; MAME's microcoded 68000 (the MIT SingleStepTests
+        // m68000 corpus) sets N and clears Z, and GPGX sets N because Blood
+        // Shot depends on it. See docs/adr/0008-test-rom-corpora.md.
         cpu.sr.set_flag(StatusRegister::V, true);
+        cpu.sr.set_flag(StatusRegister::N, true);
+        cpu.sr.set_flag(StatusRegister::Z, false);
     } else {
         cpu.d[reg] = (remainder << 16) | (quotient & 0xFFFF);
         cpu.sr.set_flag(StatusRegister::N, quotient & 0x8000 != 0);
@@ -2310,6 +2311,15 @@ fn exec_btst(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     }
 }
 
+/// Cycle count of a register-destination BSET/BCLR/BCHG.
+///
+/// `dynamic_base` / `static_base` are the low-word (`bit < 16`) timings; a bit
+/// in the high word costs 2 more clocks (MAME microcoded 68000, GPGX).
+const fn bit_op_reg_cycles(dynamic: bool, bit: u32, dynamic_base: u32, static_base: u32) -> u32 {
+    let base = if dynamic { dynamic_base } else { static_base };
+    if bit < 16 { base } else { base + 2 }
+}
+
 fn exec_bset(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     // dynamic = bit number in Dn (opcode bit 8 set); static = immediate ext word.
     let dynamic = opcode & 0x0100 != 0;
@@ -2324,13 +2334,7 @@ fn exec_bset(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         // Register-destination BSET is 2 clocks faster when the target bit
         // lies in the low word ((bit % 32) < 16) — SST-measured on real
         // silicon. dynamic = 6/8, static = 10/12.
-        let fast = bit < 16;
-        match (dynamic, fast) {
-            (true, true) => 6,
-            (true, false) => 8,
-            (false, true) => 10,
-            (false, false) => 12,
-        }
+        bit_op_reg_cycles(dynamic, bit, 6, 10)
     } else {
         let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
         let bit = bit_num % 8;
@@ -2353,8 +2357,9 @@ fn exec_bclr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         let val = cpu.d[reg as usize];
         cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
         cpu.d[reg as usize] = val & !(1 << bit);
-        // BCLR register (MC68000UM): dynamic = 10, static = 14.
-        if dynamic { 10 } else { 14 }
+        // BCLR register: 2 clocks faster when the bit is in the low word, as
+        // in MAME's microcoded core and GPGX. dynamic = 8/10, static = 12/14.
+        bit_op_reg_cycles(dynamic, bit, 8, 12)
     } else {
         let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
         let bit = bit_num % 8;
@@ -2377,8 +2382,9 @@ fn exec_bchg(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         let val = cpu.d[reg as usize];
         cpu.sr.set_flag(StatusRegister::Z, val & (1 << bit) == 0);
         cpu.d[reg as usize] = val ^ (1 << bit);
-        // BCHG register (MC68000UM): dynamic = 8, static = 12.
-        if dynamic { 8 } else { 12 }
+        // BCHG register: 2 clocks faster when the bit is in the low word, as
+        // in MAME's microcoded core and GPGX. dynamic = 6/8, static = 10/12.
+        bit_op_reg_cycles(dynamic, bit, 6, 10)
     } else {
         let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
         let bit = bit_num % 8;
@@ -2737,7 +2743,8 @@ fn exec_move_to_sr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let val = read_ea(cpu, ea, InstructionSize::Word, bus) as u16;
     update_sr(cpu, val);
-    12
+    // MOVE to SR (MC68000UM): 12 + EA calculation time.
+    12 + ea_calc_cycles(ea, InstructionSize::Word)
 }
 
 fn exec_move_from_sr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
@@ -2755,7 +2762,8 @@ fn exec_move_to_ccr(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let val = read_ea(cpu, ea, InstructionSize::Word, bus);
     cpu.sr.0 = (cpu.sr.0 & 0xFF00) | (val as u16 & 0x001F);
-    12
+    // MOVE to CCR (MC68000UM): 12 + EA calculation time.
+    12 + ea_calc_cycles(ea, InstructionSize::Word)
 }
 
 const fn exec_move_usp(cpu: &mut Cpu, opcode: u16) -> u32 {
@@ -4018,14 +4026,66 @@ mod tests {
         assert_eq!(execute_instruction(&mut cpu, 0x0801, &mut bus), 10);
     }
 
-    /// BCLR #,Dn static register form = 14. MC68000UM bit table.
+    /// BCLR #,Dn static register form: 12 for a low-word bit, 14 for a
+    /// high-word bit (MAME microcoded 68000, GPGX).
     #[test]
     fn bclr_static_reg_cycles() {
         let mut cpu = make_cpu();
         let mut bus = TestBus::new();
         bus.poke_word(0x1000, 0x0003); // static bit number
-        // BCLR #3,D1 = 0x0881 → static reg = 14.
+        // BCLR #3,D1 = 0x0881 → low-word bit = 12.
+        assert_eq!(execute_instruction(&mut cpu, 0x0881, &mut bus), 12);
+        cpu.pc = 0x1000;
+        bus.poke_word(0x1000, 0x0013); // bit 19
         assert_eq!(execute_instruction(&mut cpu, 0x0881, &mut bus), 14);
+    }
+
+    /// Regression (MIT m68000 corpus): BCHG/BCLR Dn,Dn are 2 clocks faster
+    /// for a low-word bit. BCHG = 6/8, BCLR = 8/10.
+    #[test]
+    fn bchg_bclr_dynamic_reg_cycles_depend_on_bit() {
+        let mut cpu = make_cpu();
+        let mut bus = TestBus::new();
+        cpu.d[0] = 3; // low-word bit
+        // BCHG D0,D1 = 0x0141, BCLR D0,D1 = 0x0181.
+        assert_eq!(execute_instruction(&mut cpu, 0x0141, &mut bus), 6);
+        assert_eq!(execute_instruction(&mut cpu, 0x0181, &mut bus), 8);
+        cpu.d[0] = 20; // high-word bit
+        assert_eq!(execute_instruction(&mut cpu, 0x0141, &mut bus), 8);
+        assert_eq!(execute_instruction(&mut cpu, 0x0181, &mut bus), 10);
+    }
+
+    /// Regression (MIT m68000 corpus): MOVE to SR / CCR cost 12 + EA time.
+    #[test]
+    fn move_to_sr_ccr_add_ea_cycles() {
+        let mut cpu = make_cpu();
+        let mut bus = TestBus::new();
+        cpu.write_a(0, 0x2000);
+        bus.poke_word(0x2000, 0x2700);
+        // MOVE (A0),SR = 0x46D0 → 12 + 4 = 16.
+        assert_eq!(execute_instruction(&mut cpu, 0x46D0, &mut bus), 16);
+        // MOVE (A0),CCR = 0x44D0 → 16; MOVE D0,CCR = 0x44C0 → 12.
+        assert_eq!(execute_instruction(&mut cpu, 0x44D0, &mut bus), 16);
+        assert_eq!(execute_instruction(&mut cpu, 0x44C0, &mut bus), 12);
+    }
+
+    /// Regression (MIT m68000 corpus, GPGX "Blood Shot" fix): DIVU overflow
+    /// sets V and N, clears Z and C, and leaves the destination unchanged.
+    #[test]
+    fn divu_overflow_sets_n_clears_z() {
+        let mut cpu = make_cpu();
+        let mut bus = TestBus::new();
+        cpu.d[0] = 1; // divisor
+        cpu.d[1] = 0x0010_0000; // quotient 0x100000 overflows 16 bits
+        cpu.sr.set_flag(StatusRegister::Z, true);
+        cpu.sr.set_flag(StatusRegister::N, false);
+        // DIVU D0,D1 = 0x82C0.
+        execute_instruction(&mut cpu, 0x82C0, &mut bus);
+        assert_eq!(cpu.d[1], 0x0010_0000);
+        assert!(cpu.sr.flag(StatusRegister::V));
+        assert!(cpu.sr.flag(StatusRegister::N));
+        assert!(!cpu.sr.flag(StatusRegister::Z));
+        assert!(!cpu.sr.flag(StatusRegister::C));
     }
 
     /// TAS (An) memory byte RMW = 10 + ea((An),Byte)=4 = 14. MC68000UM.
