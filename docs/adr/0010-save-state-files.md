@@ -1,6 +1,7 @@
 # ADR 0010: Save-state files
 
-- **Status:** Accepted (2026-12-10)
+- **Status:** Accepted (2026-12-10); payload format and versioning superseded by
+  ADR 0012 (format 2, CBOR, upgrade chain)
 - **Context:** the core had `GenesisCore::snapshot` / `restore` (used by rewind)
   but no way to write a state to disk and read it back, and the desktop
   frontend had no save-state keys.

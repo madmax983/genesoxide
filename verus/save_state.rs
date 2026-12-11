@@ -6,10 +6,15 @@
 //!
 //! * the header round-trips: `encode_header(h)` is exactly the documented
 //!   20-byte little-endian layout, and parsing it (followed by any payload)
-//!   gives back `h`;
+//!   gives back `h` whenever `h.version` is a supported format;
 //! * `parse_header` accepts exactly the inputs at least 20 bytes long that
-//!   carry the magic, the current format version and a zero reserved field,
-//!   and reports the first failing check;
+//!   carry the magic, a format version from `MIN_FORMAT_VERSION` to
+//!   `FORMAT_VERSION` and a zero reserved field, and reports the first failing
+//!   check;
+//! * the upgrade plan is sound: `payload_encoding` picks bincode exactly for
+//!   the pre-CBOR formats, and `first_migration` of every supported version is
+//!   a valid start in the migration chain, at the step that upgrades that very
+//!   version, so running the chain from there ends at `FORMAT_VERSION`;
 //! * `check_body` accepts exactly when the declared payload length equals the
 //!   bytes present and is within the cap, the payload CRC matches and the
 //!   state's ROM is the running ROM; a `WrongRom` error names both ROMs;
@@ -17,7 +22,8 @@
 //!   lengths `GenesisCore::restore` copies into (its precondition), so a load
 //!   never reaches `restore` with a buffer that would panic `copy_from_slice`.
 //!
-//! CRC-32 itself and the bincode payload are unverified glue: the runtime
+//! CRC-32 itself, the bincode/CBOR payloads and the migration steps are
+//! unverified glue: the runtime
 //! module's property tests cover them (any single-byte corruption is rejected,
 //! arbitrary bytes never panic). Keep the two files in step: change these specs
 //! first, then the runtime code.
@@ -28,7 +34,15 @@ use vstd::prelude::*;
 
 verus! {
 
-pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
+
+pub const MIN_FORMAT_VERSION: u16 = 1;
+
+pub const FIRST_CBOR_VERSION: u16 = 2;
+
+/// `MIGRATIONS.len()` in the runtime module (its array length is
+/// `FORMAT_VERSION - FIRST_CBOR_VERSION`).
+pub const MIGRATION_COUNT: usize = 0;
 
 pub const HEADER_LEN: usize = 20;
 
@@ -49,6 +63,7 @@ pub const VDP_REGISTERS_LEN: u64 = 24;
 
 #[derive(Clone, Copy)]
 pub struct Header {
+    pub version: u16,
     pub rom_crc: u32,
     pub payload_len: u32,
     pub payload_crc: u32,
@@ -72,6 +87,12 @@ pub struct Shape {
     pub cram: u64,
     pub vsram: u64,
     pub vdp_registers: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PayloadEncoding {
+    Bincode,
+    Cbor,
 }
 
 #[derive(Clone, Copy)]
@@ -106,11 +127,16 @@ pub open spec fn u32_bytes(v: u32) -> Seq<u8> {
     seq![v as u8, (v >> 8u32) as u8, (v >> 16u32) as u8, (v >> 24u32) as u8]
 }
 
-/// The 20-byte header of `h`: magic, version 1 (LE), reserved 0, then the
+/// The formats this build reads.
+pub open spec fn supported(v: u16) -> bool {
+    MIN_FORMAT_VERSION <= v && v <= FORMAT_VERSION
+}
+
+/// The 20-byte header of `h`: magic, version (LE), reserved 0, then the
 /// ROM CRC, payload length and payload CRC (each LE).
 pub open spec fn header_bytes(h: Header) -> Seq<u8> {
-    magic() + seq![1u8, 0u8, 0u8, 0u8] + u32_bytes(h.rom_crc) + u32_bytes(h.payload_len)
-        + u32_bytes(h.payload_crc)
+    magic() + seq![h.version as u8, (h.version >> 8u16) as u8, 0u8, 0u8] + u32_bytes(h.rom_crc)
+        + u32_bytes(h.payload_len) + u32_bytes(h.payload_crc)
 }
 
 /// What parsing `s` must give: the first failing check, or the header.
@@ -119,13 +145,14 @@ pub open spec fn parse_spec(s: Seq<u8>) -> Result<Header, FormatError> {
         Err(FormatError::TooShort)
     } else if s[0] != 0x47u8 || s[1] != 0x58u8 || s[2] != 0x53u8 || s[3] != 0x53u8 {
         Err(FormatError::BadMagic)
-    } else if le_u16_spec(s[4], s[5]) != FORMAT_VERSION {
+    } else if !supported(le_u16_spec(s[4], s[5])) {
         Err(FormatError::UnsupportedVersion(le_u16_spec(s[4], s[5])))
     } else if le_u16_spec(s[6], s[7]) != 0 {
         Err(FormatError::ReservedNonZero)
     } else {
         Ok(
             Header {
+                version: le_u16_spec(s[4], s[5]),
                 rom_crc: le_u32_spec(s[8], s[9], s[10], s[11]),
                 payload_len: le_u32_spec(s[12], s[13], s[14], s[15]),
                 payload_crc: le_u32_spec(s[16], s[17], s[18], s[19]),
@@ -172,18 +199,15 @@ pub proof fn lemma_u32_round_trip(v: u32)
         as u32) << 16u32) | ((((v >> 24u32) as u8) as u32) << 24u32) == v) by (bit_vector);
 }
 
-/// The fixed version and reserved fields read back as 1 and 0.
-pub proof fn lemma_fixed_fields()
+/// Splitting a half-word into little-endian bytes and assembling them is the
+/// identity; the zero reserved field reads back as 0.
+pub proof fn lemma_u16_round_trip(v: u16)
     ensures
-        le_u16_spec(1u8, 0u8) == 1u16,
+        le_u16_spec(v as u8, (v >> 8u16) as u8) == v,
         le_u16_spec(0u8, 0u8) == 0u16,
-        (1u16 as u8) == 1u8,
-        ((1u16 >> 8u16) as u8) == 0u8,
 {
-    assert(((1u8 as u16) | ((0u8 as u16) << 8u16)) == 1u16) by (bit_vector);
+    assert(((v as u8) as u16) | ((((v >> 8u16) as u8) as u16) << 8u16) == v) by (bit_vector);
     assert(((0u8 as u16) | ((0u8 as u16) << 8u16)) == 0u16) by (bit_vector);
-    assert((1u16 as u8) == 1u8) by (bit_vector);
-    assert(((1u16 >> 8u16) as u8) == 0u8) by (bit_vector);
 }
 
 // ── Header encode / parse ────────────────────────────────────────────────────
@@ -192,16 +216,13 @@ pub fn encode_header(h: Header) -> (r: Vec<u8>)
         r@ == header_bytes(h),
         r@.len() == HEADER_LEN,
 {
-    proof {
-        lemma_fixed_fields();
-    }
     let mut out: Vec<u8> = Vec::new();
     out.push(0x47u8);
     out.push(0x58u8);
     out.push(0x53u8);
     out.push(0x53u8);
-    out.push(FORMAT_VERSION as u8);
-    out.push((FORMAT_VERSION >> 8u16) as u8);
+    out.push(h.version as u8);
+    out.push((h.version >> 8u16) as u8);
     out.push(0);
     out.push(0);
     out.push(h.rom_crc as u8);
@@ -231,7 +252,7 @@ pub fn parse_header(bytes: &[u8]) -> (r: Result<Header, FormatError>)
         return Err(FormatError::BadMagic);
     }
     let version = le_u16(bytes[4], bytes[5]);
-    if version != FORMAT_VERSION {
+    if version < MIN_FORMAT_VERSION || version > FORMAT_VERSION {
         return Err(FormatError::UnsupportedVersion(version));
     }
     if le_u16(bytes[6], bytes[7]) != 0 {
@@ -239,6 +260,7 @@ pub fn parse_header(bytes: &[u8]) -> (r: Result<Header, FormatError>)
     }
     Ok(
         Header {
+            version,
             rom_crc: le_u32(bytes[8], bytes[9], bytes[10], bytes[11]),
             payload_len: le_u32(bytes[12], bytes[13], bytes[14], bytes[15]),
             payload_crc: le_u32(bytes[16], bytes[17], bytes[18], bytes[19]),
@@ -246,13 +268,15 @@ pub fn parse_header(bytes: &[u8]) -> (r: Result<Header, FormatError>)
     )
 }
 
-/// The spine: a written header, followed by any payload, parses back to the
-/// header it was written from.
+/// The spine: a written header of a supported format, followed by any
+/// payload, parses back to the header it was written from.
 pub proof fn lemma_header_round_trip(h: Header, payload: Seq<u8>)
+    requires
+        supported(h.version),
     ensures
         parse_spec(header_bytes(h) + payload) == Ok::<Header, FormatError>(h),
 {
-    lemma_fixed_fields();
+    lemma_u16_round_trip(h.version);
     lemma_u32_round_trip(h.rom_crc);
     lemma_u32_round_trip(h.payload_len);
     lemma_u32_round_trip(h.payload_crc);
@@ -260,7 +284,8 @@ pub proof fn lemma_header_round_trip(h: Header, payload: Seq<u8>)
     assert(header_bytes(h).len() == 20);
     assert(s.len() >= 20);
     assert(s[0] == 0x47u8 && s[1] == 0x58u8 && s[2] == 0x53u8 && s[3] == 0x53u8);
-    assert(s[4] == 1u8 && s[5] == 0u8 && s[6] == 0u8 && s[7] == 0u8);
+    assert(s[4] == h.version as u8 && s[5] == (h.version >> 8u16) as u8 && s[6] == 0u8 && s[7]
+        == 0u8);
     assert(s[8] == h.rom_crc as u8 && s[9] == (h.rom_crc >> 8u32) as u8 && s[10] == (h.rom_crc
         >> 16u32) as u8 && s[11] == (h.rom_crc >> 24u32) as u8);
     assert(s[12] == h.payload_len as u8 && s[13] == (h.payload_len >> 8u32) as u8 && s[14] == (
@@ -272,6 +297,8 @@ pub proof fn lemma_header_round_trip(h: Header, payload: Seq<u8>)
 /// The executable pair round-trips: what `encode_header` writes,
 /// `parse_header` reads back.
 pub fn round_trip(h: Header) -> (r: Result<Header, FormatError>)
+    requires
+        supported(h.version),
     ensures
         r == Ok::<Header, FormatError>(h),
 {
@@ -281,6 +308,39 @@ pub fn round_trip(h: Header) -> (r: Result<Header, FormatError>)
         assert(header_bytes(h) + Seq::<u8>::empty() =~= header_bytes(h));
     }
     parse_header(bytes.as_slice())
+}
+
+// ── Upgrade plan ─────────────────────────────────────────────────────────────
+pub fn payload_encoding(version: u16) -> (r: PayloadEncoding)
+    ensures
+        r == PayloadEncoding::Bincode <==> version < FIRST_CBOR_VERSION,
+        r == PayloadEncoding::Cbor <==> version >= FIRST_CBOR_VERSION,
+{
+    if version < FIRST_CBOR_VERSION {
+        PayloadEncoding::Bincode
+    } else {
+        PayloadEncoding::Cbor
+    }
+}
+
+/// Step `i` of the chain upgrades format `FIRST_CBOR_VERSION + i`. A file
+/// starts at the step for its own version (bincode files are read in
+/// `FIRST_CBOR_VERSION`'s shape, so they start at step 0), the start is never
+/// past the end of the chain, and the steps it runs bring it to exactly
+/// `FORMAT_VERSION`.
+pub fn first_migration(version: u16) -> (r: usize)
+    ensures
+        supported(version) ==> r <= MIGRATION_COUNT,
+        supported(version) ==> FIRST_CBOR_VERSION as int + r as int + (MIGRATION_COUNT - r)
+            == FORMAT_VERSION as int,
+        version >= FIRST_CBOR_VERSION ==> FIRST_CBOR_VERSION as int + r as int == version as int,
+        version < FIRST_CBOR_VERSION ==> r == 0,
+{
+    if version < FIRST_CBOR_VERSION {
+        0
+    } else {
+        (version - FIRST_CBOR_VERSION) as usize
+    }
 }
 
 // ── Body and shape checks ────────────────────────────────────────────────────
