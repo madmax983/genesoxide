@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
+ciborium = "0.2"
 thiserror = "2"
 
 [dev-dependencies]

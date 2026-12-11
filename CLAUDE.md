@@ -62,7 +62,8 @@ audio is generated, not silent.
   end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
   value and flags as integer arithmetic; condition codes after CMP mean their comparison) and
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
-  their specs, so a load reaches `restore` only with correctly sized buffers).
+  their specs, so a load reaches `restore` only with correctly sized buffers; supported version
+  range and migration-chain start).
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -74,10 +75,14 @@ audio is generated, not silent.
   line 0) follow GPGX; audio filter rates come from the region's master clock
   (`AudioOutputConfig::spec_for_region`). See `docs/adr/0007-dma-engine-and-frame-height.md`.
 - Save states: `GenesisCore::save_state` / `load_state` wrap the snapshot in a versioned,
-  ROM-CRC-tagged, checksummed container (`save_state.rs`, bincode payload). Loads are
-  all-or-nothing and reset the rewind timeline. bincode is positional: any change to the
-  snapshot's serialized shape must bump `save_state::FORMAT_VERSION`. Desktop: F5 save, F7 load,
-  F6 next slot (`<rom>.ss0`-`.ss9`). See `docs/adr/0010-save-state-files.md`.
+  ROM-CRC-tagged, checksummed container (`save_state.rs`). Loads are all-or-nothing and reset
+  the rewind timeline. Format 2 (current) is CBOR with field names: a new snapshot field with a
+  correct `#[serde(default)]` needs no bump. A rename or type change bumps `FORMAT_VERSION` and
+  appends a `MIGRATIONS` step (edits the CBOR `Value` tree). Format 1 (bincode) is read through
+  today's type; the first layout change breaks it (fixture test fails), see ADR 0012. Fixtures in
+  `crates/genesoxide-core/tests/fixtures/save-states/` are never regenerated. Desktop: F5 save,
+  F7 load, F6 next slot (`<rom>.ss0`-`.ss9`). See `docs/adr/0010-save-state-files.md` and
+  `docs/adr/0012-save-state-upgrades.md`.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
   decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its

@@ -184,3 +184,104 @@ fn file_is_versioned_rom_tagged_and_compact() {
     );
     assert!(file.len() < 1 << 20, "state is {} bytes", file.len());
 }
+
+// ---- Files written by earlier releases keep loading ----
+//
+// `tests/fixtures/save-states/v<N>.gxss` is the state of `running_core(0)`
+// after FIXTURE_FRAMES frames, as format N wrote it. Each is committed once
+// and never regenerated: it stands for files users already have. A snapshot
+// change that breaks one of them needs a format bump and a migration step
+// (see `save_state` module docs and docs/adr/0012-save-state-upgrades.md).
+
+/// Frames run before the fixtures were saved.
+const FIXTURE_FRAMES: u64 = 5;
+
+fn fixture_path(version: u16) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/save-states")
+        .join(format!("v{version}.gxss"))
+}
+
+/// Loads the fixture for `version` into a fresh core.
+fn core_from_fixture(version: u16) -> GenesisCore {
+    let path = fixture_path(version);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}. Every format from MIN_FORMAT_VERSION to FORMAT_VERSION needs a \
+             committed fixture; write the new one with `cargo test -p genesoxide-core \
+             write_save_state_fixture -- --ignored`",
+            path.display()
+        )
+    });
+    let header = container::parse_header(&bytes).expect("fixture header parses");
+    assert_eq!(
+        header.version,
+        version,
+        "{} holds another version",
+        path.display()
+    );
+    let mut core = running_core(0);
+    core.load_state(&bytes)
+        .unwrap_or_else(|e| panic!("format {version} fixture no longer loads: {e}"));
+    core
+}
+
+#[test]
+fn every_supported_format_has_a_fixture_that_loads() {
+    for version in container::MIN_FORMAT_VERSION..=container::FORMAT_VERSION {
+        let mut core = core_from_fixture(version);
+        assert_eq!(core.frame_count(), FIXTURE_FRAMES, "format {version}");
+        assert_eq!(
+            core.z80_ram[..Z80_PROGRAM.len()],
+            *Z80_PROGRAM,
+            "format {version}"
+        );
+        assert_ne!(
+            core.work_ram[0..2],
+            [0, 0],
+            "format {version}: program state"
+        );
+        run_frames(&mut core, 2);
+        assert_eq!(core.frame_count(), FIXTURE_FRAMES + 2);
+    }
+}
+
+#[test]
+fn every_format_upgrades_to_the_same_state() {
+    let current = core_from_fixture(container::FORMAT_VERSION).snapshot();
+    for version in container::MIN_FORMAT_VERSION..container::FORMAT_VERSION {
+        assert_eq!(
+            core_from_fixture(version).snapshot(),
+            current,
+            "format {version} fixture upgrades to a different state than format {}",
+            container::FORMAT_VERSION
+        );
+    }
+}
+
+#[test]
+fn old_formats_load_but_saves_use_the_current_one() {
+    let core = core_from_fixture(container::MIN_FORMAT_VERSION);
+    let file = core.save_state().expect("saves");
+    assert_eq!(
+        container::parse_header(&file).map(|h| h.version),
+        Ok(container::FORMAT_VERSION)
+    );
+}
+
+/// Writes the fixture for the current format if it does not exist yet. Never
+/// overwrites one: old fixtures stand for files already in users' hands.
+#[test]
+#[ignore = "writes tests/fixtures; run once after bumping FORMAT_VERSION"]
+fn write_save_state_fixture() {
+    let path = fixture_path(container::FORMAT_VERSION);
+    assert!(
+        !path.exists(),
+        "{} exists; fixtures are never rewritten",
+        path.display()
+    );
+    let mut core = running_core(0);
+    run_frames(&mut core, FIXTURE_FRAMES as u32);
+    std::fs::create_dir_all(path.parent().expect("has a parent")).expect("mkdir");
+    std::fs::write(&path, core.save_state().expect("saves")).expect("writes");
+}

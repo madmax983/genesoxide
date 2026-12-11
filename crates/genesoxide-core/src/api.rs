@@ -2607,7 +2607,9 @@ impl GenesisCore {
         save_state::encode(&self.snapshot(), self.rom_crc)
     }
 
-    /// Loads a save-state file written by [`save_state`](Self::save_state).
+    /// Loads a save-state file written by [`save_state`](Self::save_state),
+    /// by this build or an earlier one: files of every format from
+    /// [`save_state::MIN_FORMAT_VERSION`] on are upgraded as they load.
     ///
     /// All-or-nothing: the file is fully checked and decoded before any state
     /// changes, so on error the running game is untouched. On success the
