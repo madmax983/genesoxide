@@ -9,6 +9,7 @@ mod ci;
 mod corpus;
 mod coverage;
 mod decode_mirror;
+mod no_std;
 mod pinned;
 mod plan;
 mod roms;
@@ -81,6 +82,12 @@ enum Task {
         /// Directory that holds the `verus` executable.
         dir: PathBuf,
     },
+    /// Build, lint and test genesoxide-core without `std` (thumbv7em-none-eabihf).
+    NoStd,
+    /// Install the pinned espup and esp toolchain (Xtensa Rust) for the ESP32-S3.
+    XtensaInstall,
+    /// Build genesoxide-core for the ESP32-S3 (needs `xtensa-install` first).
+    Xtensa,
     /// Regenerate the mirrored half of verus/decode.rs from cpu/decode.rs.
     DecodeMirror {
         /// Fail if the committed mirror is stale instead of rewriting it.
@@ -119,6 +126,9 @@ fn run(task: Task, root: &Path) -> Result<()> {
         } => verus::install(&root.join(dir), (!latest).then_some(release.as_str()), root),
         Task::Verus { dir } => verus::verify(&root.join(dir), root),
         Task::DecodeMirror { check } => decode_mirror::run(root, check),
+        Task::NoStd => plan::run_all(&no_std::thumb(), root),
+        Task::XtensaInstall => plan::run_all(&no_std::install(), root),
+        Task::Xtensa => plan::run_all(&no_std::xtensa(), root),
     }
 }
 
@@ -183,6 +193,9 @@ mod tests {
             "coverage-gate",
             "rom240p",
             "test-roms",
+            "no-std",
+            "xtensa-install",
+            "xtensa",
         ] {
             assert!(parse(&[task]).is_ok(), "{task}");
         }

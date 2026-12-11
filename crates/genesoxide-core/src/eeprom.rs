@@ -13,6 +13,7 @@
 //! `Option<u8>` (so a miss falls through to ROM) and [`Eeprom::write`] returns
 //! whether it consumed the access.
 
+use crate::prelude::*;
 use crate::rom::RomHeader;
 use serde::{Deserialize, Serialize};
 
@@ -644,7 +645,7 @@ impl Eeprom {
     /// Restores every scalar field from `header`, leaving the backing store
     /// (`mem`) untouched (it is reconstructed separately via byte-run deltas).
     pub fn restore_header(&mut self, header: &Self) {
-        let mem = std::mem::take(&mut self.mem);
+        let mem = core::mem::take(&mut self.mem);
         *self = header.clone();
         self.mem = mem;
     }

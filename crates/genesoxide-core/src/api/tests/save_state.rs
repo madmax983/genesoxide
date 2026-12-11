@@ -228,7 +228,7 @@ fn core_from_fixture(version: u16) -> GenesisCore {
 
 #[test]
 fn every_supported_format_has_a_fixture_that_loads() {
-    for version in container::MIN_FORMAT_VERSION..=container::FORMAT_VERSION {
+    for version in container::MIN_DECODABLE_VERSION..=container::FORMAT_VERSION {
         let mut core = core_from_fixture(version);
         assert_eq!(core.frame_count(), FIXTURE_FRAMES, "format {version}");
         assert_eq!(
@@ -249,7 +249,9 @@ fn every_supported_format_has_a_fixture_that_loads() {
 #[test]
 fn every_format_upgrades_to_the_same_state() {
     let current = core_from_fixture(container::FORMAT_VERSION).snapshot();
-    for version in container::MIN_FORMAT_VERSION..container::FORMAT_VERSION {
+    // Empty without `std`, where only the current format decodes.
+    #[allow(clippy::reversed_empty_ranges)]
+    for version in container::MIN_DECODABLE_VERSION..container::FORMAT_VERSION {
         assert_eq!(
             core_from_fixture(version).snapshot(),
             current,
@@ -261,7 +263,7 @@ fn every_format_upgrades_to_the_same_state() {
 
 #[test]
 fn old_formats_load_but_saves_use_the_current_one() {
-    let core = core_from_fixture(container::MIN_FORMAT_VERSION);
+    let core = core_from_fixture(container::MIN_DECODABLE_VERSION);
     let file = core.save_state().expect("saves");
     assert_eq!(
         container::parse_header(&file).map(|h| h.version),

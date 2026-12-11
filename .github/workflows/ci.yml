@@ -254,3 +254,34 @@ jobs:
 
       - name: Verify
         run: cargo xtask verus "$RUNNER_TEMP/verus"
+
+  # genesoxide-core without std, on the way to the ESP32-S3 (see
+  # docs/adr/0014-no-std-core-and-esp32-s3.md). Builds and lints the core for
+  # thumbv7em-none-eabihf (stable, tier 2), runs its tests with the std
+  # feature off, then builds it for the ESP32-S3 itself with the esp-rs
+  # Xtensa toolchain pinned in xtask/src/no_std.rs.
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: thumbv7em-none-eabihf
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build, lint and test without std
+        run: cargo xtask no-std
+
+      - name: Install the esp toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo xtask xtensa-install
+
+      - name: Build for the ESP32-S3
+        run: cargo xtask xtensa

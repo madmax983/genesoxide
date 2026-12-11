@@ -24,7 +24,8 @@
 //! per-frame [`FrameInput`] in the timeline to support deterministic replay and
 //! the determinism test. The anchor + delta internals are unchanged.
 
-use std::collections::VecDeque;
+use crate::prelude::*;
+use alloc::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
@@ -873,7 +874,7 @@ impl RewindBuffer {
             KeyframePolicy::new(config.keyframe_base_interval, config.delta_spike_threshold);
         if config.enabled {
             let mut timeline = CompressedTimeline::new(config.max_frames(), policy);
-            std::mem::swap(&mut timeline, &mut self.timeline);
+            core::mem::swap(&mut timeline, &mut self.timeline);
             // Preserve existing keyframes/deltas by moving them into the new
             // timeline, then re-prune to the possibly-smaller budget.
             self.timeline.keyframes = timeline.keyframes;

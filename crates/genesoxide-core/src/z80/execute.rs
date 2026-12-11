@@ -491,8 +491,8 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
 
         // ── EX AF,AF' ─────────────────────────────────────────────
         0x08 => {
-            std::mem::swap(&mut cpu.a, &mut cpu.a_prime);
-            std::mem::swap(&mut cpu.f, &mut cpu.f_prime);
+            core::mem::swap(&mut cpu.a, &mut cpu.a_prime);
+            core::mem::swap(&mut cpu.f, &mut cpu.f_prime);
             4
         }
 
@@ -955,12 +955,12 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
 
         // ── EXX ───────────────────────────────────────────────────
         0xD9 => {
-            std::mem::swap(&mut cpu.b, &mut cpu.b_prime);
-            std::mem::swap(&mut cpu.c, &mut cpu.c_prime);
-            std::mem::swap(&mut cpu.d, &mut cpu.d_prime);
-            std::mem::swap(&mut cpu.e, &mut cpu.e_prime);
-            std::mem::swap(&mut cpu.h, &mut cpu.h_prime);
-            std::mem::swap(&mut cpu.l, &mut cpu.l_prime);
+            core::mem::swap(&mut cpu.b, &mut cpu.b_prime);
+            core::mem::swap(&mut cpu.c, &mut cpu.c_prime);
+            core::mem::swap(&mut cpu.d, &mut cpu.d_prime);
+            core::mem::swap(&mut cpu.e, &mut cpu.e_prime);
+            core::mem::swap(&mut cpu.h, &mut cpu.h_prime);
+            core::mem::swap(&mut cpu.l, &mut cpu.l_prime);
             4
         }
 
@@ -998,8 +998,8 @@ pub fn execute_instruction(cpu: &mut Z80, bus: &mut dyn Bus) -> u8 {
 
         // ── EX DE,HL ──────────────────────────────────────────────
         0xEB => {
-            std::mem::swap(&mut cpu.d, &mut cpu.h);
-            std::mem::swap(&mut cpu.e, &mut cpu.l);
+            core::mem::swap(&mut cpu.d, &mut cpu.h);
+            core::mem::swap(&mut cpu.e, &mut cpu.l);
             4
         }
 
