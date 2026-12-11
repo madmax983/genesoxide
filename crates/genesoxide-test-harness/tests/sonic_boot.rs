@@ -281,6 +281,7 @@ fn sonic_live_ym_trace_replays_against_ymfm() {
     core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
+    core.set_audio_trace_capture(true);
     core.clear_ym2612_timed_write_trace();
     let capture_start = core.master_ticks();
     let write_count_start = core.ym2612_write_count();
@@ -341,6 +342,7 @@ fn sonic_green_hill_live_ym_trace_replays_against_ymfm() {
 
     let extra_frames = advance_to_green_hill_music(&mut core);
     core.clear_audio_buffer();
+    core.set_audio_trace_capture(true);
     core.clear_ym2612_timed_write_trace();
     let capture_start = core.master_ticks();
     let write_count_start = core.ym2612_write_count();
@@ -392,6 +394,7 @@ fn sonic_green_hill_live_replay_matches_captured_audio() {
     core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
+    core.set_audio_trace_capture(true);
     core.clear_ym2612_timed_write_trace();
     core.clear_psg_timed_write_trace();
     let trace_start = core.audio_master_ticks();
@@ -477,6 +480,7 @@ fn sonic_green_hill_long_live_replay_matches_captured_audio() {
     core.execute(Command::SetAudioOutputConfig(Box::default()));
 
     core.clear_audio_buffer();
+    core.set_audio_trace_capture(true);
     core.clear_ym2612_timed_write_trace();
     core.clear_psg_timed_write_trace();
     let trace_start = core.audio_master_ticks();

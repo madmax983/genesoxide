@@ -1952,10 +1952,17 @@ pub struct GenesisCore {
     z80_driver_write_count: u32,
     /// Debug: last frame a 68K write touched the Z80 driver area.
     z80_driver_last_write_frame: u64,
-    /// Debug: YM2612 writes with absolute master-clock timestamps.
+    /// YM2612 writes with absolute master-clock timestamps: the current
+    /// frame's (the audio renderer replays them line by line), or every write
+    /// since the last clear while [`Self::set_audio_trace_capture`] is on.
     ym2612_timed_write_trace: Vec<TimedYm2612Write>,
-    /// Debug: PSG writes with absolute master-clock timestamps.
+    /// PSG writes with absolute master-clock timestamps; kept like
+    /// `ym2612_timed_write_trace`.
     psg_timed_write_trace: Vec<TimedPsgWrite>,
+    /// Keep the timed write traces across frames instead of clearing them at
+    /// each frame start. Off by default so the traces stay one frame long and
+    /// a long session neither grows memory nor reallocates.
+    audio_trace_capture: bool,
     /// Frame counter.
     frame_count: u64,
     /// Emulation speed in permille.
@@ -2112,6 +2119,7 @@ impl GenesisCore {
             z80_driver_last_write_frame: 0,
             ym2612_timed_write_trace: Vec::new(),
             psg_timed_write_trace: Vec::new(),
+            audio_trace_capture: false,
             psg: psg::Psg::new(),
             ym2612: ym2612::Ym2612::new(),
             audio_psg: psg::Psg::new(),
@@ -2469,7 +2477,17 @@ impl GenesisCore {
         self.ym2612.write_trace()
     }
 
-    /// Returns timed YM2612 writes captured from the live bus.
+    /// Keeps the timed YM2612 / PSG write traces across frames (`true`) or
+    /// trims them to the current frame at each frame start (`false`, the
+    /// default). Turn capture on, clear both traces, run some frames, then
+    /// read [`Self::ym2612_timed_write_trace`] to record a session's writes.
+    pub const fn set_audio_trace_capture(&mut self, capture: bool) {
+        self.audio_trace_capture = capture;
+    }
+
+    /// Returns timed YM2612 writes captured from the live bus: the last
+    /// frame's, or everything since the last clear with capture on (see
+    /// [`Self::set_audio_trace_capture`]).
     #[must_use]
     pub fn ym2612_timed_write_trace(&self) -> &[TimedYm2612Write] {
         &self.ym2612_timed_write_trace
@@ -3046,6 +3064,12 @@ impl GenesisCore {
 
         // Clear audio buffer at frame start
         self.audio_buffer.clear();
+        // The timed write traces hold one frame unless a capture is running;
+        // clearing keeps their capacity, so steady state never reallocates.
+        if !self.audio_trace_capture {
+            self.ym2612_timed_write_trace.clear();
+            self.psg_timed_write_trace.clear();
+        }
 
         // Clear V-blank at frame start and de-assert Z80 INT
         self.vdp.set_vblank(false);
@@ -3239,14 +3263,18 @@ impl GenesisCore {
                 self.scheduler.advance_cpu(u64::from(cycles));
             }
 
-            let ym_writes = self.ym2612_timed_write_trace[ym_trace_start..].to_vec();
-            let psg_writes = self.psg_timed_write_trace[psg_trace_start..].to_vec();
+            // Lend the traces out instead of copying this line's writes:
+            // synthesis needs `&mut self` but never touches the traces.
+            let ym_trace = core::mem::take(&mut self.ym2612_timed_write_trace);
+            let psg_trace = core::mem::take(&mut self.psg_timed_write_trace);
             self.synthesize_audio_interval(
-                &ym_writes,
-                &psg_writes,
+                &ym_trace[ym_trace_start..],
+                &psg_trace[psg_trace_start..],
                 scanline_start_tick,
                 scanline_start_tick + MASTER_TICKS_PER_LINE_H40,
             );
+            self.ym2612_timed_write_trace = ym_trace;
+            self.psg_timed_write_trace = psg_trace;
         }
 
         self.vdp.end_frame();
@@ -3460,8 +3488,10 @@ impl GenesisCore {
     ) {
         debug_assert_eq!(self.audio_master_tick, start_tick);
 
-        let mut ym = self.audio_ym2612.clone();
-        let mut psg = self.audio_psg.clone();
+        // Moved out and back (not cloned): nothing below reads the fields, and
+        // a clone copied the whole chip and its debug trace every scanline.
+        let mut ym = core::mem::take(&mut self.audio_ym2612);
+        let mut psg = core::mem::take(&mut self.audio_psg);
         let mut ym_idx = 0usize;
         let mut psg_idx = 0usize;
 

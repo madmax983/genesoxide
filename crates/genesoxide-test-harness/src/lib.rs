@@ -9,6 +9,7 @@
 pub mod m68k_tests;
 pub mod rom_builder;
 pub mod vgm;
+pub mod workloads;
 pub mod ymfm_reference;
 pub mod z80_tests;
 
