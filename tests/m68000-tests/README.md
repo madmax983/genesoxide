@@ -10,7 +10,7 @@ test vectors, consumed by `crates/genesoxide-test-harness/tests/m68k_suite.rs`.
 - License: **MIT** (Copyright (c) 2024 SingleStepTests). The full text is in the
   upstream `LICENSE` file.
 - Pinned commit: `64b253116a3de04aaac4346c43680960dc9b67e5` (`M68K_COMMIT` in
-  `scripts/fetch-sst-corpus.sh`).
+  `xtask/src/corpus.rs`).
 - Path in upstream: `v1/<OP>.json.bin`.
 
 Until 2026-12 these vectors came from SingleStepTests/680x0, which has no
@@ -39,13 +39,12 @@ Two kinds of vectors are skipped at run time (`m68k_tests::is_skipped_vector`):
 Refresh this vendored subset (both the 68000 and Z80 subsets):
 
 ```
-scripts/fetch-sst-corpus.sh
+cargo xtask fetch-corpus
 ```
 
 Fetch the full 68000 corpus (127 files, ~317k vectors) into the gitignored
 `tests/m68000-tests-full/v1/` and run it, as the `m68k-corpus` CI job does:
 
 ```
-scripts/fetch-sst-corpus.sh --m68k-full
-cargo test --release -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --ignored --nocapture
+cargo xtask m68k-corpus   # fetch-corpus m68k-full, then the no_exception_suite test
 ```

@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Genesoxide CI and maintenance tasks: `cargo xtask <task>`"
+
+[dependencies]
+# Only the smop modules the tasks use (`re` ports the decoder mirror's
+# regexes). Not `http`: its TLS stack (rustls + aws-lc) would add a C build to
+# every CI job, Windows included, for a download only `fetch-corpus vendored`
+# makes; that one uses curl.
+smop = { version = "0.4", default-features = false, features = ["sh", "fs", "path", "env", "cli", "re", "script", "serde"] }
+# `preserve_order` keeps the SingleStepTests JSON keys in upstream order, so a
+# regenerated vendored file matches the committed bytes.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

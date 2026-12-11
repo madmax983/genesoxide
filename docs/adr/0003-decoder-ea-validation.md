@@ -41,7 +41,7 @@ Writing the Verus spec made the gap obvious: there was no way to state
    groups, and never returns an instruction from another opcode group.
    `verus/bus.rs` does the same for the memory map.
 5. **Mirror.** The Verus file's executable half is generated from the
-   runtime decoder by `scripts/mirror-verus-decode.py`; CI fails if it is
+   runtime decoder by `scripts/mirror-verus-decode.py` (now `cargo xtask decode-mirror`, ADR 0013); CI fails if it is
    stale, so the proof always covers the code that ships.
 
 ## Consequences

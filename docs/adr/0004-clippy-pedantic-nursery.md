@@ -48,7 +48,7 @@ sample counters), and one family whose suggested fix would change audio output.
    `#[ignore]`d and were not run.
 5. `clippy.toml` adds hardware terms (`VBlank`, `HCounter`, `MacDonald`, ...) to
    `doc-valid-idents` instead of wrapping proper nouns in backticks.
-6. `scripts/mirror-verus-decode.py` now drops `#![...]` lines and strips
+6. `scripts/mirror-verus-decode.py` (now `cargo xtask decode-mirror`, ADR 0013) now drops `#![...]` lines and strips
    `const` before locating `decode_ea`, so decoder functions can be `const fn`.
 
 ## Consequences

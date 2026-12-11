@@ -5,6 +5,7 @@ members = [
     "crates/genesoxide-config",
     "crates/genesoxide-desktop",
     "crates/genesoxide-test-harness",
+    "xtask",
 ]
 
 [profile.dev.package.genesoxide-core]

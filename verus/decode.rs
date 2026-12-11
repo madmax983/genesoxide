@@ -20,7 +20,7 @@
 //! The runtime module's unit and property tests check the same properties
 //! against the production code. Keep the two in step: change these specs
 //! first, then the runtime code, then regenerate the mirrored part with
-//! `scripts/mirror-verus-decode.py` (CI checks it is current).
+//! `cargo xtask decode-mirror` (CI checks it is current).
 //!
 //! Run with: `verus verus/decode.rs` (CI job `verus`).
 
@@ -115,7 +115,7 @@ pub open spec fn move_dst_ok(i: Instruction, opcode: u16) -> bool {
     }
 }
 
-// ── Mirrored from cpu/decode.rs by scripts/mirror-verus-decode.py; do not edit below. ──
+// ── Mirrored from cpu/decode.rs by `cargo xtask decode-mirror`; do not edit below. ──
 
 pub open spec fn ea_class_spec(instr: Instruction, opcode: u16) -> Option<EaClass> {
     // Bit 8 picks the direction of two-operand ops: 0 = <ea>,Dn; 1 = Dn,<ea>.
