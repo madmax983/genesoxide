@@ -65,6 +65,9 @@ gitignored `tests/z80-tests/v1/v1/` directory used by the opt-in
 `#[ignore] full_suite` test:
 
 ```
-scripts/fetch-sst-corpus.sh --full
-cargo test -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
+scripts/fetch-sst-corpus.sh --z80-full   # or --full for both CPUs
+cargo test --release -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
 ```
+
+CI runs this in the `z80-corpus` job (and under coverage in the `coverage`
+job) at the commit pinned in the script.

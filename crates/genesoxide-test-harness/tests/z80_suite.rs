@@ -634,8 +634,15 @@ fn fdcb_set_0_iy_d() {
 #[ignore = "full upstream corpus (~1.6M tests); run explicitly with --ignored"]
 fn full_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
-    // `scripts/fetch-sst-corpus.sh --full`.
+    // `scripts/fetch-sst-corpus.sh --full` (or `--z80-full`, as CI does).
     let dir = full_data_dir();
+    // CI sets GENESOXIDE_REQUIRE_CORPUS so a failed fetch fails the job
+    // instead of passing with nothing tested.
+    assert!(
+        dir.exists() || std::env::var_os("GENESOXIDE_REQUIRE_CORPUS").is_none(),
+        "GENESOXIDE_REQUIRE_CORPUS is set but {} is missing",
+        dir.display()
+    );
     if !dir.exists() {
         eprintln!(
             "Skipping Z80 full suite: directory not found at {}. \
@@ -692,6 +699,11 @@ fn full_suite() {
     }
     eprintln!("════════════════════════════════════════════");
 
+    assert!(
+        std::env::var_os("GENESOXIDE_REQUIRE_CORPUS").is_none() || entries.len() >= 1600,
+        "expected the full corpus (1604 files), found {}",
+        entries.len()
+    );
     assert_eq!(
         total_failed, 0,
         "{total_failed} tests failed across the full suite"
