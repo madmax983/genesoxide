@@ -12,6 +12,7 @@ pub mod open_bus;
 pub mod psg;
 pub mod rewind;
 pub mod rom;
+pub mod save_state;
 pub mod scheduler;
 pub mod timing;
 pub mod vdp;
@@ -34,4 +35,5 @@ pub use rewind::{
     ArrayDelta, CompressedTimeline, FrameDelta, FrameInput, KeyframePolicy, RewindBuffer,
     RewindConfig, RewindStatus,
 };
+pub use save_state::{FormatError, SaveStateError};
 pub use scheduler::Region;

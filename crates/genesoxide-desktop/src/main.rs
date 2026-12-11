@@ -6,6 +6,11 @@
 //! genesoxide run sonic.bin --scale 3
 //! genesoxide info sonic.bin
 //! ```
+//!
+//! Keys while running: arrows = D-pad, Z/X/C = A/B/C, A/S/D = X/Y/Z,
+//! Left Shift = Mode, Enter = Start, P = pause, F or `.` = step a frame while
+//! paused, `,` = step back, hold Backspace = rewind, F5 = save state to the
+//! current slot, F7 = load it, F6 = next slot (0-9), Escape = quit.
 
 mod audio;
 
@@ -135,6 +140,57 @@ fn eep_path_for(rom_path: &Path, saves_dir: Option<&str>) -> PathBuf {
             Path::new(dir).join(file)
         },
     )
+}
+
+/// Number of save-state slots (F6 cycles through `0..STATE_SLOTS`).
+const STATE_SLOTS: u8 = 10;
+
+/// Derives the save-state path for `slot` of a ROM: `<stem>.ss<slot>`, next to
+/// the ROM or in `saves_dir` when set. Placement mirrors [`srm_path_for`].
+fn state_path_for(rom_path: &Path, saves_dir: Option<&str>, slot: u8) -> PathBuf {
+    let ext = format!("ss{slot}");
+    saves_dir.map_or_else(
+        || rom_path.with_extension(&ext),
+        |dir| {
+            let mut file = rom_path
+                .file_stem()
+                .map_or_default(std::ffi::OsString::from);
+            file.push(".");
+            file.push(&ext);
+            Path::new(dir).join(file)
+        },
+    )
+}
+
+/// The slot after `slot`, wrapping to 0 after the last.
+const fn next_state_slot(slot: u8) -> u8 {
+    (slot + 1) % STATE_SLOTS
+}
+
+/// Writes the core's save state to `path`. The file is written beside its
+/// final name and renamed over it, so a failed write never destroys the slot's
+/// previous state.
+fn save_state_to(core: &GenesisCore, path: &Path) -> Result<()> {
+    let bytes = core.save_state().context("Failed to encode save state")?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, &bytes).with_context(|| format!("Failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Loads the save state at `path` into the core. On any error the running
+/// game is left as it was.
+fn load_state_from(core: &mut GenesisCore, path: &Path) -> Result<()> {
+    let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    core.load_state(&bytes)
+        .with_context(|| format!("Failed to load {}", path.display()))?;
+    Ok(())
 }
 
 /// Writes the core's SRAM to `srm_path` if it holds data worth persisting.
@@ -278,6 +334,9 @@ fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
         audio_log_counter: 0,
         srm_path,
         eep_path,
+        rom_path,
+        saves_dir: config.desktop.saves_dir,
+        state_slot: 0,
         frames_since_flush: 0,
         gilrs,
         last_dims: (FRAME_WIDTH as u32, FRAME_HEIGHT as u32),
@@ -314,6 +373,12 @@ struct App {
     srm_path: PathBuf,
     /// Serial-EEPROM save file path for this ROM.
     eep_path: PathBuf,
+    /// The running ROM's path, from which save-state slot paths derive.
+    rom_path: PathBuf,
+    /// Configured directory for save files (`None` = next to the ROM).
+    saves_dir: Option<String>,
+    /// Save-state slot F5/F7 use (F6 cycles it).
+    state_slot: u8,
     /// Frames elapsed since the last periodic SRAM/EEPROM flush.
     frames_since_flush: u32,
     /// Gamepad input context (`None` when unavailable).
@@ -322,6 +387,13 @@ struct App {
     /// detect an H32<->H40 mode switch at a frame boundary and resize the
     /// Pixels texture buffer to match the core's native-width framebuffer.
     last_dims: (u32, u32),
+}
+
+impl App {
+    /// Path of the current save-state slot.
+    fn state_path(&self) -> PathBuf {
+        state_path_for(&self.rom_path, self.saves_dir.as_deref(), self.state_slot)
+    }
 }
 
 /// Maps a gilrs gamepad button to a Genesis controller button.
@@ -444,6 +516,36 @@ impl ApplicationHandler for App {
                                 self.core.execute(Command::Resume);
                                 self.core.execute(Command::StepFrame);
                                 self.core.execute(Command::Pause);
+                            }
+                            None
+                        }
+                        // F5: save state to the current slot.
+                        KeyCode::F5 => {
+                            if pressed {
+                                let path = self.state_path();
+                                match save_state_to(&self.core, &path) {
+                                    Ok(()) => eprintln!("Saved state: {}", path.display()),
+                                    Err(e) => eprintln!("Warning: {e:#}"),
+                                }
+                            }
+                            None
+                        }
+                        // F7: load state from the current slot.
+                        KeyCode::F7 => {
+                            if pressed {
+                                let path = self.state_path();
+                                match load_state_from(&mut self.core, &path) {
+                                    Ok(()) => eprintln!("Loaded state: {}", path.display()),
+                                    Err(e) => eprintln!("Warning: {e:#}"),
+                                }
+                            }
+                            None
+                        }
+                        // F6: select the next save-state slot.
+                        KeyCode::F6 => {
+                            if pressed {
+                                self.state_slot = next_state_slot(self.state_slot);
+                                eprintln!("Save-state slot {}", self.state_slot);
                             }
                             None
                         }
@@ -696,4 +798,93 @@ fn cmd_dump_audio(
 
     eprintln!("Wrote {}", output_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tiny ROM whose reset vector spins on `BRA.S *`, tagged by `fill`.
+    fn rom(fill: u8) -> Vec<u8> {
+        let mut rom = vec![fill; 0x400];
+        rom[0..4].copy_from_slice(&0x00FF_0000u32.to_be_bytes());
+        rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+        rom[0x200..0x202].copy_from_slice(&[0x60, 0xFE]);
+        rom
+    }
+
+    fn core_with(fill: u8) -> GenesisCore {
+        let mut core = GenesisCore::new();
+        core.execute(Command::LoadRom(rom(fill)));
+        core
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("genesoxide-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn state_path_sits_next_to_the_rom_by_default() {
+        assert_eq!(
+            state_path_for(Path::new("roms/sonic.bin"), None, 3),
+            PathBuf::from("roms/sonic.ss3")
+        );
+    }
+
+    #[test]
+    fn state_path_uses_saves_dir_when_set() {
+        assert_eq!(
+            state_path_for(Path::new("roms/sonic.bin"), Some("saves"), 0),
+            PathBuf::from("saves/sonic.ss0")
+        );
+    }
+
+    #[test]
+    fn slots_cycle_through_ten_and_wrap() {
+        let mut slot = 0;
+        for expected in (1..STATE_SLOTS).chain([0]) {
+            slot = next_state_slot(slot);
+            assert_eq!(slot, expected);
+        }
+    }
+
+    #[test]
+    fn save_then_load_round_trips_through_a_file() {
+        let dir = scratch_dir("roundtrip");
+        let path = dir.join("nested").join("game.ss0");
+        let mut core = core_with(0);
+        for _ in 0..3 {
+            core.execute(Command::StepFrame);
+        }
+        save_state_to(&core, &path).expect("saves");
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "temp file renamed away"
+        );
+        let saved = core.snapshot();
+
+        for _ in 0..5 {
+            core.execute(Command::StepFrame);
+        }
+        load_state_from(&mut core, &path).expect("loads");
+        assert_eq!(core.snapshot(), saved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_or_foreign_state_reports_an_error_and_keeps_the_game() {
+        let dir = scratch_dir("foreign");
+        let path = dir.join("other.ss0");
+        save_state_to(&core_with(0xAA), &path).expect("saves");
+
+        let mut core = core_with(0);
+        let before = core.snapshot();
+        let err = load_state_from(&mut core, &path).expect_err("foreign ROM");
+        assert!(format!("{err:#}").contains("ROM"), "{err:#}");
+        assert!(load_state_from(&mut core, &dir.join("absent.ss1")).is_err());
+        assert_eq!(core.snapshot(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

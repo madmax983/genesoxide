@@ -13,6 +13,7 @@ use crate::open_bus::OpenBus;
 use crate::psg;
 use crate::rewind;
 use crate::rom::{self, RomHeader, SramLayout};
+use crate::save_state::{self, SaveStateError};
 use crate::scheduler::{Region, Scheduler};
 use crate::timing::{
     LINES_PER_FRAME_NTSC, MASTER_CLOCK_NTSC, MASTER_PER_CPU, MASTER_PER_Z80,
@@ -1509,6 +1510,22 @@ pub struct GenesisCoreSnapshot {
     pub region_override: Option<Region>,
 }
 
+impl GenesisCoreSnapshot {
+    /// Lengths of the buffers [`GenesisCore::restore`] copies into fixed-size
+    /// arrays; [`save_state::check_shape`] checks them before a load.
+    #[must_use]
+    pub const fn shape(&self) -> save_state::Shape {
+        save_state::Shape {
+            work_ram: self.work_ram.len() as u64,
+            z80_ram: self.z80_ram.len() as u64,
+            vram: self.vdp.vram.len() as u64,
+            cram: self.vdp.cram.len() as u64,
+            vsram: self.vdp.vsram.len() as u64,
+            vdp_registers: self.vdp.registers.len() as u64,
+        }
+    }
+}
+
 /// Serde default for the snapshot's `overseas` flag (legacy = overseas NTSC).
 const fn default_overseas() -> bool {
     true
@@ -1784,6 +1801,9 @@ pub struct GenesisCore {
     port2: ControllerPort,
     /// Cartridge ROM data.
     rom: Vec<u8>,
+    /// CRC-32 of `rom`, computed at load. Save states record it so a state is
+    /// only ever loaded into the game it was taken from.
+    rom_crc: u32,
     /// Cartridge address mapper (flat or SSF2 >4MB banker).
     mapper: Mapper,
     /// Parsed ROM header (if loaded).
@@ -2073,6 +2093,7 @@ impl GenesisCore {
             port1: ControllerPort::new(),
             port2: ControllerPort::new(),
             rom: Vec::new(),
+            rom_crc: 0,
             mapper: Mapper::Flat,
             rom_header: None,
             sram: CartSram::empty(),
@@ -2521,6 +2542,13 @@ impl GenesisCore {
     /// The immutable ROM and header are left untouched. The RGBA framebuffer is
     /// re-derived by subsequent rendering. The audio-DSP resampler/filter state
     /// is rebuilt so the core is left internally consistent for audio output.
+    ///
+    /// # Panics
+    ///
+    /// If a buffer in `snap` has the wrong length, i.e. `snap.shape()` fails
+    /// [`save_state::check_shape`]. Snapshots from [`snapshot`](Self::snapshot)
+    /// always pass; [`load_state`](Self::load_state) checks untrusted ones
+    /// before calling this.
     pub fn restore(&mut self, snap: &GenesisCoreSnapshot) {
         self.cpu.restore(&snap.cpu);
         self.vdp.restore(&snap.vdp);
@@ -2560,6 +2588,54 @@ impl GenesisCore {
         self.z80_tick = self.audio_master_tick + snap.z80_tick_lead;
         self.z80_arbiter
             .rebase_busack(self.audio_master_tick, snap.z80_busack_remaining);
+    }
+
+    /// Serializes the deterministic emulation state to a save-state file.
+    ///
+    /// The file is a versioned container (see [`save_state`]) holding the
+    /// [`snapshot`](Self::snapshot) and the CRC-32 of the loaded ROM, so it can
+    /// only be loaded back into the same game.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveStateError::NoRom`] if no ROM is loaded;
+    /// [`SaveStateError::Encode`] if the snapshot does not encode.
+    pub fn save_state(&self) -> Result<Vec<u8>, SaveStateError> {
+        if self.rom.is_empty() {
+            return Err(SaveStateError::NoRom);
+        }
+        save_state::encode(&self.snapshot(), self.rom_crc)
+    }
+
+    /// Loads a save-state file written by [`save_state`](Self::save_state).
+    ///
+    /// All-or-nothing: the file is fully checked and decoded before any state
+    /// changes, so on error the running game is untouched. On success the
+    /// emulation continues from the saved point and the rewind history, which
+    /// belongs to the abandoned timeline, starts afresh. The framebuffer keeps
+    /// its old contents until the next frame renders.
+    ///
+    /// # Errors
+    ///
+    /// [`SaveStateError::NoRom`] if no ROM is loaded,
+    /// [`SaveStateError::Format`] if the file is not a valid state for this
+    /// ROM, [`SaveStateError::Decode`] if its payload does not decode.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), SaveStateError> {
+        if self.rom.is_empty() {
+            return Err(SaveStateError::NoRom);
+        }
+        let snap: GenesisCoreSnapshot = save_state::decode(bytes, self.rom_crc)?;
+        save_state::check_shape(snap.shape())?;
+        self.restore(&snap);
+        self.rewind = rewind::RewindBuffer::new(self.rewind.config.clone());
+        Ok(())
+    }
+
+    /// CRC-32 of the loaded ROM (0 when none is loaded). Save states carry it
+    /// to identify the game they belong to.
+    #[must_use]
+    pub const fn rom_crc(&self) -> u32 {
+        self.rom_crc
     }
 
     /// Returns the current rewind buffer status.
@@ -2637,6 +2713,7 @@ impl GenesisCore {
             .as_ref()
             .map_or_else(Eeprom::empty, Eeprom::for_rom);
         self.mapper = Mapper::for_rom(data.len());
+        self.rom_crc = save_state::crc32(&data);
         self.rom = data;
         // Derive the effective region (header, unless overridden) before the
         // power cycle so the VDP starts the first frame in the right mode.
@@ -4604,6 +4681,7 @@ impl Default for GenesisCore {
 mod tests {
     mod arbitration;
     mod open_bus;
+    mod save_state;
     use super::*;
     use crate::scheduler::MASTER_CLOCK_PAL;
     use crate::z80::execute::Bus as _;
