@@ -1,0 +1,4 @@
+# `cargo xtask <task>` runs the repository's CI and maintenance tasks
+# (xtask/, written with smop). See docs/adr/0013-ci-in-xtask.md.
+[alias]
+xtask = "run --quiet --package xtask --"

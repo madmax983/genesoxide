@@ -13,6 +13,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every job runs `cargo xtask <task>` (xtask/, written with smop), so a
+# contributor can run exactly what CI runs. This file only provisions the
+# runner (toolchains, caches, artifacts). See docs/adr/0013-ci-in-xtask.md.
+
 jobs:
   ci:
     runs-on: ubuntu-latest
@@ -34,42 +38,33 @@ jobs:
 
       # Hard gate: the whole workspace (including the audio files) is fmt-clean.
       - name: Format check
-        run: cargo fmt --all --check
+        run: cargo xtask fmt
 
       - name: Build
-        run: cargo build --workspace --verbose
+        run: cargo xtask build
 
       # Hard gate: any clippy warning fails the build. The lint set (pedantic +
       # nursery, minus documented allows) comes from [workspace.lints] in Cargo.toml.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo xtask clippy
 
-      - name: Test genesoxide-core
-        run: cargo test -p genesoxide-core
+      # Core, config, test-harness and xtask suites. The harness runs, by
+      # default: the committed F1 SGDK boot proof, the video goldens and the
+      # VENDORED SingleStepTests subsets for the 68000 (m68k_suite) and the Z80
+      # (z80_suite); those PANIC if a committed opcode file is missing. The
+      # ymfm reference harness builds vendored C++ via cc (ubuntu-latest ships
+      # a C++ toolchain).
+      - name: Test
+        run: cargo xtask test
 
-      - name: Test genesoxide-config
-        run: cargo test -p genesoxide-config
-
-      # This runs, by default: the committed F1 SGDK boot proof, the video
-      # goldens, and the VENDORED SingleStepTests subsets for both the 68000
-      # (m68k_suite) and the Z80 (z80_suite). Those subsets are checked into the
-      # repo, so the suites run for real on every CI job and PANIC if a committed
-      # opcode file is missing — they no longer skip when data is absent. The
-      # full ~300k-case corpus stays opt-in (see the commented job below). The
-      # ymfm reference harness builds vendored C++ via cc (ubuntu-latest ships a
-      # C++ toolchain, so no extra install is needed).
-      - name: Test genesoxide-test-harness
-        run: cargo test -p genesoxide-test-harness
-
-      # Honest coverage report: an always-run guardrail that prints, in one
-      # place, which suites actually ran versus which were gated/absent, and
-      # FAILS if the committed vendored SST subsets were stripped. Kept as a
-      # separate visible step so the report shows up in the CI log.
+      # Honest coverage report: prints which suites actually ran versus which
+      # were gated/absent, and FAILS if the committed vendored SST subsets were
+      # stripped. A separate step so the report stands out in the CI log.
       - name: Coverage summary (honest skip report)
-        run: cargo test -p genesoxide-test-harness --test coverage_summary -- --nocapture
+        run: cargo xtask test-summary
 
   # Full MIT-licensed SingleStepTests/m68000 corpus (~317k vectors, 127 opcode
-  # files), fetched at the commit pinned in scripts/fetch-sst-corpus.sh. The
+  # files), fetched at the commit pinned in xtask/src/corpus.rs. The
   # committed subset above gives fast per-opcode signal; this job gates every
   # vector the core can run (exception frames and the documented LINK A7
   # divergence are skipped, see docs/adr/0009-test-rom-corpora.md).
@@ -85,16 +80,11 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch full 68000 corpus
-        run: scripts/fetch-sst-corpus.sh --m68k-full
-
-      - name: Run full 68000 corpus
-        env:
-          GENESOXIDE_REQUIRE_CORPUS: "1"
-        run: cargo test --release -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --ignored --nocapture
+      - name: Fetch and run full 68000 corpus
+        run: cargo xtask m68k-corpus
 
   # Full MIT-licensed SingleStepTests/z80 corpus (1604 opcode files, 1.6M
-  # vectors), fetched at the commit pinned in scripts/fetch-sst-corpus.sh. The
+  # vectors), fetched at the commit pinned in xtask/src/corpus.rs. The
   # committed subset only exercises 27 opcodes; this gates every one.
   z80-corpus:
     runs-on: ubuntu-latest
@@ -108,16 +98,12 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch full Z80 corpus
-        run: scripts/fetch-sst-corpus.sh --z80-full
-
-      - name: Run full Z80 corpus
-        env:
-          GENESOXIDE_REQUIRE_CORPUS: "1"
-        run: cargo test --release -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
+      - name: Fetch and run full Z80 corpus
+        run: cargo xtask z80-corpus
 
   # Line-coverage gate (cargo-llvm-cov). Measures the workspace test suite
-  # plus both full CPU corpora, then fails below COVERAGE_MIN_LINES percent.
+  # plus both full CPU corpora, then fails below COVERAGE_MIN_LINES percent
+  # (xtask's default is the same 85; the env var here is the one to bump).
   # No files are excluded: the desktop window/event-loop glue counts too. See
   # docs/adr/0011-coverage-gate.md. The lcov report is uploaded as an artifact.
   coverage:
@@ -144,30 +130,10 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch full CPU corpora
-        run: |
-          scripts/fetch-sst-corpus.sh --m68k-full
-          scripts/fetch-sst-corpus.sh --z80-full
-
+      # Fetches both corpora, runs everything under coverage, writes lcov.info
+      # and the summary (also to the job's step summary).
       - name: Run tests under coverage
-        env:
-          GENESOXIDE_REQUIRE_CORPUS: "1"
-        run: |
-          cargo llvm-cov clean --workspace
-          cargo llvm-cov --no-report --workspace
-          cargo llvm-cov --no-report -p genesoxide-test-harness --test z80_suite -- --ignored full_suite
-          cargo llvm-cov --no-report -p genesoxide-test-harness --test m68k_suite -- --ignored no_exception_suite
-
-      - name: Coverage report
-        run: |
-          cargo llvm-cov report --lcov --output-path lcov.info
-          {
-            echo '### Line coverage'
-            echo '```'
-            cargo llvm-cov report --summary-only
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          cargo llvm-cov report --summary-only
+        run: cargo xtask coverage
 
       - name: Upload lcov report
         uses: actions/upload-artifact@v4
@@ -177,65 +143,40 @@ jobs:
           retention-days: 14
 
       - name: Enforce coverage gate
-        run: cargo llvm-cov report --summary-only --fail-under-lines "$COVERAGE_MIN_LINES"
+        run: cargo xtask coverage-gate
 
   # The 240p Test Suite (GPL-2) only builds with the 2014 SGDK 1.11 fork, whose
   # toolchain ships as Windows binaries, so it is built the way its author's
-  # own CI builds it. The ROM is cached by the pinned commits and handed to the
-  # test-roms job as an artifact; it is never committed.
+  # own CI builds it. The ROM is cached by the file that pins both commits and
+  # handed to the test-roms job as an artifact; it is never committed.
   build-240p:
     runs-on: windows-latest
     permissions:
       contents: read
-    env:
-      SUITE_COMMIT: 94e6f1a35752bb0365dcd60befb171ad5019af14
-      SGDK_COMMIT: ea1e49d156ec071c8759517a56d781cce8543d6c
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Restore cached ROM
         id: cache
         uses: actions/cache@v4
         with:
           path: rom-240p
-          key: rom-240p-${{ env.SUITE_COMMIT }}-${{ env.SGDK_COMMIT }}
+          key: rom-240p-${{ hashFiles('xtask/src/roms/suite_240p.rs') }}
 
-      - name: Checkout 240p Test Suite
+      - name: Install Rust toolchain
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: ArtemioUrbina/240pTestSuite
-          ref: ${{ env.SUITE_COMMIT }}
-          path: suite
-          persist-credentials: false
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Checkout SGDK 1.11 (240p fork)
+      - name: Cache cargo registry and build artifacts
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: ArtemioUrbina/SGDK_1_11_Suite
-          ref: ${{ env.SGDK_COMMIT }}
-          path: sgdk
-          persist-credentials: false
+        uses: Swatinem/rust-cache@v2
 
+      # Checks out the suite and SGDK at their pins, runs SGDK's make (retried:
+      # its cygwin make sometimes dies on a fork error) and copies the ROM.
       - name: Build ROM
         if: steps.cache.outputs.cache-hit != 'true'
-        shell: cmd
-        working-directory: suite/240psuite/Genesis/240p
-        run: |
-          set GDK=%GITHUB_WORKSPACE:\=/%/sgdk
-          set GDK_WIN=%GITHUB_WORKSPACE%\sgdk
-          set SCD_LOADER=%CD:\=/%/segacdfiles/LukeProjectCD
-          PATH %GDK_WIN%\bin;%PATH%
-          rem SGDK 1.11's cygwin make sometimes dies on a fork error; retry.
-          set count=10
-          :retry
-          call make -f %GDK_WIN%\makefile.gen
-          if %errorlevel%==0 goto built
-          set /a count=%count%-1
-          if %count% gtr 0 goto retry
-          exit /b 1
-          :built
-          if not exist ..\..\..\..\rom-240p mkdir ..\..\..\..\rom-240p
-          copy /y out\240pSuite-1.XX.bin ..\..\..\..\rom-240p\240pSuite.bin
+        run: cargo xtask rom240p
 
       - name: Upload ROM
         uses: actions/upload-artifact@v4
@@ -267,11 +208,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: test-roms/68k-bcd-verifier/bcd-verifier.bin
-          key: rom-bcd-${{ hashFiles('scripts/build-bcd-verifier.sh') }}
+          key: rom-bcd-${{ hashFiles('xtask/src/roms/bcd.rs') }}
 
       - name: Build BCD verifier ROM
         if: steps.bcd-cache.outputs.cache-hit != 'true'
-        run: scripts/build-bcd-verifier.sh test-roms
+        run: cargo xtask bcd-rom test-roms
 
       - name: Download 240p Test Suite ROM
         uses: actions/download-artifact@v4
@@ -279,14 +220,10 @@ jobs:
           name: rom-240p
           path: test-roms/240p
 
+      # Requires both ROMs (a missing one fails instead of skipping), at the
+      # paths the steps above put them.
       - name: Run test ROMs
-        env:
-          GENESOXIDE_REQUIRE_TEST_ROMS: "1"
-          GENESOXIDE_BCD_VERIFIER_ROM: ${{ github.workspace }}/test-roms/68k-bcd-verifier/bcd-verifier.bin
-          GENESOXIDE_240P_ROM: ${{ github.workspace }}/test-roms/240p/240pSuite.bin
-        run: |
-          cargo test --release -p genesoxide-test-harness --test bcd_verifier -- --nocapture
-          cargo test --release -p genesoxide-test-harness --test suite_240p -- --nocapture
+        run: cargo xtask test-roms
 
   # Formal verification: Verus proofs of the safety properties of small,
   # critical state machines (see verus/). Each file mirrors a runtime module
@@ -298,20 +235,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Pinned in xtask/src/verus.rs: Verus syntax changes between releases
+      # (e.g. `final(self)`).
       - name: Install Verus
         env:
           GH_TOKEN: ${{ github.token }}
-        # Pinned: Verus syntax changes between releases (e.g. `final(self)`).
-        run: scripts/install-verus.sh "$RUNNER_TEMP/verus" release/0.2026.12.06.d8ac11a
+        run: cargo xtask verus-install "$RUNNER_TEMP/verus"
 
       # verus/decode.rs mirrors cpu/decode.rs; a stale mirror proves old code.
       - name: Check decoder mirror is current
-        run: python3 scripts/mirror-verus-decode.py --check
+        run: cargo xtask decode-mirror --check
 
       - name: Verify
-        run: |
-          for f in verus/*.rs; do
-            echo "::group::verus $f"
-            "$RUNNER_TEMP/verus/verus" "$f"
-            echo "::endgroup::"
-          done
+        run: cargo xtask verus "$RUNNER_TEMP/verus"

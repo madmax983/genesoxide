@@ -21,7 +21,7 @@ fn test_data_dir() -> PathBuf {
 
 /// Returns the path to the OPT-IN full-corpus directory (gitignored).
 ///
-/// Populated by `scripts/fetch-sst-corpus.sh --full`; consumed only by the
+/// Populated by `cargo xtask fetch-corpus full`; consumed only by the
 /// `#[ignore]` [`full_suite`] runner.
 fn full_data_dir() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -71,7 +71,7 @@ fn run_opcode_tests(filename: &str) {
              A clean checkout must include it. See tests/z80-tests-vendored/README.md"
         );
         eprintln!(
-            "[genesoxide][full-corpus] {filename} absent — run scripts/fetch-sst-corpus.sh --full \
+            "[genesoxide][full-corpus] {filename} absent — run cargo xtask fetch-corpus full \
              then `cargo test -p genesoxide-test-harness --test z80_suite full_suite -- --ignored` to enable"
         );
         return;
@@ -634,7 +634,7 @@ fn fdcb_set_0_iy_d() {
 #[ignore = "full upstream corpus (~1.6M tests); run explicitly with --ignored"]
 fn full_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
-    // `scripts/fetch-sst-corpus.sh --full` (or `--z80-full`, as CI does).
+    // `cargo xtask fetch-corpus full` (or `z80-full`, as CI does).
     let dir = full_data_dir();
     // CI sets GENESOXIDE_REQUIRE_CORPUS so a failed fetch fails the job
     // instead of passing with nothing tested.
@@ -646,7 +646,7 @@ fn full_suite() {
     if !dir.exists() {
         eprintln!(
             "Skipping Z80 full suite: directory not found at {}. \
-             Run scripts/fetch-sst-corpus.sh --full to populate it.",
+             Run cargo xtask fetch-corpus full to populate it.",
             dir.display()
         );
         return;

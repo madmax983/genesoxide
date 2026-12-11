@@ -270,8 +270,8 @@ pub fn coverage_report() -> String {
             "OPT-IN"
         },
         &format!(
-            "{m68k_full} files; CI job m68k-corpus; fetch: scripts/fetch-sst-corpus.sh \
-             --m68k-full then --test m68k_suite no_exception_suite -- --ignored"
+            "{m68k_full} files; CI job m68k-corpus; run: cargo xtask m68k-corpus \
+             (fetches, then --test m68k_suite no_exception_suite -- --ignored)"
         ),
     );
 
@@ -300,7 +300,7 @@ pub fn coverage_report() -> String {
             "OPT-IN"
         },
         &format!(
-            "{z80_full} files; fetch: scripts/fetch-sst-corpus.sh --full then \
+            "{z80_full} files; fetch: cargo xtask fetch-corpus full then \
              --test z80_suite full_suite -- --ignored"
         ),
     );

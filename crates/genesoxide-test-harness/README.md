@@ -88,13 +88,13 @@ commits; this repository never contains their binaries. See
 
 | Test | ROM | License | How CI gets it | Asserts |
 |------|-----|---------|----------------|---------|
-| `tests/bcd_verifier.rs` | [Flamewing's 68k BCD verifier](https://github.com/flamewing/68k-bcd-verifier) | GPL-3 | `scripts/build-bcd-verifier.sh` (Macroassembler AS + make), job `test-roms` | zero ABCD/SBCD/NBCD value or flag errors over every input |
-| `tests/suite_240p.rs` | [240p Test Suite](https://github.com/ArtemioUrbina/240pTestSuite) | GPL-2 | SGDK 1.11 fork on `windows-latest`, job `build-240p` | scripted menu screens match `tests/goldens/240p/*.rgba` |
+| `tests/bcd_verifier.rs` | [Flamewing's 68k BCD verifier](https://github.com/flamewing/68k-bcd-verifier) | GPL-3 | `cargo xtask bcd-rom` (Macroassembler AS + make), job `test-roms` | zero ABCD/SBCD/NBCD value or flag errors over every input |
+| `tests/suite_240p.rs` | [240p Test Suite](https://github.com/ArtemioUrbina/240pTestSuite) | GPL-2 | `cargo xtask rom240p` (SGDK 1.11 fork) on `windows-latest`, job `build-240p` | scripted menu screens match `tests/goldens/240p/*.rgba` |
 
 Each test reads its ROM path from an environment variable and skips without it:
 
 ```sh
-scripts/build-bcd-verifier.sh /tmp/test-roms   # prints the ROM path
+cargo xtask bcd-rom /tmp/test-roms   # prints the ROM path
 GENESOXIDE_BCD_VERIFIER_ROM=/tmp/test-roms/68k-bcd-verifier/bcd-verifier.bin \
   cargo test --release -p genesoxide-test-harness --test bcd_verifier -- --nocapture
 
