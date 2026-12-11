@@ -9,6 +9,7 @@
 //! Register writes use a two-step address/data protocol. Banks 0 and 1
 //! control channels 1-3 and 4-6 respectively.
 
+use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
 // ── Lookup Tables ────────────────────────────────────────────────────────
@@ -1444,7 +1445,7 @@ impl Ym2612 {
     /// the legacy stereo sum path.
     pub fn output_sample_per_channel(&mut self) -> [(f32, f32); 6] {
         let raw = self.output_sample_raw_per_channel();
-        std::array::from_fn(|idx| {
+        core::array::from_fn(|idx| {
             let (left, right) = raw[idx];
             (left as f32 * Self::FM_SCALE, right as f32 * Self::FM_SCALE)
         })
@@ -1540,7 +1541,7 @@ impl Ym2612 {
     /// normally private.
     #[must_use]
     pub fn diagnostic(&self) -> Ym2612Diag {
-        let channels = std::array::from_fn(|i| {
+        let channels = core::array::from_fn(|i| {
             let ch = &self.channels[i];
             ChannelDiag {
                 fnum: ch.fnum,
@@ -1551,7 +1552,7 @@ impl Ym2612 {
                 panning_right: ch.panning_right,
                 pms: ch.pms,
                 ams: ch.ams,
-                operators: std::array::from_fn(|j| {
+                operators: core::array::from_fn(|j| {
                     let op = &ch.operators[j];
                     OpDiag {
                         multiply: op.multiply,

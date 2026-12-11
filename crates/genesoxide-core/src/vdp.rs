@@ -12,6 +12,7 @@
 //! destination and access type. This state machine is one of the
 //! trickiest parts of Genesis emulation.
 
+use crate::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{FRAME_RGBA_BYTES_MAX, FRAME_WIDTH};
@@ -1122,7 +1123,7 @@ impl Vdp {
     /// the stall cycles are charged to the 68000 / scheduler.
     #[must_use]
     pub fn take_pending_write_stall(&mut self) -> u32 {
-        std::mem::take(&mut self.pending_write_stall)
+        core::mem::take(&mut self.pending_write_stall)
     }
 
     /// Returns true if a V-interrupt (VIP) is latched and awaiting delivery.
@@ -1779,7 +1780,7 @@ impl Vdp {
             let saved_registers = self.registers;
             let saved_cram = self.cram;
             let saved_vsram = self.vsram;
-            let events = std::mem::take(&mut self.line_events);
+            let events = core::mem::take(&mut self.line_events);
 
             self.registers = baseline.registers;
             self.cram = baseline.cram;

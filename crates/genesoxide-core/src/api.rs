@@ -9,7 +9,9 @@ use crate::cpu::execute::Bus;
 use crate::cpu::{self, Cpu};
 use crate::eeprom::Eeprom;
 use crate::io::ControllerPort;
+use crate::math;
 use crate::open_bus::OpenBus;
+use crate::prelude::*;
 use crate::psg;
 use crate::rewind;
 use crate::rom::{self, RomHeader, SramLayout};
@@ -521,7 +523,7 @@ impl AudioOutputConfig {
             spec.ym_filter = rescale_first_order_low_pass(spec.ym_filter, rate_scale);
             spec.psg_filter = rescale_first_order_low_pass(spec.psg_filter, rate_scale);
         }
-        spec.ym_channel_key_delay_ticks = std::array::from_fn(|idx| {
+        spec.ym_channel_key_delay_ticks = core::array::from_fn(|idx| {
             key_delay_ticks_at(self.ym_channel_key_delay_ms[idx], master_clock)
         });
         spec
@@ -545,14 +547,14 @@ impl AudioOutputConfig {
                 ym_channel_side_memory_amounts: self.ym_channel_side_memory_amounts,
                 ym_channel_side_transient_mixes: self.ym_channel_side_transient_mixes,
                 ym_channel_side_sign_align_mixes: self.ym_channel_side_sign_align_mixes,
-                ym_channel_side_decay_factors: std::array::from_fn(|idx| {
+                ym_channel_side_decay_factors: core::array::from_fn(|idx| {
                     side_memory_decay_factor(self.ym_channel_side_decay_ms[idx], ym_native_rate_hz)
                 }),
-                ym_channel_key_delay_ticks: std::array::from_fn(|idx| {
+                ym_channel_key_delay_ticks: core::array::from_fn(|idx| {
                     key_delay_ticks(self.ym_channel_key_delay_ms[idx])
                 }),
                 ym_channel_pan_edge_amounts: self.ym_channel_pan_edge_amounts,
-                ym_channel_pan_edge_decay_factors: std::array::from_fn(|idx| {
+                ym_channel_pan_edge_decay_factors: core::array::from_fn(|idx| {
                     pan_edge_decay_factor(self.ym_channel_pan_edge_decay_ms[idx], ym_native_rate_hz)
                 }),
                 stereo_crossfeed: self.stereo_crossfeed,
@@ -593,14 +595,14 @@ impl AudioOutputConfig {
                 ym_channel_side_memory_amounts: self.ym_channel_side_memory_amounts,
                 ym_channel_side_transient_mixes: self.ym_channel_side_transient_mixes,
                 ym_channel_side_sign_align_mixes: self.ym_channel_side_sign_align_mixes,
-                ym_channel_side_decay_factors: std::array::from_fn(|idx| {
+                ym_channel_side_decay_factors: core::array::from_fn(|idx| {
                     side_memory_decay_factor(self.ym_channel_side_decay_ms[idx], ym_native_rate_hz)
                 }),
-                ym_channel_key_delay_ticks: std::array::from_fn(|idx| {
+                ym_channel_key_delay_ticks: core::array::from_fn(|idx| {
                     key_delay_ticks(self.ym_channel_key_delay_ms[idx])
                 }),
                 ym_channel_pan_edge_amounts: self.ym_channel_pan_edge_amounts,
-                ym_channel_pan_edge_decay_factors: std::array::from_fn(|idx| {
+                ym_channel_pan_edge_decay_factors: core::array::from_fn(|idx| {
                     pan_edge_decay_factor(self.ym_channel_pan_edge_decay_ms[idx], ym_native_rate_hz)
                 }),
                 stereo_crossfeed: self.stereo_crossfeed,
@@ -757,7 +759,7 @@ pub struct AudioOutputSpec {
 }
 
 fn first_order_low_pass_filter_spec(cutoff_hz: f32, sample_rate_hz: f32) -> AudioFilterSpec {
-    let k = (std::f32::consts::PI * cutoff_hz / sample_rate_hz).tan();
+    let k = math::tan(core::f32::consts::PI * cutoff_hz / sample_rate_hz);
     let b0 = k / (1.0 + k);
     let b1 = b0;
     let a1 = (k - 1.0) / (k + 1.0);
@@ -765,7 +767,7 @@ fn first_order_low_pass_filter_spec(cutoff_hz: f32, sample_rate_hz: f32) -> Audi
 }
 
 fn first_order_high_pass_filter_spec(cutoff_hz: f32, sample_rate_hz: f32) -> AudioFilterSpec {
-    let k = (std::f32::consts::PI * cutoff_hz / sample_rate_hz).tan();
+    let k = math::tan(core::f32::consts::PI * cutoff_hz / sample_rate_hz);
     let b0 = 1.0 / (1.0 + k);
     let b1 = -b0;
     let a1 = (k - 1.0) / (k + 1.0);
@@ -787,7 +789,7 @@ fn soft_limit(x: f32) -> f32 {
         x
     } else {
         let over = magnitude - KNEE;
-        let compressed = KNEE + RANGE * (over / RANGE).tanh();
+        let compressed = KNEE + RANGE * math::tanh(over / RANGE);
         x.signum() * compressed
     }
 }
@@ -812,7 +814,7 @@ fn pan_edge_decay_factor(decay_ms: f32, ym_native_rate_hz: f32) -> f32 {
     }
 
     let decay_samples = (ym_native_rate_hz * decay_ms / 1000.0).max(1.0);
-    (-1.0 / decay_samples).exp()
+    math::exp(-1.0 / decay_samples)
 }
 
 fn side_memory_decay_factor(decay_ms: f32, ym_native_rate_hz: f32) -> f32 {
@@ -821,7 +823,7 @@ fn side_memory_decay_factor(decay_ms: f32, ym_native_rate_hz: f32) -> f32 {
     }
 
     let decay_samples = (ym_native_rate_hz * decay_ms / 1000.0).max(1.0);
-    (-1.0 / decay_samples).exp()
+    math::exp(-1.0 / decay_samples)
 }
 
 fn side_memory_feed(side: f32, previous_side: f32, transient_mix: f32) -> f32 {
@@ -850,7 +852,7 @@ fn key_delay_ticks_at(delay_ms: f32, master_clock: u64) -> u64 {
         return 0;
     }
 
-    ((delay_ms / 1000.0) * master_clock as f32).round() as u64
+    math::round((delay_ms / 1000.0) * master_clock as f32) as u64
 }
 
 /// YM2612 native sample rate (one output per 1008 master ticks) for a console
@@ -872,7 +874,7 @@ fn rescale_first_order_low_pass(filter: AudioFilterSpec, rate_scale: f64) -> Aud
     };
     let a1 = f64::from(a1);
     let k = (1.0 + a1) / (1.0 - a1);
-    let k = (k.atan() * rate_scale).tan();
+    let k = math::tan_f64(math::atan_f64(k) * rate_scale);
     let b0 = (k / (1.0 + k)) as f32;
     AudioFilterSpec::FirstOrder {
         b0,
@@ -1000,9 +1002,9 @@ fn biquad_eq_filter_spec(stage: AudioEqStage, sample_rate_hz: f32) -> AudioFilte
 }
 
 fn biquad_low_pass_filter_spec(cutoff_hz: f32, sample_rate_hz: f32) -> AudioFilterSpec {
-    let omega = 2.0 * std::f32::consts::PI * cutoff_hz / sample_rate_hz;
-    let alpha = omega.sin() * std::f32::consts::FRAC_1_SQRT_2;
-    let cos_omega = omega.cos();
+    let omega = 2.0 * core::f32::consts::PI * cutoff_hz / sample_rate_hz;
+    let alpha = math::sin(omega) * core::f32::consts::FRAC_1_SQRT_2;
+    let cos_omega = math::cos(omega);
     let b0 = (1.0 - cos_omega) * 0.5;
     let b1 = 1.0 - cos_omega;
     let b2 = b0;
@@ -1027,10 +1029,10 @@ fn biquad_peaking_filter_spec(
 ) -> AudioFilterSpec {
     let frequency_hz = frequency_hz.clamp(10.0, sample_rate_hz * 0.5 - 10.0);
     let q = q.max(0.05);
-    let a = 10.0f32.powf(gain_db / 40.0);
-    let omega = 2.0 * std::f32::consts::PI * frequency_hz / sample_rate_hz;
-    let alpha = omega.sin() / (2.0 * q);
-    let cos_omega = omega.cos();
+    let a = math::powf(10.0, gain_db / 40.0);
+    let omega = 2.0 * core::f32::consts::PI * frequency_hz / sample_rate_hz;
+    let alpha = math::sin(omega) / (2.0 * q);
+    let cos_omega = math::cos(omega);
     let b0 = 1.0 + alpha * a;
     let b1 = -2.0 * cos_omega;
     let b2 = 1.0 - alpha * a;
@@ -1054,12 +1056,12 @@ fn biquad_low_shelf_filter_spec(
 ) -> AudioFilterSpec {
     let frequency_hz = frequency_hz.clamp(10.0, sample_rate_hz * 0.5 - 10.0);
     let slope = slope.max(0.05);
-    let a = 10.0f32.powf(gain_db / 40.0);
-    let omega = 2.0 * std::f32::consts::PI * frequency_hz / sample_rate_hz;
-    let sin_omega = omega.sin();
-    let cos_omega = omega.cos();
-    let alpha = sin_omega * (((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt()) * 0.5;
-    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+    let a = math::powf(10.0, gain_db / 40.0);
+    let omega = 2.0 * core::f32::consts::PI * frequency_hz / sample_rate_hz;
+    let sin_omega = math::sin(omega);
+    let cos_omega = math::cos(omega);
+    let alpha = sin_omega * math::sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0) * 0.5;
+    let two_sqrt_a_alpha = 2.0 * math::sqrt(a) * alpha;
     let b0 = a * ((a + 1.0) - (a - 1.0) * cos_omega + two_sqrt_a_alpha);
     let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_omega);
     let b2 = a * ((a + 1.0) - (a - 1.0) * cos_omega - two_sqrt_a_alpha);
@@ -1083,12 +1085,12 @@ fn biquad_high_shelf_filter_spec(
 ) -> AudioFilterSpec {
     let frequency_hz = frequency_hz.clamp(10.0, sample_rate_hz * 0.5 - 10.0);
     let slope = slope.max(0.05);
-    let a = 10.0f32.powf(gain_db / 40.0);
-    let omega = 2.0 * std::f32::consts::PI * frequency_hz / sample_rate_hz;
-    let sin_omega = omega.sin();
-    let cos_omega = omega.cos();
-    let alpha = sin_omega * (((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt()) * 0.5;
-    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+    let a = math::powf(10.0, gain_db / 40.0);
+    let omega = 2.0 * core::f32::consts::PI * frequency_hz / sample_rate_hz;
+    let sin_omega = math::sin(omega);
+    let cos_omega = math::cos(omega);
+    let alpha = sin_omega * math::sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0) * 0.5;
+    let two_sqrt_a_alpha = 2.0 * math::sqrt(a) * alpha;
     let b0 = a * ((a + 1.0) + (a - 1.0) * cos_omega + two_sqrt_a_alpha);
     let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_omega);
     let b2 = a * ((a + 1.0) + (a - 1.0) * cos_omega - two_sqrt_a_alpha);
@@ -1975,7 +1977,7 @@ pub struct GenesisCore {
 
 impl GenesisCore {
     fn output_tick_for_sample(&self, sample_index: u64) -> u64 {
-        let rate = self.audio_sample_rate.round().max(1.0) as u64;
+        let rate = math::round_f64(self.audio_sample_rate).max(1.0) as u64;
         // Convert an output-sample index to an absolute master-clock tick using
         // the region's master clock. A PAL frame (313 lines × 3420 ticks at the
         // slower PAL clock) then yields ~50 Hz worth of samples with no drift.
@@ -6166,7 +6168,7 @@ mod tests {
             panic!("expected a first-order filter, got {filter:?}");
         };
         let a1 = f64::from(a1);
-        ((1.0 + a1) / (1.0 - a1)).atan() * rate_hz / std::f64::consts::PI
+        ((1.0 + a1) / (1.0 - a1)).atan() * rate_hz / core::f64::consts::PI
     }
 
     #[test]
@@ -7035,7 +7037,7 @@ mod tests {
         let mut filter = AudioFilterState::from_spec(spec);
         let mut output = Vec::with_capacity(8192);
         for idx in 0..8192 {
-            let phase = 2.0 * std::f32::consts::PI * frequency_hz * idx as f32 / sample_rate_hz;
+            let phase = 2.0 * core::f32::consts::PI * frequency_hz * idx as f32 / sample_rate_hz;
             output.push(filter.filter(phase.sin()));
         }
         rms(&output[2048..])
@@ -7211,6 +7213,8 @@ mod tests {
 
     /// Reports snapshot size, capture cost, and naive-vs-delta memory.
     /// Run with `cargo test -p genesoxide-core rewind_measurements -- --nocapture`.
+    /// Measures the format-1 `bincode` size, so it needs the `std` feature.
+    #[cfg(feature = "std")]
     #[test]
     fn rewind_measurements() {
         const WINDOW_FRAMES: u64 = 1800;

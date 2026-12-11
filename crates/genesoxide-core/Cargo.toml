@@ -3,11 +3,19 @@ name = "genesoxide-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# `std` is on for the desktop frontend and the test harness. Without it the
+# core builds for `no_std` + `alloc` targets (ESP32-S3, see ADR 0014); format-1
+# (bincode) save states are then rejected, since bincode 1 needs std.
+default = ["std"]
+std = ["dep:bincode", "serde/std", "ciborium/std", "thiserror/std"]
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-bincode = "1"
-ciborium = "0.2"
-thiserror = "2"
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+bincode = { version = "1", optional = true }
+ciborium = { version = "0.2", default-features = false }
+thiserror = { version = "2", default-features = false }
+libm = "0.2"
 
 [dev-dependencies]
 proptest = "1"

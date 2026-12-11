@@ -54,6 +54,7 @@
 //! allows. The tests below check the same properties against this code. See
 //! `docs/adr/0010-save-state-files.md`.
 
+use crate::prelude::*;
 use ciborium::Value;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -68,6 +69,18 @@ pub const FORMAT_VERSION: u16 = 2;
 
 /// The oldest save-state format this build still reads.
 pub const MIN_FORMAT_VERSION: u16 = 1;
+
+/// The oldest format whose payloads this build can decode.
+///
+/// That is [`MIN_FORMAT_VERSION`] with the `std` feature and
+/// [`FIRST_CBOR_VERSION`] without it (format 1 needs `bincode`, which needs
+/// `std`). Older supported files pass the header checks and then fail with
+/// [`SaveStateError::Decode`].
+pub const MIN_DECODABLE_VERSION: u16 = if cfg!(feature = "std") {
+    MIN_FORMAT_VERSION
+} else {
+    FIRST_CBOR_VERSION
+};
 
 /// The first format whose payload is CBOR; the [`MIGRATIONS`] chain starts
 /// here. Older formats are `bincode`.
@@ -444,8 +457,14 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+/// Why format-1 files are refused without the `std` feature: `bincode` 1,
+/// which reads and writes them, needs `std`. No `no_std` target ever wrote one.
+#[cfg(not(feature = "std"))]
+const FORMAT_1_NEEDS_STD: &str = "format 1 (bincode) save states need the std feature";
+
 /// `bincode` options shared by encode and decode: the payload cap bounds what
 /// a corrupt length prefix can make the decoder allocate.
+#[cfg(feature = "std")]
 fn codec() -> impl bincode::Options {
     use bincode::Options;
     bincode::DefaultOptions::new().with_limit(u64::from(MAX_PAYLOAD_LEN))
@@ -474,11 +493,16 @@ pub fn encode_as<T: Serialize>(
     version: u16,
 ) -> Result<Vec<u8>, SaveStateError> {
     let payload = match payload_encoding(version) {
+        #[cfg(feature = "std")]
         PayloadEncoding::Bincode => {
             use bincode::Options;
             codec()
                 .serialize(snapshot)
                 .map_err(|e| SaveStateError::Encode(e.to_string()))?
+        }
+        #[cfg(not(feature = "std"))]
+        PayloadEncoding::Bincode => {
+            return Err(SaveStateError::Encode(FORMAT_1_NEEDS_STD.into()));
         }
         PayloadEncoding::Cbor => {
             let mut buf = Vec::new();
@@ -558,8 +582,13 @@ pub fn decode_with<T: DeserializeOwned, L: Serialize + DeserializeOwned>(
     let header = parse_header(bytes)?;
     let payload = &bytes[HEADER_LEN..];
     check_body(header, payload.len() as u64, crc32(payload), rom_crc)?;
-    let decode_err = |e: &dyn std::fmt::Display| SaveStateError::Decode(e.to_string());
+    let decode_err = |e: &dyn core::fmt::Display| SaveStateError::Decode(e.to_string());
     let mut value: Value = match payload_encoding(header.version) {
+        #[cfg(not(feature = "std"))]
+        PayloadEncoding::Bincode => {
+            return Err(SaveStateError::Decode(FORMAT_1_NEEDS_STD.into()));
+        }
+        #[cfg(feature = "std")]
         PayloadEncoding::Bincode => {
             use bincode::Options;
             // Format 1 has no field names, so it is read through the
@@ -733,7 +762,7 @@ mod tests {
             frames: 77,
             ram: (0..=255).collect(),
         };
-        for v in MIN_FORMAT_VERSION..=FORMAT_VERSION {
+        for v in MIN_DECODABLE_VERSION..=FORMAT_VERSION {
             let file = encode_as(&value, 9, v).expect("encodes");
             assert_eq!(parse_header(&file).map(|h| h.version), Ok(v));
             assert_eq!(
@@ -744,6 +773,36 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Without `std` there is no `bincode`: format 1 neither encodes nor
+    /// decodes, and says why, while its header still passes the checks.
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn format_1_needs_std() {
+        assert_eq!(MIN_DECODABLE_VERSION, FIRST_CBOR_VERSION);
+        assert_eq!(
+            encode_as(&1u8, 0, 1),
+            Err(SaveStateError::Encode(FORMAT_1_NEEDS_STD.into()))
+        );
+        let payload = [0u8; 4];
+        let mut file = encode_header(Header {
+            version: 1,
+            rom_crc: 0,
+            payload_len: payload.len() as u32,
+            payload_crc: crc32(&payload),
+        });
+        file.extend_from_slice(&payload);
+        assert_eq!(
+            decode::<u8>(&file, 0),
+            Err(SaveStateError::Decode(FORMAT_1_NEEDS_STD.into()))
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_decodes_every_supported_format() {
+        assert_eq!(MIN_DECODABLE_VERSION, MIN_FORMAT_VERSION);
     }
 
     #[test]
@@ -760,7 +819,7 @@ mod tests {
         };
         // A format-2 file runs both steps; a format-1 (bincode) file joins the
         // chain at format 2 and runs both too.
-        for v in [1, 2] {
+        for v in MIN_DECODABLE_VERSION..=2 {
             let file = encode_as(&old, 0, v).expect("encodes");
             assert_eq!(
                 decode_with::<NewShape, OldShape>(&file, 0, &chain),
@@ -966,7 +1025,7 @@ mod tests {
     fn errors_display_their_cause() {
         let e = SaveStateError::from(FormatError::BadMagic);
         assert!(e.to_string().contains("bad magic"));
-        assert!(std::error::Error::source(&e).is_some());
+        assert!(core::error::Error::source(&e).is_some());
         assert!(SaveStateError::NoRom.to_string().contains("no ROM"));
     }
 
@@ -1055,7 +1114,7 @@ mod tests {
 
         /// Every supported version decodes what it encodes.
         #[test]
-        fn versions_round_trip(version in MIN_FORMAT_VERSION..=FORMAT_VERSION, frames: u64, ram in proptest::collection::vec(any::<u8>(), 0..64)) {
+        fn versions_round_trip(version in MIN_DECODABLE_VERSION..=FORMAT_VERSION, frames: u64, ram in proptest::collection::vec(any::<u8>(), 0..64)) {
             let file = encode_as(&OldShape { frames, ram: ram.clone() }, 1, version).expect("encodes");
             prop_assert_eq!(decode::<OldShape>(&file, 1), Ok(OldShape { frames, ram }));
         }
