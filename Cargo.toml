@@ -11,6 +11,18 @@ members = [
 [profile.dev.package.genesoxide-core]
 opt-level = 2
 
+# Whole-program optimisation: about 9% fewer instructions per frame on an
+# idle frame and 20% less wall time (docs/perf/2026-12-profile.md). The
+# firmware build inherits it.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Release code with debug line info, for profilers (`cargo xtask profile`).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+
 # Optimize audio-critical dependencies in debug builds
 [profile.dev.package.ringbuf]
 opt-level = 2

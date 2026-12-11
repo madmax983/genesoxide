@@ -69,7 +69,7 @@ audio is generated, not silent.
   effective-address categories), `verus/vdp_command.rs` (VDP control-port command latch:
   invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
   save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
-  mode 2 pattern/sprite geometry), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
+  mode 2 pattern/sprite geometry; pattern rows 4-byte aligned inside VRAM), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
   end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
   value and flags as integer arithmetic; condition codes after CMP mean their comparison) and
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
@@ -100,6 +100,14 @@ audio is generated, not silent.
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
   instruction's PRM category decodes as `Illegal` (vector 4). Line A/F use vectors 10/11;
   all three stack the opcode's own address. See `docs/adr/0003-decoder-ea-validation.md`.
+- Performance: `cargo xtask profile` runs the shared workloads (`genesoxide_test_harness::workloads`:
+  blank, midline, the game-like `scene`, or any ROM path) under callgrind and dhat; compare
+  instruction counts (deterministic), not wall time. A warmed-up `StepFrame` must not allocate
+  (`tests/frame_allocations.rs`): no per-line `to_vec`/`clone` of chips or traces. The timed
+  YM/PSG write traces hold one frame unless `set_audio_trace_capture(true)`. Plane rendering works
+  in cell-row runs; the old per-pixel renderer is the proptest reference in `vdp.rs` tests. Release
+  builds use fat LTO. See `docs/adr/0015-profiling-and-zero-allocation-frames.md` and
+  `docs/perf/2026-12-profile.md`.
 - Lints: clippy `pedantic` + `nursery` for every crate via `[workspace.lints]` in the root
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
@@ -129,6 +137,8 @@ cargo xtask coverage && cargo xtask coverage-gate
 cargo xtask decode-mirror [--check]
 cargo xtask no-std                  # core without std (needs thumbv7em-none-eabihf target)
 cargo xtask xtensa-install && cargo xtask xtensa   # core for the ESP32-S3
+cargo xtask profile [blank|midline|scene|ROM...] [--cache-sim]   # callgrind + dhat -> target/profile/
+cargo bench -p genesoxide-test-harness --bench hot_paths        # criterion: frames, VDP, YM2612
 ```
 
 ## Test Tiers
