@@ -91,14 +91,15 @@ mod tests {
     }
 
     proptest! {
-        /// Within 1 ulp of the platform library on the ranges the audio
-        /// filters use, so swapping it for `libm` changes no coefficient by
-        /// more than its last bit.
+        /// Close to the platform library on the ranges the audio filters
+        /// use: 1 ulp, except `tanhf` at up to 3 (a 2M-point sweep of
+        /// -3.2..3.2 against glibc found no larger gap). The audio goldens
+        /// did not move when the core switched to `libm`.
         #[test]
         fn f32_matches_platform(x in -3.2f32..3.2) {
             prop_assert!(ulps32(sin(x), x.sin()) <= 1 || (sin(x) - x.sin()).abs() < 1e-7);
             prop_assert!(ulps32(cos(x), x.cos()) <= 1 || (cos(x) - x.cos()).abs() < 1e-7);
-            prop_assert!(ulps32(tanh(x), x.tanh()) <= 1 || (tanh(x) - x.tanh()).abs() < 1e-7);
+            prop_assert!(ulps32(tanh(x), x.tanh()) <= 3 || (tanh(x) - x.tanh()).abs() < 1e-7);
             prop_assert!(ulps32(exp(x), x.exp()) <= 1);
             prop_assert!(ulps32(powf(10.0, x), 10.0f32.powf(x)) <= 1);
             prop_assert_eq!(round(x * 1000.0).to_bits(), (x * 1000.0).round().to_bits());

@@ -5,6 +5,12 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 ## Architecture
 
 - **genesoxide-core**: Pure emulation library. No I/O, no windowing. Owns all hardware state.
+  - `no_std` + `alloc` unless the default `std` feature is on (target: ESP32-S3). Use
+    `crate::prelude::*` for `Vec`/`Box`/`String`/`format!`, `core::` paths, and `crate::math`
+    (libm, every build) for float functions. Format-1 (bincode) save states need `std`.
+    CI: `cargo xtask no-std` (thumbv7em build/clippy + tests without `std`) and
+    `cargo xtask xtensa` (ESP32-S3 build, esp toolchain from `cargo xtask xtensa-install`).
+    See `docs/adr/0014-no-std-core-and-esp32-s3.md`.
   - Frontends drive via `Command` enum, poll via `CoreQuery`
   - Extract framebuffer: `core.framebuffer_rgba()` (320x224 RGBA)
   - All state serializable for snapshots; `save_state()` / `load_state()` for files
@@ -121,6 +127,8 @@ cargo xtask fetch-corpus [vendored|m68k-full|z80-full|full]
 cargo xtask m68k-corpus | z80-corpus
 cargo xtask coverage && cargo xtask coverage-gate
 cargo xtask decode-mirror [--check]
+cargo xtask no-std                  # core without std (needs thumbv7em-none-eabihf target)
+cargo xtask xtensa-install && cargo xtask xtensa   # core for the ESP32-S3
 ```
 
 ## Test Tiers
