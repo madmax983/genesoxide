@@ -30,7 +30,7 @@ The repository has no LICENSE file, so GPL ROMs are not committed.
 
 1. **68000 vectors come from the MIT corpus.** The format is the one
    `m68k_tests.rs` already parses, so the vendored files are upstream files cut
-   to their first 150 tests (`scripts/fetch-sst-corpus.sh`), with no
+   to their first 150 tests (`scripts/fetch-sst-corpus.sh`, now `cargo xtask fetch-corpus`, ADR 0013), with no
    conversion. The commit is pinned. The `m68k-corpus` CI job runs every file
    (`no_exception_suite`, `GENESOXIDE_REQUIRE_CORPUS=1`).
 2. **Core fixes the corpus found.** Each matches GPGX's cycle table too:
@@ -48,7 +48,7 @@ The repository has no LICENSE file, so GPL ROMs are not committed.
    `m68k_tests::is_reference_divergence` skips opcode 0x4E57 in both suites.
    This is the only skipped non-exception vector.
 4. **Third-party ROMs are built in CI from pinned commits and never
-   committed.** `scripts/build-bcd-verifier.sh` builds Macroassembler AS and
+   committed.** `scripts/build-bcd-verifier.sh` (now `cargo xtask bcd-rom`, ADR 0013) builds Macroassembler AS and
    the BCD verifier on Linux. The 240p Test Suite only builds with its 2014
    SGDK 1.11 fork, whose toolchain is Windows binaries, so the `build-240p`
    job builds it on `windows-latest` (as the suite's own CI did) and passes

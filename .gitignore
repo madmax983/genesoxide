@@ -1,4 +1,11 @@
 /target
+
+# Build trees of `cargo xtask rom240p` (240p Test Suite + SGDK checkouts, ROM)
+# and the coverage job's lcov report.
+/suite/
+/sgdk/
+/rom-240p/
+lcov.info
 *.swp
 *.swo
 *~
@@ -26,5 +33,5 @@ tests/z80-tests/
 # NOTE: the committed vendored subset lives under tests/m68000-tests/.
 tests/m68000-tests-full/
 
-# Third-party test ROMs built by scripts/build-bcd-verifier.sh / CI (GPL, never committed).
+# Third-party test ROMs built by `cargo xtask bcd-rom` / CI (GPL, never committed).
 test-roms/

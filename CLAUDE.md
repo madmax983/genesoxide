@@ -11,6 +11,10 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 - **genesoxide-config**: TOML config, `GenesisConfig::load_or_default()`
 - **genesoxide-desktop**: CLI frontend. Winit + Pixels + cpal + ringbuf + Gilrs.
 - **genesoxide-test-harness**: ROM-based integration tests, golden frame comparison.
+- **xtask**: every CI job and maintenance script, as `cargo xtask <task>` (written with
+  the `smop` scripting crate). `cargo xtask --help` lists them; `cargo xtask ci` runs the
+  whole `ci` job locally. New CI logic goes here, never in workflow YAML or shell/Python
+  scripts. See `docs/adr/0013-ci-in-xtask.md`.
 
 ## Hardware Emulated (v0.1)
 
@@ -51,7 +55,8 @@ audio is generated, not silent.
 - Concrete types, no trait objects. Enum dispatch for mappers.
 - Snapshot-based save states via serde Serialize/Deserialize
 - Verus specs live in `verus/` (one file per runtime module, mirroring its code)
-  and are checked by the `verus` CI job (`scripts/install-verus.sh`). So far:
+  and are checked by the `verus` CI job (`cargo xtask verus-install` / `cargo xtask verus`, release pinned in
+  `xtask/src/verus.rs`). So far:
   `verus/z80_arbiter.rs` (Z80 bus arbitration), `verus/open_bus.rs` (open-bus reads),
   `verus/bus.rs` (68000 memory map: exact disjoint regions, A24-A31 ignored, work-RAM
   mirroring; Z80-space decode `z80_window_target` and the bank shift register), `verus/decode.rs` (68000 decoder: line A/F, group soundness, PRM
@@ -84,7 +89,8 @@ audio is generated, not silent.
   F7 load, F6 next slot (`<rom>.ss0`-`.ss9`). See `docs/adr/0010-save-state-files.md` and
   `docs/adr/0012-save-state-upgrades.md`.
 - `verus/decode.rs` is mostly a mechanical mirror of `cpu/decode.rs`; after changing the
-  decoder, regenerate the mirrored part rather than hand-editing it (see ADR 0003).
+  decoder, regenerate the mirrored part with `cargo xtask decode-mirror` rather than
+  hand-editing it (see ADR 0003).
 - Decoder rejects invalid effective addresses: an opcode whose EA is outside its
   instruction's PRM category decodes as `Illegal` (vector 4). Line A/F use vectors 10/11;
   all three stack the opcode's own address. See `docs/adr/0003-decoder-ea-validation.md`.
@@ -110,6 +116,11 @@ audio is generated, not silent.
 cargo run -p genesoxide-desktop -- run <rom> --scale 3
 cargo test -p genesoxide-core
 cargo test -p genesoxide-test-harness
+cargo xtask ci                      # fmt, build, clippy, all tests, skip report
+cargo xtask fetch-corpus [vendored|m68k-full|z80-full|full]
+cargo xtask m68k-corpus | z80-corpus
+cargo xtask coverage && cargo xtask coverage-gate
+cargo xtask decode-mirror [--check]
 ```
 
 ## Test Tiers
@@ -121,8 +132,9 @@ cargo test -p genesoxide-test-harness
    the 240p Test Suite, GPL-2, built in CI)
 3. Full game: Sonic the Hedgehog boots and plays
 
-Third-party ROMs are built in CI from pinned commits and never committed; tests read
-them from `GENESOXIDE_BCD_VERIFIER_ROM` / `GENESOXIDE_240P_ROM`. 68000 vectors are
+Third-party ROMs are built in CI from pinned commits (`cargo xtask bcd-rom`,
+`cargo xtask rom240p`) and never committed; tests read them from
+`GENESOXIDE_BCD_VERIFIER_ROM` / `GENESOXIDE_240P_ROM` (`cargo xtask test-roms` sets both). 68000 vectors are
 from SingleStepTests/m68000; `LINK A7` is a documented divergence (core follows GPGX).
 See `docs/adr/0009-test-rom-corpora.md`. The full Z80 corpus (1604 files, pinned commit)
 runs in the `z80-corpus` CI job.
@@ -130,6 +142,7 @@ runs in the `z80-corpus` CI job.
 ## Coverage Gate
 
 The `coverage` CI job runs the workspace tests plus both full CPU corpora under
-`cargo-llvm-cov` and fails below 85% workspace line coverage (`COVERAGE_MIN_LINES`).
+`cargo-llvm-cov` (`cargo xtask coverage`) and fails below 85% workspace line coverage
+(`cargo xtask coverage-gate`, `COVERAGE_MIN_LINES`).
 Nothing is excluded. Measured 89.3% when added. See `docs/adr/0011-coverage-gate.md`
 for the local commands.

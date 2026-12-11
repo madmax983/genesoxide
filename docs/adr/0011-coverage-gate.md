@@ -20,7 +20,7 @@ reaches 89.3% of lines.
 
 ## Decision
 
-1. **Full Z80 corpus in CI.** `scripts/fetch-sst-corpus.sh --z80-full` clones
+1. **Full Z80 corpus in CI.** `cargo xtask fetch-corpus z80-full` (originally `scripts/fetch-sst-corpus.sh --z80-full`, see ADR 0013) clones
    SingleStepTests/z80 at a pinned commit (git, not the contents API). The
    `z80-corpus` job runs `full_suite` in release mode with
    `GENESOXIDE_REQUIRE_CORPUS=1`, which turns a missing or partial corpus into
@@ -54,11 +54,6 @@ decoder (the executor decodes inline).
 ```
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --locked
-scripts/fetch-sst-corpus.sh --m68k-full
-scripts/fetch-sst-corpus.sh --z80-full
-cargo llvm-cov clean --workspace
-cargo llvm-cov --no-report --workspace
-cargo llvm-cov --no-report -p genesoxide-test-harness --test z80_suite -- --ignored full_suite
-cargo llvm-cov --no-report -p genesoxide-test-harness --test m68k_suite -- --ignored no_exception_suite
-cargo llvm-cov report --summary-only --fail-under-lines 85
+cargo xtask coverage        # fetches both corpora, runs everything, writes lcov.info
+cargo xtask coverage-gate   # --fail-under-lines $COVERAGE_MIN_LINES (default 85)
 ```

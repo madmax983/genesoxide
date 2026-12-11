@@ -18,7 +18,7 @@ fn test_data_dir() -> PathBuf {
 
 /// Returns the path to the OPT-IN full-corpus directory (gitignored).
 ///
-/// Populated by `scripts/fetch-sst-corpus.sh --full`; consumed only by the
+/// Populated by `cargo xtask fetch-corpus full`; consumed only by the
 /// `#[ignore]` [`full_suite`] / [`no_exception_suite`] runners.
 fn full_data_dir() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -27,7 +27,7 @@ fn full_data_dir() -> PathBuf {
 
 /// Committed vendored opcode files: the first 150 vectors of each file in the
 /// MIT-licensed SingleStepTests/m68000 corpus (see `tests/m68000-tests/README.md`
-/// and `scripts/fetch-sst-corpus.sh`). These MUST be present in a clean
+/// and `cargo xtask fetch-corpus`). These MUST be present in a clean
 /// checkout — a missing one is a hard failure, not a silent skip.
 const VENDORED: &[&str] = &[
     "ABCD.json.bin",
@@ -82,7 +82,7 @@ fn run_instruction_tests(filename: &str) {
              A clean checkout must include it. See tests/m68000-tests/README.md"
         );
         eprintln!(
-            "[genesoxide][full-corpus] {filename} absent — run scripts/fetch-sst-corpus.sh --full \
+            "[genesoxide][full-corpus] {filename} absent — run cargo xtask fetch-corpus full \
              then `cargo test -p genesoxide-test-harness --test m68k_suite full_suite -- --ignored` to enable"
         );
         return;
@@ -809,12 +809,12 @@ fn illegal_linef() {
 #[ignore = "full upstream corpus (~300k tests); run explicitly with --ignored"]
 fn full_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
-    // `scripts/fetch-sst-corpus.sh --full`.
+    // `cargo xtask fetch-corpus full`.
     let dir = full_data_dir();
     if !dir.exists() {
         eprintln!(
             "Skipping m68k full suite: directory not found at {}. \
-             Run scripts/fetch-sst-corpus.sh --full to populate it.",
+             Run cargo xtask fetch-corpus full to populate it.",
             dir.display()
         );
         return;
@@ -880,7 +880,7 @@ fn full_suite() {
 #[ignore = "full upstream corpus; run explicitly with --ignored"]
 fn no_exception_suite() {
     // Full corpus lives in the gitignored opt-in directory, populated by
-    // `scripts/fetch-sst-corpus.sh --full` (or `--m68k-full`, as CI does).
+    // `cargo xtask fetch-corpus full` (or `m68k-full`, as CI does).
     let dir = full_data_dir();
     // CI sets GENESOXIDE_REQUIRE_CORPUS so a failed fetch fails the job
     // instead of passing with nothing tested.
@@ -892,7 +892,7 @@ fn no_exception_suite() {
     if !dir.exists() {
         eprintln!(
             "Skipping m68k no-exception suite: directory not found at {}. \
-             Run scripts/fetch-sst-corpus.sh --full to populate it.",
+             Run cargo xtask fetch-corpus full to populate it.",
             dir.display()
         );
         return;

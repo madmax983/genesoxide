@@ -57,7 +57,7 @@ SOFTWARE.
 Refresh this vendored subset:
 
 ```
-scripts/fetch-sst-corpus.sh
+cargo xtask fetch-corpus
 ```
 
 Fetch the **entire** upstream corpus (all opcodes, all vectors) into the
@@ -65,8 +65,7 @@ gitignored `tests/z80-tests/v1/v1/` directory used by the opt-in
 `#[ignore] full_suite` test:
 
 ```
-scripts/fetch-sst-corpus.sh --z80-full   # or --full for both CPUs
-cargo test --release -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
+cargo xtask z80-corpus   # fetch-corpus z80-full (or `full` for both CPUs), then full_suite
 ```
 
 CI runs this in the `z80-corpus` job (and under coverage in the `coverage`
