@@ -93,6 +93,92 @@ jobs:
           GENESOXIDE_REQUIRE_CORPUS: "1"
         run: cargo test --release -p genesoxide-test-harness --test m68k_suite no_exception_suite -- --ignored --nocapture
 
+  # Full MIT-licensed SingleStepTests/z80 corpus (1604 opcode files, 1.6M
+  # vectors), fetched at the commit pinned in scripts/fetch-sst-corpus.sh. The
+  # committed subset only exercises 27 opcodes; this gates every one.
+  z80-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch full Z80 corpus
+        run: scripts/fetch-sst-corpus.sh --z80-full
+
+      - name: Run full Z80 corpus
+        env:
+          GENESOXIDE_REQUIRE_CORPUS: "1"
+        run: cargo test --release -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture
+
+  # Line-coverage gate (cargo-llvm-cov). Measures the workspace test suite
+  # plus both full CPU corpora, then fails below COVERAGE_MIN_LINES percent.
+  # No files are excluded: the desktop window/event-loop glue counts too. See
+  # docs/adr/0011-coverage-gate.md. The lcov report is uploaded as an artifact.
+  coverage:
+    runs-on: ubuntu-latest
+    env:
+      COVERAGE_MIN_LINES: "85"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch full CPU corpora
+        run: |
+          scripts/fetch-sst-corpus.sh --m68k-full
+          scripts/fetch-sst-corpus.sh --z80-full
+
+      - name: Run tests under coverage
+        env:
+          GENESOXIDE_REQUIRE_CORPUS: "1"
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --workspace
+          cargo llvm-cov --no-report -p genesoxide-test-harness --test z80_suite -- --ignored full_suite
+          cargo llvm-cov --no-report -p genesoxide-test-harness --test m68k_suite -- --ignored no_exception_suite
+
+      - name: Coverage report
+        run: |
+          cargo llvm-cov report --lcov --output-path lcov.info
+          {
+            echo '### Line coverage'
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --summary-only
+
+      - name: Upload lcov report
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+          retention-days: 14
+
+      - name: Enforce coverage gate
+        run: cargo llvm-cov report --summary-only --fail-under-lines "$COVERAGE_MIN_LINES"
+
   # The 240p Test Suite (GPL-2) only builds with the 2014 SGDK 1.11 fork, whose
   # toolchain ships as Windows binaries, so it is built the way its author's
   # own CI builds it. The ROM is cached by the pinned commits and handed to the
@@ -229,10 +315,3 @@ jobs:
             "$RUNNER_TEMP/verus/verus" "$f"
             echo "::endgroup::"
           done
-
-# ── Opt-in: full Z80 SingleStepTests corpus ─────────────────────────────────
-# The full 68000 corpus runs in the m68k-corpus job above. The full Z80 corpus
-# (~1.6M vectors) stays opt-in:
-#
-#   scripts/fetch-sst-corpus.sh --full
-#   cargo test -p genesoxide-test-harness --test z80_suite full_suite -- --ignored --nocapture

@@ -20,6 +20,8 @@
 #
 #   --m68k-full             Fetch only the full 68000 corpus (used by CI).
 #
+#   --z80-full              Fetch only the full Z80 corpus (used by CI).
+#
 #   --full                  Fetch the ENTIRE upstream corpora (all opcodes, all
 #                           vectors) into GITIGNORED directories used by the
 #                           #[ignore] full_suite tests:
@@ -48,6 +50,7 @@ MODE="vendored"
 case "${1:-}" in
     --full) MODE="full" ;;
     --m68k-full) MODE="m68k-full" ;;
+    --z80-full) MODE="z80-full" ;;
 esac
 
 # Vendored truncation (ignored in --full mode). z80 JSON is far bulkier per
@@ -56,12 +59,15 @@ esac
 M68K_MAX_VECTORS=150
 Z80_MAX_VECTORS=100
 
-Z80_RAW="https://raw.githubusercontent.com/SingleStepTests/z80/main/v1"
 # Pinned: the vendored subset and the CI full-corpus job must test the same data.
 M68K_COMMIT="64b253116a3de04aaac4346c43680960dc9b67e5"
 M68K_REPO="https://github.com/SingleStepTests/m68000"
 M68K_RAW="https://raw.githubusercontent.com/SingleStepTests/m68000/$M68K_COMMIT/v1"
-Z80_API="https://api.github.com/repos/SingleStepTests/z80/contents/v1"
+# Pinned like the 68000 corpus. The full corpus is fetched with git: the
+# contents API lists at most 1000 entries and v1 holds 1604 files.
+Z80_COMMIT="ebe1875d48f374bcfd4b505d8eb8ee751568b5f7"
+Z80_REPO="https://github.com/SingleStepTests/z80"
+Z80_RAW="https://raw.githubusercontent.com/SingleStepTests/z80/$Z80_COMMIT/v1"
 
 # ── Curated vendored opcode sets (representative coverage) ────────────────
 # z80: bare filenames WITHOUT the .json extension (spaces are literal here;
@@ -146,22 +152,16 @@ fetch_m68k_vendored() {
     done
 }
 
-# Enumerate every file in an upstream directory via the GitHub contents API.
-list_api() { # <api-url>
-    curl -fsSL "$1" | python3 -c 'import json,sys; [print(e["name"]) for e in json.load(sys.stdin) if e["type"]=="file"]'
-}
-
 fetch_z80_full() {
     local outdir="$ROOT/tests/z80-tests/v1/v1"   # gitignored
+    local clone="$tmpdir/z80"
+    echo "Fetching full z80 corpus at $Z80_COMMIT…"
+    git init -q "$clone"
+    git -C "$clone" fetch -q --depth 1 "$Z80_REPO" "$Z80_COMMIT"
+    git -C "$clone" checkout -q FETCH_HEAD
     mkdir -p "$outdir"
-    echo "Enumerating full z80 corpus…"
-    while IFS= read -r name; do
-        [[ "$name" == *.json ]] || continue
-        local base="${name%.json}"
-        local enc; enc="$(urlenc "$base")"
-        echo "z80  $name"
-        curl -fsSL "$Z80_RAW/$enc.json" -o "$outdir/$name"
-    done < <(list_api "$Z80_API")
+    cp "$clone"/v1/*.json "$outdir"/
+    echo "z80  $(find "$outdir" -name '*.json' | wc -l) files"
 }
 
 fetch_m68k_full() {
@@ -189,6 +189,9 @@ case "$MODE" in
         ;;
     m68k-full)
         fetch_m68k_full
+        ;;
+    z80-full)
+        fetch_z80_full
         ;;
 esac
 

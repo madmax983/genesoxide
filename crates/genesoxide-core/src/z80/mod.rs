@@ -11,12 +11,10 @@
 //! In the Genesis, it runs at ~3.58 MHz (master clock / 15) and drives
 //! the YM2612 FM synthesizer and SN76489 PSG sound chips.
 
-pub mod decode;
 pub mod execute;
 #[cfg(test)]
 mod prop_tests;
 
-pub use decode::{Instruction, decode};
 pub use execute::{Bus, execute_instruction};
 
 use serde::{Deserialize, Serialize};
