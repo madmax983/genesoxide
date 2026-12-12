@@ -247,6 +247,66 @@ struct LineBaseline {
     hscroll: (i16, i16),
 }
 
+/// One decoded pattern row of a plane or window cell, as the span renderer
+/// caches it between neighbouring pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellRow {
+    /// Masked nametable address and row in the cell this row was decoded
+    /// for, or [`Self::INVALID`].
+    key: u32,
+    /// Colour index (0-15, 0 = transparent) of each pixel, left to right on
+    /// screen (horizontal flip already applied).
+    pixels: [u8; 8],
+    /// First CRAM entry of the cell's palette (0, 16, 32 or 48).
+    palette_base: u8,
+    /// The nametable entry's priority bit.
+    priority: bool,
+}
+
+impl CellRow {
+    /// A key no cell row has (keys are below 2^20).
+    const INVALID: u32 = u32::MAX;
+    /// An empty cache.
+    const EMPTY: Self = Self {
+        key: Self::INVALID,
+        pixels: [0; 8],
+        palette_base: 0,
+        priority: false,
+    };
+
+    /// The cache key of nametable address `nt_addr` (below 64 KB) and row
+    /// `row_in_cell` (below 16).
+    const fn key(nt_addr: usize, row_in_cell: u8) -> u32 {
+        (nt_addr as u32) | ((row_in_cell as u32) << 16)
+    }
+}
+
+/// Draws pixels `col..col + run` of a decoded cell row at screen `x..x + run`
+/// over the layers below: a non-transparent pixel wins when its priority
+/// level (1 low, 2 high) is at least the level already there.
+#[inline]
+fn composite_cell_run(
+    row: &CellRow,
+    col: u16,
+    x: u16,
+    run: u16,
+    palette: &[[u8; 4]; CRAM_ENTRIES],
+    pixel_color: &mut [[u8; 4]; 320],
+    pixel_priority: &mut [u8; 320],
+) {
+    let pri_level = if row.priority { 2 } else { 1 };
+    let (col, x, run) = (usize::from(col), usize::from(x), usize::from(run));
+    let pixels = &row.pixels[col..col + run];
+    let colors = &mut pixel_color[x..x + run];
+    let priorities = &mut pixel_priority[x..x + run];
+    for ((&index, color), priority) in pixels.iter().zip(colors).zip(priorities) {
+        if index != 0 && pri_level >= *priority {
+            *color = palette[usize::from(row.palette_base + index)];
+            *priority = pri_level;
+        }
+    }
+}
+
 /// The VDP.
 pub struct Vdp {
     /// 64KB Video RAM.
@@ -1600,6 +1660,10 @@ impl Vdp {
     ///   vertical flip mirrors across 16 rows (`row ^ 15`) instead of 8 (`7-row`).
     ///
     /// Returns the 4-bit palette index (0 = transparent).
+    ///
+    /// The renderer decodes whole rows with [`Self::pattern_row_pixels`];
+    /// this per-pixel form is the tests' reference for it.
+    #[cfg(test)]
     #[must_use]
     fn tile_pixel(
         &self,
@@ -1623,55 +1687,92 @@ impl Vdp {
         }
     }
 
-    /// Resolve a CRAM color from palette + index.
+    /// The eight 4-bit colour indices (0 = transparent) of one pattern row,
+    /// in screen order: what [`Self::tile_pixel`] returns for columns 0-7.
+    #[must_use]
+    fn pattern_row_pixels(
+        &self,
+        name: u16,
+        row: u8,
+        vflip: bool,
+        hflip: bool,
+        im2: bool,
+    ) -> [u8; 8] {
+        let row_addr = vdp_interlace::pattern_row_address(name, row, vflip, im2);
+        // `row_addr` is a 4-byte-aligned row inside VRAM (proved in
+        // verus/vdp_interlace.rs), so the four pattern bytes are in bounds.
+        // Eight 4-bit pixels, the leftmost in the top nibble.
+        let row = u32::from_be_bytes([
+            self.vram[row_addr],
+            self.vram[row_addr | 1],
+            self.vram[row_addr | 2],
+            self.vram[row_addr | 3],
+        ]);
+        // Horizontal flip reverses the nibble order: reverse the bytes, then
+        // the two nibbles inside each byte.
+        let row = if hflip {
+            let row = row.swap_bytes();
+            ((row & 0x0F0F_0F0F) << 4) | ((row >> 4) & 0x0F0F_0F0F)
+        } else {
+            row
+        };
+        core::array::from_fn(|col| ((row >> (28 - 4 * col)) & 0x0F) as u8)
+    }
+
+    /// Resolve a CRAM color from palette + index (test reference for the
+    /// renderer's [`Self::cram_rgba`] table).
+    #[cfg(test)]
     #[must_use]
     fn resolve_color(&self, palette: u8, color_index: u8) -> [u8; 4] {
         let cram_index = (usize::from(palette) * 16 + usize::from(color_index)) & 0x3F;
         Self::color_to_rgba(self.cram[cram_index])
     }
 
-    /// Render one plane pixel for a scroll plane.
-    /// Returns `Some((rgba, priority))` if the pixel is non-transparent.
-    #[must_use]
+    /// All 64 CRAM entries as RGBA, for one span's worth of plane pixels.
     ///
-    /// `pixel_y` is the plane-vertical coordinate already reduced modulo the
-    /// plane height (`v_cells*8` normally, `v_cells*16` in interlace mode 2).
-    /// When `im2` is set the plane cell is 16px tall: the tile row is `pixel_y>>4`
-    /// and the tile pattern uses the doubled 64-byte-stride addressing.
-    fn render_plane_pixel(
-        &self,
-        nametable_base: usize,
-        pixel_x: u16,
-        pixel_y: u16,
-        h_cells: u16,
-        v_cells: u16,
-        im2: bool,
-    ) -> Option<([u8; 4], bool)> {
-        // Cell is 8px tall normally, 16px in interlace mode 2 (LSM=0b11).
-        let cell_h = if im2 { 16 } else { 8 };
-        // Which tile in the nametable
-        let tile_col = (pixel_x / 8) % h_cells;
-        let tile_row = (pixel_y / cell_h) % v_cells;
-        // Nametable entry address
-        let nt_offset = (tile_row * h_cells + tile_col) as usize * 2;
-        let nt_addr = nametable_base + nt_offset;
-        let entry = self.vram_read_word(nt_addr);
+    /// The span renderer resolves colours through this table instead of
+    /// converting a CRAM word per pixel. Built per span because a mid-line
+    /// CRAM write starts a new span.
+    #[must_use]
+    fn cram_rgba(&self) -> [[u8; 4]; CRAM_ENTRIES] {
+        core::array::from_fn(|i| Self::color_to_rgba(self.cram[i]))
+    }
 
-        let priority = entry & 0x8000 != 0;
-        let palette = ((entry >> 13) & 0x03) as u8;
+    /// Decodes the pattern row of the nametable cell at `nt_addr` that
+    /// output row `row_in_cell` falls on, reusing `cache` when the previous
+    /// pixel of the span hit the same cell row (it does for 7 pixels in 8).
+    ///
+    /// `row_in_cell` is 0-7, or 0-15 in interlace mode 2 (`im2`).
+    #[must_use]
+    fn plane_cell_row(
+        &self,
+        cache: &mut CellRow,
+        nt_addr: usize,
+        row_in_cell: u8,
+        im2: bool,
+    ) -> CellRow {
+        let nt_addr = nt_addr & (VRAM_SIZE - 1);
+        let key = CellRow::key(nt_addr, row_in_cell);
+        if cache.key != key {
+            *cache = self.decode_cell_row(self.vram_read_word(nt_addr), row_in_cell, im2);
+            cache.key = key;
+        }
+        *cache
+    }
+
+    /// Decodes one 8-pixel pattern row of the cell named by nametable `entry`:
+    /// the palette's CRAM base, the priority bit, and the eight 4-bit colour
+    /// indices in screen order (horizontal flip applied; 0 = transparent).
+    #[must_use]
+    fn decode_cell_row(&self, entry: u16, row_in_cell: u8, im2: bool) -> CellRow {
         let vflip = entry & 0x1000 != 0;
         let hflip = entry & 0x0800 != 0;
-        let tile_index = entry & 0x07FF;
-
-        let row_in_cell = (pixel_y % cell_h) as u8;
-        let col_in_tile = (pixel_x % 8) as u8;
-
-        let color_index = self.tile_pixel(tile_index, row_in_cell, col_in_tile, hflip, vflip, im2);
-        if color_index == 0 {
-            return None; // Transparent
+        CellRow {
+            key: CellRow::INVALID,
+            pixels: self.pattern_row_pixels(entry & 0x07FF, row_in_cell, vflip, hflip, im2),
+            palette_base: ((entry >> 13) & 0x03) as u8 * 16,
+            priority: entry & 0x8000 != 0,
         }
-
-        Some((self.resolve_color(palette, color_index), priority))
     }
 
     /// Renders one scanline into the framebuffer.
@@ -1884,10 +1985,11 @@ impl Vdp {
         }
 
         // Write final pixel data to framebuffer
+        let (row, _) = self.framebuffer[y * stride * 4..(y + 1) * stride * 4].as_chunks_mut::<4>();
         if sh {
             // Shadow/highlight: derive per-pixel base intensity from the winning
             // pixel's priority, fold in any operator-sprite modifier, then apply.
-            for (x, color) in pixel_color.iter().take(stride).enumerate() {
+            for (x, (color, out_px)) in pixel_color.iter().zip(row.iter_mut()).enumerate() {
                 // Base: high-priority winners are Normal, everything else Shadow.
                 let base: u8 = u8::from(pixel_priority[x] == 2);
                 let intensity = match (base, sh_op[x]) {
@@ -1900,14 +2002,11 @@ impl Vdp {
                     (0, 1) => 0,    // Shadow  + Shadow op -> Shadow
                     _ => base,
                 };
-                let out = Self::apply_intensity(*color, intensity);
-                let offset = (y * stride + x) * 4;
-                self.framebuffer[offset..offset + 4].copy_from_slice(&out);
+                *out_px = Self::apply_intensity(*color, intensity);
             }
         } else {
-            for (x, color) in pixel_color.iter().take(stride).enumerate() {
-                let offset = (y * stride + x) * 4;
-                self.framebuffer[offset..offset + 4].copy_from_slice(color);
+            for (color, out_px) in pixel_color.iter().zip(row.iter_mut()) {
+                *out_px = *color;
             }
         }
 
@@ -1961,29 +2060,52 @@ impl Vdp {
         let v_mod = if im2 { v_cells * 16 } else { v_cells * 8 };
 
         // Step 1: Background fill
-        for x in x0..x1 {
-            pixel_color[x as usize] = bg_color;
-        }
+        pixel_color[usize::from(x0)..usize::from(x1)].fill(bg_color);
 
-        // Step 2: Scroll B (lowest priority plane)
-        for x in x0..x1 {
-            let vscroll_b = self.vscroll_for_column(x / 8, 1);
-            let plane_y = out_y.wrapping_add(vscroll_b) % v_mod;
+        let palette = self.cram_rgba();
+        // Cell is 8px tall normally, 16px in interlace mode 2 (LSM=0b11).
+        let cell_h = if im2 { 16 } else { 8 };
+        let cell_shift = if im2 { 4 } else { 3 };
+        let plane_w = h_cells * 8;
+        debug_assert!(h_cells.is_power_of_two() && v_cells.is_power_of_two());
+        // In 2-cell vertical-scroll mode VSCROLL changes every 16 screen pixels.
+        let per_2cell_vscroll = self.registers[0x0B] & 0x04 != 0;
+
+        // The planes are drawn in runs of pixels that share one cell row:
+        // a run ends at a cell edge, at a 2-cell V-scroll column edge, at a
+        // window edge or at the span end. Within a run every input is fixed,
+        // so the nametable entry and pattern row are fetched once per run.
+        //
+        // One scrolled plane's run starting at screen x: the decoded cell row,
+        // the first pixel of the run within the cell, and the run length.
+        let plane_run = |cache: &mut CellRow, nt_base: usize, plane: u8, hscroll: i16, x: u16| {
+            let vscroll = self.vscroll_for_column(x / 8, plane);
+            // Plane sizes are powers of two (32/64/128 cells), so the wraps
+            // are masks; the plane coordinates are then inside the plane.
+            let plane_y = out_y.wrapping_add(vscroll) & (v_mod - 1);
             // H-scroll: the scroll value is SUBTRACTED (scrolls right = positive value
             // moves the view left). Genesis H-scroll is a positive offset = scroll left.
-            let plane_x = (x as i16).wrapping_sub(hscroll_b) as u16 % (h_cells * 8);
-
-            if let Some((color, pri)) =
-                self.render_plane_pixel(nt_b, plane_x, plane_y, h_cells, v_cells, im2)
-            {
-                let xi = x as usize;
-                let pri_level = if pri { 2 } else { 1 };
-                // Scroll B can overwrite background
-                if pri_level >= pixel_priority[xi] {
-                    pixel_color[xi] = color;
-                    pixel_priority[xi] = pri_level;
-                }
+            let plane_x = (x as i16).wrapping_sub(hscroll) as u16 & (plane_w - 1);
+            let tile_col = plane_x / 8;
+            let tile_row = plane_y >> cell_shift;
+            let nt_addr = nt_base + (tile_row * h_cells + tile_col) as usize * 2;
+            let row = self.plane_cell_row(cache, nt_addr, (plane_y & (cell_h - 1)) as u8, im2);
+            let col = plane_x % 8;
+            let mut run = (8 - col).min(x1 - x);
+            if per_2cell_vscroll {
+                run = run.min(16 - x % 16);
             }
+            (row, col, run)
+        };
+
+        // Step 2: Scroll B (lowest priority plane). Scroll B can overwrite
+        // the background.
+        let mut cache = CellRow::EMPTY;
+        let mut x = x0;
+        while x < x1 {
+            let (row, col, run) = plane_run(&mut cache, nt_b, 1, hscroll_b, x);
+            composite_cell_run(&row, col, x, run, &palette, pixel_color, pixel_priority);
+            x += run;
         }
 
         // Step 3: Scroll A + Window plane
@@ -1995,58 +2117,34 @@ impl Vdp {
         let nt_win = self.window_nametable_addr();
         let win_nt_width = self.window_nametable_width();
 
-        for x in x0..x1 {
-            let xi = x as usize;
+        // A non-transparent window pixel replaces Scroll A; a transparent one
+        // lets Scroll B (already composited) show through. Scroll A and the
+        // window draw over Scroll B at the same or higher priority.
+        let mut cache_a = CellRow::EMPTY;
+        let mut cache_win = CellRow::EMPTY;
+        let mut x = x0;
+        while x < x1 {
             let in_window = window_active_on_line && x >= win_left && x < win_right;
-
-            if in_window {
+            let (row, col, run) = if in_window {
                 // Window plane: does NOT scroll, coordinates are screen-relative.
                 // In interlace mode 2 the cell is 16px tall, so the cell row is
                 // out_y>>4 and the row-in-cell is out_y&15 with 64-byte tile stride.
-                let cell_h = if im2 { 16 } else { 8 };
                 let tile_col = x / 8;
                 let tile_row = out_y / cell_h;
-                let nt_offset = (tile_row * win_nt_width + tile_col) as usize * 2;
-                let nt_addr = nt_win + nt_offset;
-                let entry = self.vram_read_word(nt_addr);
-
-                let priority = entry & 0x8000 != 0;
-                let palette = ((entry >> 13) & 0x03) as u8;
-                let vflip = entry & 0x1000 != 0;
-                let hflip = entry & 0x0800 != 0;
-                let tile_index = entry & 0x07FF;
-
+                let nt_addr = nt_win + (tile_row * win_nt_width + tile_col) as usize * 2;
                 let row_in_cell = (out_y % cell_h) as u8;
-                let col_in_tile = (x % 8) as u8;
-
-                let color_index =
-                    self.tile_pixel(tile_index, row_in_cell, col_in_tile, hflip, vflip, im2);
-                if color_index != 0 {
-                    // Non-transparent window pixel replaces Scroll A
-                    let pri_level = if priority { 2 } else { 1 };
-                    if pri_level >= pixel_priority[xi] {
-                        pixel_color[xi] = self.resolve_color(palette, color_index);
-                        pixel_priority[xi] = pri_level;
-                    }
-                }
-                // Transparent window pixels let Scroll B (already composited) show through
+                let row = self.plane_cell_row(&mut cache_win, nt_addr, row_in_cell, im2);
+                let col = x % 8;
+                (row, col, (8 - col).min(x1 - x).min(win_right - x))
             } else {
-                // Outside window region: render Scroll A as normal
-                let vscroll_a = self.vscroll_for_column(x / 8, 0);
-                let plane_y = out_y.wrapping_add(vscroll_a) % v_mod;
-                let plane_x = (x as i16).wrapping_sub(hscroll_a) as u16 % (h_cells * 8);
-
-                if let Some((color, pri)) =
-                    self.render_plane_pixel(nt_a, plane_x, plane_y, h_cells, v_cells, im2)
-                {
-                    let pri_level = if pri { 2 } else { 1 };
-                    // Scroll A draws over Scroll B at same or higher priority
-                    if pri_level >= pixel_priority[xi] {
-                        pixel_color[xi] = color;
-                        pixel_priority[xi] = pri_level;
-                    }
+                let (row, col, mut run) = plane_run(&mut cache_a, nt_a, 0, hscroll_a, x);
+                if window_active_on_line && x < win_left {
+                    run = run.min(win_left - x);
                 }
-            }
+                (row, col, run)
+            };
+            composite_cell_run(&row, col, x, run, &palette, pixel_color, pixel_priority);
+            x += run;
         }
     }
 
@@ -2088,6 +2186,8 @@ impl Vdp {
         // link list have higher visual priority and should not be overwritten
         // by later sprites at the same priority level.
         let mut pixel_has_sprite = [false; 320];
+        // Sprites take end-of-line CRAM (see `render_row`).
+        let palette_rgba = self.cram_rgba();
         // X=0 sprite masking bookkeeping (see the mask handling below).
         let mut first_sprite_on_line = true;
         // Whether THIS line overflowed (count or dot budget). Recorded into
@@ -2204,6 +2304,7 @@ impl Vdp {
 
                 let tile_row = actual_row / cell;
                 let pixel_row = actual_row % cell;
+                let palette_rgba = &palette_rgba[usize::from(palette) * 16..][..16];
 
                 for hcell in 0..h_size {
                     let actual_hcell = if hflip { h_size - 1 - hcell } else { hcell };
@@ -2212,17 +2313,15 @@ impl Vdp {
                     let tile_index = base_tile
                         + u16::from(actual_hcell) * u16::from(v_size)
                         + u16::from(tile_row);
+                    // One pattern-row fetch per cell (horizontal flip applied).
+                    let pixels = self.pattern_row_pixels(tile_index, pixel_row, false, hflip, im2);
 
-                    for pixel_col in 0u8..8 {
-                        let screen_x =
-                            sprite_x.wrapping_add(u16::from(hcell) * 8 + u16::from(pixel_col));
+                    for (pixel_col, &color_index) in (0u16..).zip(&pixels) {
+                        let screen_x = sprite_x.wrapping_add(u16::from(hcell) * 8 + pixel_col);
                         if screen_x >= width {
                             continue;
                         }
 
-                        let actual_pcol = if hflip { 7 - pixel_col } else { pixel_col };
-                        let color_index =
-                            self.tile_pixel(tile_index, pixel_row, actual_pcol, false, false, im2);
                         if color_index == 0 {
                             continue; // Transparent
                         }
@@ -2261,7 +2360,7 @@ impl Vdp {
                             pri_level >= pixel_priority[xi]
                         };
                         if can_draw {
-                            pixel_color[xi] = self.resolve_color(palette, color_index);
+                            pixel_color[xi] = palette_rgba[usize::from(color_index)];
                             pixel_priority[xi] = pri_level;
                             pixel_has_sprite[xi] = true;
                         }
@@ -4558,5 +4657,159 @@ mod tests {
         vdp.registers[0x01] = 0x44;
         vdp.scanline = 0x103;
         assert_eq!((vdp.read_hv_counter(0) >> 8) as u8, 0xCA);
+    }
+
+    /// The plane compositor as it was before run-based rendering: every
+    /// pixel fetches its own nametable entry and pattern byte. The reference
+    /// the fast `render_planes_span` must match bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_planes_span(
+        vdp: &Vdp,
+        line: u16,
+        out_y: u16,
+        x0: u16,
+        x1: u16,
+        hscroll: (i16, i16),
+        im2: bool,
+        pixel_color: &mut [[u8; 4]; 320],
+        pixel_priority: &mut [u8; 320],
+    ) {
+        let width = vdp.frame_width;
+        let (x0, x1) = (x0.min(width), x1.min(width));
+        let (h_cells, v_cells) = vdp.scroll_size();
+        let cell_h = if im2 { 16 } else { 8 };
+        let v_mod = v_cells * cell_h;
+        let plane_pixel = |nt: usize, px: u16, py: u16| {
+            let entry = vdp.vram_read_word(
+                nt + (((py / cell_h) % v_cells) * h_cells + (px / 8) % h_cells) as usize * 2,
+            );
+            let ci = vdp.tile_pixel(
+                entry & 0x07FF,
+                (py % cell_h) as u8,
+                (px % 8) as u8,
+                entry & 0x0800 != 0,
+                entry & 0x1000 != 0,
+                im2,
+            );
+            (ci != 0).then(|| {
+                let pri = if entry & 0x8000 != 0 { 2 } else { 1 };
+                (vdp.resolve_color(((entry >> 13) & 3) as u8, ci), pri)
+            })
+        };
+        for x in x0..x1 {
+            pixel_color[x as usize] = vdp.background_color();
+        }
+        let mut draw = |x: u16, hit: Option<([u8; 4], u8)>| {
+            if let Some((color, pri)) = hit
+                && pri >= pixel_priority[x as usize]
+            {
+                pixel_color[x as usize] = color;
+                pixel_priority[x as usize] = pri;
+            }
+        };
+        for x in x0..x1 {
+            let py = out_y.wrapping_add(vdp.vscroll_for_column(x / 8, 1)) % v_mod;
+            let px = (x as i16).wrapping_sub(hscroll.1) as u16 % (h_cells * 8);
+            draw(x, plane_pixel(vdp.scroll_b_nametable_addr(), px, py));
+        }
+        let (win_left, win_right) = vdp.window_h_range(width);
+        let (win_top, win_bottom) = vdp.window_v_range();
+        for x in x0..x1 {
+            let in_window = line >= win_top && line < win_bottom && x >= win_left && x < win_right;
+            let hit = if in_window {
+                let nt = vdp.window_nametable_addr()
+                    + ((out_y / cell_h) * vdp.window_nametable_width() + x / 8) as usize * 2;
+                let entry = vdp.vram_read_word(nt);
+                let ci = vdp.tile_pixel(
+                    entry & 0x07FF,
+                    (out_y % cell_h) as u8,
+                    (x % 8) as u8,
+                    entry & 0x0800 != 0,
+                    entry & 0x1000 != 0,
+                    im2,
+                );
+                (ci != 0).then(|| {
+                    let pri = if entry & 0x8000 != 0 { 2 } else { 1 };
+                    (vdp.resolve_color(((entry >> 13) & 3) as u8, ci), pri)
+                })
+            } else {
+                let py = out_y.wrapping_add(vdp.vscroll_for_column(x / 8, 0)) % v_mod;
+                let px = (x as i16).wrapping_sub(hscroll.0) as u16 % (h_cells * 8);
+                plane_pixel(vdp.scroll_a_nametable_addr(), px, py)
+            };
+            draw(x, hit);
+        }
+    }
+
+    /// A VDP with random VRAM / CRAM / VSRAM and the plane-layout registers
+    /// drawn from `regs`: scroll size, V-scroll mode, window position, plane
+    /// bases, H40/H32 and the backdrop.
+    fn random_plane_vdp(vram: &[u8], cram: &[u16], vsram: &[u16], regs: [u8; 9]) -> Vdp {
+        let mut vdp = Vdp::new();
+        vdp.vram.copy_from_slice(vram);
+        vdp.cram.copy_from_slice(cram);
+        vdp.vsram.copy_from_slice(vsram);
+        vdp.registers[0x01] = 0x44;
+        vdp.registers[0x02] = regs[0];
+        vdp.registers[0x03] = regs[1];
+        vdp.registers[0x04] = regs[2];
+        vdp.registers[0x07] = regs[3];
+        vdp.registers[0x0B] = regs[4];
+        vdp.registers[0x0C] = if regs[5] & 1 == 0 { 0x81 } else { 0x00 };
+        vdp.registers[0x10] = regs[6];
+        vdp.registers[0x11] = regs[7];
+        vdp.registers[0x12] = regs[8];
+        vdp.frame_width = vdp.screen_width();
+        vdp
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// Run-based plane rendering is bit-identical to the per-pixel
+        /// reference for any VRAM, scroll, window, plane size and span.
+        #[test]
+        fn plane_runs_match_per_pixel_reference(
+            vram in proptest::collection::vec(proptest::num::u8::ANY, VRAM_SIZE),
+            cram in proptest::collection::vec(0u16..0x1000, CRAM_ENTRIES),
+            vsram in proptest::collection::vec(proptest::num::u16::ANY, VSRAM_ENTRIES),
+            regs in proptest::array::uniform9(proptest::num::u8::ANY),
+            line in 0u16..240,
+            im2 in proptest::bool::ANY,
+            span in (0u16..330, 0u16..330),
+            hscroll in (proptest::num::i16::ANY, proptest::num::i16::ANY),
+        ) {
+            let vdp = random_plane_vdp(&vram, &cram, &vsram, regs);
+            let out_y = if im2 { line * 2 + u16::from(regs[5] >> 1 & 1) } else { line };
+            let (x0, x1) = (span.0.min(span.1), span.0.max(span.1));
+            let seed_priority: [u8; 320] = core::array::from_fn(|i| vram[i] % 3);
+            let (mut fast_c, mut fast_p) = ([[7u8; 4]; 320], seed_priority);
+            let (mut ref_c, mut ref_p) = ([[7u8; 4]; 320], seed_priority);
+            vdp.render_planes_span(line, out_y, x0, x1, hscroll, im2, &mut fast_c, &mut fast_p);
+            reference_planes_span(&vdp, line, out_y, x0, x1, hscroll, im2, &mut ref_c, &mut ref_p);
+            proptest::prop_assert_eq!(fast_c, ref_c);
+            proptest::prop_assert_eq!(fast_p, ref_p);
+        }
+
+        /// A decoded pattern row is `tile_pixel` for columns 0-7.
+        #[test]
+        fn pattern_row_pixels_match_tile_pixel(
+            vram in proptest::collection::vec(proptest::num::u8::ANY, VRAM_SIZE),
+            name in proptest::num::u16::ANY,
+            row in 0u8..16,
+            vflip in proptest::bool::ANY,
+            hflip in proptest::bool::ANY,
+            im2 in proptest::bool::ANY,
+        ) {
+            let mut vdp = Vdp::new();
+            vdp.vram.copy_from_slice(&vram);
+            let pixels = vdp.pattern_row_pixels(name, row, vflip, hflip, im2);
+            for col in 0..8u8 {
+                proptest::prop_assert_eq!(
+                    pixels[usize::from(col)],
+                    vdp.tile_pixel(name, row, col, hflip, vflip, im2)
+                );
+            }
+        }
     }
 }

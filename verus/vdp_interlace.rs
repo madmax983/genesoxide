@@ -18,7 +18,8 @@
 //! * pattern rows: the address is inside the 64 KB VRAM and equals
 //!   name * 32 + row * 4 (11-bit name, 8 rows) or, in mode 2,
 //!   name * 64 + row * 4 (10-bit name, 16 rows), where vertical flip mirrors
-//!   the row inside the cell and undoes itself;
+//!   the row inside the cell and undoes itself; the address is 4-byte
+//!   aligned, so the renderer's whole-row read (`r..r + 4`) stays in VRAM;
 //! * sprite rows: a sprite covers output line `out_y` exactly when the line,
 //!   offset by 0x80 (0x100 in mode 2), is within `height` lines below its
 //!   9-bit (10-bit) Y; the row returned is that distance (so below `height`).
@@ -292,9 +293,29 @@ pub open spec fn flip_row(row: u8, last: u8, vflip: bool) -> u8 {
     }
 }
 
+/// A pattern-row address `n * 64 + k * 4` or `n * 32 + k * 4` is a multiple
+/// of 4.
+pub proof fn lemma_row_offset_aligned(n: int, k: int)
+    requires
+        0 <= n,
+        0 <= k,
+    ensures
+        (n * 64 + k * 4) % 4 == 0,
+        (n * 32 + k * 4) % 4 == 0,
+{
+    assert(n * 64 + k * 4 == (n * 16 + k) * 4) by (nonlinear_arith);
+    assert(n * 32 + k * 4 == (n * 8 + k) * 4) by (nonlinear_arith);
+    assert(((n * 16 + k) * 4) % 4 == 0) by (nonlinear_arith)
+        requires n * 16 + k >= 0;
+    assert(((n * 8 + k) * 4) % 4 == 0) by (nonlinear_arith)
+        requires n * 8 + k >= 0;
+}
+
 pub fn pattern_row_address(name: u16, row: u8, vflip: bool, double: bool) -> (r: usize)
     ensures
         r < 0x10000,
+        r % 4 == 0,
+        r + 3 < 0x10000,
         double ==> r == (name & 0x03FFu16) as int * 64 + flip_row(row, 15u8, vflip) as int * 4,
         !double ==> r == (name & 0x07FFu16) as int * 32 + flip_row(row, 7u8, vflip) as int * 4,
 {
@@ -305,6 +326,8 @@ pub fn pattern_row_address(name: u16, row: u8, vflip: bool, double: bool) -> (r:
         assert((row & 0x0Fu8) ^ 0x0Fu8 <= 15u8) by (bit_vector);
         assert(row & 0x07u8 <= 7u8) by (bit_vector);
         assert((row & 0x07u8) ^ 0x07u8 <= 7u8) by (bit_vector);
+        lemma_row_offset_aligned((name & 0x03FFu16) as int, flip_row(row, 15u8, vflip) as int);
+        lemma_row_offset_aligned((name & 0x07FFu16) as int, flip_row(row, 7u8, vflip) as int);
     }
     let addr: u32 = if double {
         let r = if vflip {
