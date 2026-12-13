@@ -9,8 +9,10 @@ mod ci;
 mod corpus;
 mod coverage;
 mod decode_mirror;
+mod no_std;
 mod pinned;
 mod plan;
+mod profile;
 mod roms;
 mod verus;
 
@@ -81,6 +83,30 @@ enum Task {
         /// Directory that holds the `verus` executable.
         dir: PathBuf,
     },
+    /// Build, lint and test genesoxide-core without `std` (thumbv7em-none-eabihf).
+    NoStd,
+    /// Install the pinned espup and esp toolchain (Xtensa Rust) for the ESP32-S3.
+    XtensaInstall,
+    /// Build genesoxide-core for the ESP32-S3 (needs `xtensa-install` first).
+    Xtensa,
+    /// Profile the core under callgrind and dhat; writes target/profile/.
+    Profile {
+        /// Workloads: blank, midline, scene, or ROM paths (default: the three
+        /// synthetic ones plus the test ROMs their variables point at).
+        workloads: Vec<String>,
+        /// Frames profiled per workload.
+        #[arg(long, default_value_t = 60)]
+        frames: u32,
+        /// Frames run before profiling starts.
+        #[arg(long, default_value_t = 60)]
+        warmup: u32,
+        /// Which profilers to run.
+        #[arg(long, value_enum, default_value = "all")]
+        tool: profile::Tool,
+        /// Also simulate caches and branch prediction (slower).
+        #[arg(long)]
+        cache_sim: bool,
+    },
     /// Regenerate the mirrored half of verus/decode.rs from cpu/decode.rs.
     DecodeMirror {
         /// Fail if the committed mirror is stale instead of rewriting it.
@@ -118,7 +144,26 @@ fn run(task: Task, root: &Path) -> Result<()> {
             latest,
         } => verus::install(&root.join(dir), (!latest).then_some(release.as_str()), root),
         Task::Verus { dir } => verus::verify(&root.join(dir), root),
+        Task::Profile {
+            workloads,
+            frames,
+            warmup,
+            tool,
+            cache_sim,
+        } => profile::run(
+            &profile::Options {
+                workloads,
+                frames,
+                warmup,
+                tool,
+                cache_sim,
+            },
+            root,
+        ),
         Task::DecodeMirror { check } => decode_mirror::run(root, check),
+        Task::NoStd => plan::run_all(&no_std::thumb(), root),
+        Task::XtensaInstall => plan::run_all(&no_std::install(), root),
+        Task::Xtensa => plan::run_all(&no_std::xtensa(), root),
     }
 }
 
@@ -183,6 +228,10 @@ mod tests {
             "coverage-gate",
             "rom240p",
             "test-roms",
+            "no-std",
+            "xtensa-install",
+            "xtensa",
+            "profile",
         ] {
             assert!(parse(&[task]).is_ok(), "{task}");
         }

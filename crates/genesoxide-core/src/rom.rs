@@ -3,8 +3,9 @@
 //! Genesis cartridge ROMs have a header at offset 0x100-0x1FF containing
 //! metadata: system type, copyright, game title, ROM/RAM addresses, region.
 
+use crate::prelude::*;
+use core::fmt;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 /// Byte-lane layout of cartridge backup RAM (SRAM).
 ///
@@ -80,7 +81,7 @@ impl fmt::Display for RomError {
     }
 }
 
-impl std::error::Error for RomError {}
+impl core::error::Error for RomError {}
 
 /// Reads a trimmed ASCII string from a byte slice.
 fn read_ascii(data: &[u8], start: usize, len: usize) -> String {

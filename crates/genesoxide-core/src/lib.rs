@@ -2,13 +2,24 @@
 //!
 //! Pure Genesis/Mega Drive emulation with no I/O dependencies.
 //! Frontends drive the emulator via [`Command`] and poll state via [`CoreQuery`].
+//!
+//! The crate is `no_std` + `alloc` unless the default `std` feature is on, so
+//! the same core runs on the desktop and on microcontrollers such as the
+//! ESP32-S3 (see `docs/adr/0014-no-std-core-and-esp32-s3.md`). Tests always
+//! link `std`.
+
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+
+extern crate alloc;
 
 pub mod api;
 pub mod bus;
 pub mod cpu;
 pub mod eeprom;
 pub mod io;
+mod math;
 pub mod open_bus;
+mod prelude;
 pub mod psg;
 pub mod rewind;
 pub mod rom;
