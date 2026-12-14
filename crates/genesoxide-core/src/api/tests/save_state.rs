@@ -163,7 +163,7 @@ fn no_rom_means_no_save_and_no_load() {
 #[test]
 fn load_starts_a_fresh_rewind_timeline() {
     let mut core = running_core(0);
-    core.execute(Command::SetRewindConfig(rewind::RewindConfig::default()));
+    core.execute(Command::SetRewindConfig(CoreOptions::desktop().rewind));
     let file = core.save_state().expect("saves");
     run_frames(&mut core, 6);
     assert!(core.rewind_frames_available() > 0);

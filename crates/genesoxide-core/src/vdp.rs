@@ -466,9 +466,16 @@ pub struct Vdp {
 impl Vdp {
     /// Creates a new VDP in its power-on state.
     #[must_use]
+    pub fn new() -> Self {
+        Self::with_rgba_output(true)
+    }
+
+    /// Creates a VDP in its power-on state, with the RGBA framebuffer
+    /// allocated only if `rgba` is set ([`Vdp::set_rgba_output`]).
+    #[must_use]
     #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of VRAM
     #[allow(clippy::large_stack_frames)]
-    pub fn new() -> Self {
+    pub fn with_rgba_output(rgba: bool) -> Self {
         Self {
             vram: [0; VRAM_SIZE],
             cram: [0; CRAM_ENTRIES],
@@ -479,7 +486,11 @@ impl Vdp {
             scanline: 0,
             dot: 0,
             region: Region::Ntsc,
-            framebuffer: vec![0; FRAME_RGBA_BYTES_MAX],
+            framebuffer: if rgba {
+                vec![0; FRAME_RGBA_BYTES_MAX]
+            } else {
+                Vec::new()
+            },
             frame_width: FRAME_WIDTH as u16,
             frame_height: ACTIVE_HEIGHT_V28 as u16,
             frame_interlace_double: false,
@@ -504,6 +515,19 @@ impl Vdp {
             line_baseline: None,
             recording_line: false,
         }
+    }
+
+    /// Returns to the power-on state in place. The RGBA framebuffer keeps
+    /// its on/off setting and its allocation, cleared to zero, so a power
+    /// cycle never allocates.
+    pub fn power_cycle(&mut self) {
+        let mut framebuffer = core::mem::take(&mut self.framebuffer);
+        framebuffer.fill(0);
+        let mut line_events = core::mem::take(&mut self.line_events);
+        line_events.clear();
+        *self = Self::with_rgba_output(false);
+        self.framebuffer = framebuffer;
+        self.line_events = line_events;
     }
 
     /// Returns the length in bytes of the active framebuffer for the current

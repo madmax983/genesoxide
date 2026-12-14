@@ -131,12 +131,15 @@ flowchart LR
    links the core, embeds a homebrew test ROM, and reports frame time over
    serial. Built in the `no-std` CI job.
 2. ROM as borrowed data: `Command::LoadRom` takes a `Vec<u8>`; add a
-   `&'static [u8]` source so a flash-mapped ROM is never copied.
+   `&'static [u8]` source so a flash-mapped ROM is never copied. Done in ADR 0017
+   (`Command::LoadStaticRom`).
 3. Scanline output in RGB565 and an opt-out of the 600 KB RGBA buffer (keep it
    for the desktop and goldens). Done in ADR 0016 (`step_frame_to`,
    `Command::SetRgbaFramebuffer`).
 4. Rewind off by default on `no_std` builds; trim start-up heap (audio
-   buffers sized for the device's sample rate).
+   buffers sized for the device's sample rate). Done in ADR 0017
+   (`CoreOptions::device()`, a 192 KB start-up heap budget test); the audio
+   buffers turned out to be small (6 KB).
 5. Profile on the device and move hot paths to IRAM; then decide on dual-core
    audio.
 

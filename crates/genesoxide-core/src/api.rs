@@ -4,7 +4,11 @@
 //! The [`GenesisCore`] struct is the main entry point for host applications.
 //! Frontends drive it via [`Command`] and poll state via [`CoreQuery`].
 
+use alloc::borrow::Cow;
+
 use crate::bus;
+pub use crate::cart_sram::CartSram;
+use crate::cart_sram::SSF_SRAM_ENABLE_ADDR;
 use crate::cpu::execute::Bus;
 use crate::cpu::{self, Cpu};
 use crate::eeprom::Eeprom;
@@ -14,7 +18,7 @@ use crate::open_bus::OpenBus;
 use crate::prelude::*;
 use crate::psg;
 use crate::rewind;
-use crate::rom::{self, RomHeader, SramLayout};
+use crate::rom::{self, RomHeader};
 use crate::save_state::{self, SaveStateError};
 use crate::scheduler::{Region, Scheduler};
 use crate::timing::{
@@ -1110,8 +1114,12 @@ fn biquad_high_shelf_filter_spec(
 /// Commands that frontends send to drive the emulator.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Load a ROM from raw bytes.
+    /// Load a ROM from raw bytes. The core owns the copy.
     LoadRom(Vec<u8>),
+    /// Load a ROM the core borrows for good, such as a cartridge image mapped
+    /// from flash on the ESP32-S3: it is read in place, never copied to the
+    /// heap. Runs exactly like [`Command::LoadRom`] with the same bytes.
+    LoadStaticRom(&'static [u8]),
     /// Hard reset (as if power cycled).
     PowerCycle,
     /// Soft reset (reset button).
@@ -1185,60 +1193,6 @@ pub enum CoreQuery {
     FramebufferDimensions,
 }
 
-/// A complete, serializable snapshot of the deterministic emulation state.
-///
-/// This captures everything required to reproduce bit-identical subsequent
-/// emulation: the CPU/VDP/scheduler/Z80 register state, the large RAM/VRAM
-/// buffers, the sound-chip state, and the controller ports. It intentionally
-/// EXCLUDES:
-///
-/// * `rom` / `rom_header` — immutable for the lifetime of a loaded cartridge,
-///   so it lives only in the running core and is never touched by `restore`.
-/// * the RGBA framebuffer — re-derived by rendering subsequent scanlines.
-/// * the ~60 audio-DSP resampler/filter fields and debug trace buffers — these
-///   do not affect CPU/VDP/frame determinism and are rebuilt on `restore`.
-///
-/// Used both for save states and for the time-travel rewind timeline.
-/// Cartridge backup RAM (SRAM / battery save) state.
-///
-/// The SRAM window overlaps the cartridge-ROM address region (typically
-/// 0x200000-0x20FFFF). Reads/writes in `[start, end]` are routed here when
-/// `enabled`; otherwise the underlying ROM is seen. `enabled` is toggled by the
-/// SSF SRAM-enable register at 0xA130F1 (bit 0). A header that declares
-/// battery-backed SRAM leaves this permanently enabled by default; for ROMs
-/// with no header descriptor a default 32KB buffer is allocated but stays
-/// disabled until the first write into the standard 0x200000 window (mirroring
-/// Genesis Plus GX's header-less fallback), at which point it enables itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CartSram {
-    /// Backing bytes. Length is the number of addressable SRAM bytes.
-    pub data: Vec<u8>,
-    /// Whether SRAM is currently mapped over the ROM window.
-    pub enabled: bool,
-    /// True if the ROM header declared battery-backed SRAM.
-    pub has_battery: bool,
-    /// True if the header declared an SRAM descriptor (vs. header-less default).
-    pub header_declared: bool,
-    /// True once a header-less default buffer has actually been written.
-    pub touched: bool,
-    /// SRAM window start address (68000 space).
-    pub start: u32,
-    /// SRAM window end address (68000 space).
-    pub end: u32,
-    /// Byte-lane layout (Both / `EvenOnly` / `OddOnly`).
-    pub layout: SramLayout,
-    /// Set on every SRAM write; cleared by the host after flushing to disk.
-    pub dirty: bool,
-}
-
-/// Default header-less SRAM window (Genesis Plus GX convention).
-const DEFAULT_SRAM_START: u32 = 0x20_0000;
-const DEFAULT_SRAM_END: u32 = 0x20_FFFF;
-/// Default header-less SRAM size (32KB).
-const DEFAULT_SRAM_SIZE: usize = 0x8000;
-/// SSF SRAM write-enable register (odd byte of the 0xA130F0 word).
-const SSF_SRAM_ENABLE_ADDR: u32 = 0x00A1_30F1;
-
 /// Base address of the SSF2 (Sega) bank-register block. The odd bytes
 /// 0xA130F3, F5, F7, F9, FB, FD, FF select the physical bank mapped into
 /// windows 1..=7 of the 4MB cartridge window. (0xA130F1 is the SRAM-enable
@@ -1248,7 +1202,7 @@ const SSF2_BANK_BASE: u32 = 0x00A1_30F1;
 const SSF2_BANK_SIZE: usize = 0x8_0000;
 
 /// Cartridge address mapper. Decides how a 68000 cartridge-window address
-/// (0x000000–0x3FFFFF) maps onto the flat `rom: Vec<u8>` backing store.
+/// (0x000000–0x3FFFFF) maps onto the flat ROM backing store.
 ///
 /// - `Flat`: plain 4MB-masked pass-through (all ROMs ≤4MB).
 /// - `Ssf2`: the Sega/SSF2 >4MB banking scheme. The 4MB window is divided
@@ -1327,128 +1281,20 @@ fn rom_read_byte(rom: &[u8], mapper: &Mapper, addr: u32) -> u8 {
     rom.get(mapper.rom_offset(addr)).copied().unwrap_or(0)
 }
 
-impl CartSram {
-    /// A disabled, empty SRAM (used before a ROM is loaded).
-    const fn empty() -> Self {
-        Self {
-            data: Vec::new(),
-            enabled: false,
-            has_battery: false,
-            header_declared: false,
-            touched: false,
-            start: DEFAULT_SRAM_START,
-            end: DEFAULT_SRAM_END,
-            layout: SramLayout::Both,
-            dirty: false,
-        }
-    }
-
-    /// Builds SRAM state for a freshly loaded ROM from its parsed header.
-    fn from_header(header: Option<&RomHeader>) -> Self {
-        match header {
-            Some(h) if h.has_sram && h.sram_end >= h.sram_start => {
-                let span = (h.sram_end - h.sram_start) as usize;
-                let byte_count = match h.sram_layout {
-                    SramLayout::Both => span + 1,
-                    SramLayout::EvenOnly | SramLayout::OddOnly => span / 2 + 1,
-                };
-                Self {
-                    data: vec![0; byte_count.max(1)],
-                    // Header-declared SRAM is mapped from power-on so it works
-                    // without an explicit 0xA130F1 enable write.
-                    enabled: true,
-                    has_battery: true,
-                    header_declared: true,
-                    touched: false,
-                    start: h.sram_start,
-                    end: h.sram_end,
-                    layout: h.sram_layout,
-                    dirty: false,
-                }
-            }
-            _ => Self {
-                // Header-less fallback: allocate a default 32KB buffer at the
-                // standard window but keep it disabled until first accessed.
-                data: vec![0; DEFAULT_SRAM_SIZE],
-                enabled: false,
-                has_battery: false,
-                header_declared: false,
-                touched: false,
-                start: DEFAULT_SRAM_START,
-                end: DEFAULT_SRAM_END,
-                layout: SramLayout::Both,
-                dirty: false,
-            },
-        }
-    }
-
-    /// Maps a 68000 address in the SRAM window to a backing-byte index,
-    /// honoring the byte-lane layout. Returns `None` if the address is outside
-    /// the window or on a lane the SRAM does not back.
-    fn index_of(&self, addr: u32) -> Option<usize> {
-        if addr < self.start || addr > self.end {
-            return None;
-        }
-        let off = addr - self.start;
-        let idx = match self.layout {
-            SramLayout::Both => off as usize,
-            SramLayout::EvenOnly => {
-                if addr & 1 != 0 {
-                    return None;
-                }
-                (off >> 1) as usize
-            }
-            SramLayout::OddOnly => {
-                if addr & 1 == 0 {
-                    return None;
-                }
-                (off >> 1) as usize
-            }
-        };
-        (idx < self.data.len()).then_some(idx)
-    }
-
-    /// Returns the SRAM byte at `addr` if it is enabled and in range.
-    fn read(&self, addr: u32) -> Option<u8> {
-        if !self.enabled {
-            return None;
-        }
-        self.index_of(addr).map(|i| self.data[i])
-    }
-
-    /// Attempts a byte write. Enables a header-less buffer on first touch.
-    /// Returns true if the write landed in SRAM (and it should not fall
-    /// through to the dropped-ROM-write path).
-    fn write(&mut self, addr: u32, val: u8) -> bool {
-        if addr < self.start || addr > self.end {
-            return false;
-        }
-        // Header-less SRAM enables itself on first write into the window.
-        if !self.enabled {
-            if self.header_declared {
-                // Explicitly banked out via 0xA130F1 — ignore ROM-window writes.
-                return false;
-            }
-            self.enabled = true;
-        }
-        if !self.header_declared {
-            self.touched = true;
-        }
-        if let Some(i) = self.index_of(addr) {
-            self.data[i] = val;
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// True if this SRAM holds data worth persisting to a `.srm` file.
-    const fn worth_saving(&self) -> bool {
-        self.has_battery || self.touched
-    }
-}
-
+/// A complete, serializable snapshot of the deterministic emulation state.
+///
+/// This captures everything required to reproduce bit-identical subsequent
+/// emulation: the CPU/VDP/scheduler/Z80 register state, the large RAM/VRAM
+/// buffers, the sound-chip state, and the controller ports. It intentionally
+/// EXCLUDES:
+///
+/// * `rom` / `rom_header` — immutable for the lifetime of a loaded cartridge,
+///   so it lives only in the running core and is never touched by `restore`.
+/// * the RGBA framebuffer — re-derived by rendering subsequent scanlines.
+/// * the ~60 audio-DSP resampler/filter fields and debug trace buffers — these
+///   do not affect CPU/VDP/frame determinism and are rebuilt on `restore`.
+///
+/// Used both for save states and for the time-travel rewind timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenesisCoreSnapshot {
     /// 68000 CPU register state.
@@ -1796,6 +1642,67 @@ impl AudioFilterState {
     }
 }
 
+/// Allocates a zeroed `N`-byte array straight on the heap. `Box::new([0; N])`
+/// builds it on the stack first, which overflows a small device task stack.
+fn zeroed_box<const N: usize>() -> Box<[u8; N]> {
+    vec![0u8; N]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("vec![0; N] has length N"))
+}
+
+/// Start-up options for [`GenesisCore::with_options`].
+///
+/// They cover the heap-heavy features a frontend may not want. Both can still
+/// be changed later ([`Command::SetRgbaFramebuffer`],
+/// [`Command::SetRewindConfig`]); a ROM load, power cycle or reset keeps
+/// whatever is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreOptions {
+    /// Keep the RGBA framebuffer ([`GenesisCore::framebuffer_rgba`], 600 KB).
+    pub rgba_framebuffer: bool,
+    /// Rewind timeline configuration.
+    pub rewind: rewind::RewindConfig,
+}
+
+impl CoreOptions {
+    /// The desktop: RGBA framebuffer and rewind on.
+    #[must_use]
+    pub fn desktop() -> Self {
+        Self {
+            rgba_framebuffer: true,
+            rewind: rewind::RewindConfig {
+                enabled: true,
+                ..rewind::RewindConfig::default()
+            },
+        }
+    }
+
+    /// A device that streams scanlines ([`GenesisCore::step_frame_to`]) to
+    /// its display: no RGBA framebuffer and no rewind (ADR 0017).
+    #[must_use]
+    pub fn device() -> Self {
+        Self {
+            rgba_framebuffer: false,
+            rewind: rewind::RewindConfig {
+                enabled: false,
+                ..rewind::RewindConfig::default()
+            },
+        }
+    }
+}
+
+impl Default for CoreOptions {
+    /// RGBA framebuffer on; rewind on with `std` and off without it
+    /// ([`rewind::RewindConfig::default`]).
+    fn default() -> Self {
+        Self {
+            rgba_framebuffer: true,
+            rewind: rewind::RewindConfig::default(),
+        }
+    }
+}
+
 /// The Genesis emulator core.
 pub struct GenesisCore {
     /// Motorola 68000 CPU.
@@ -1808,8 +1715,9 @@ pub struct GenesisCore {
     port1: ControllerPort,
     /// Controller port 2.
     port2: ControllerPort,
-    /// Cartridge ROM data.
-    rom: Vec<u8>,
+    /// Cartridge ROM data: an owned copy ([`Command::LoadRom`]) or a borrowed
+    /// image ([`Command::LoadStaticRom`]). Read-only either way.
+    rom: Cow<'static, [u8]>,
     /// CRC-32 of `rom`, computed at load. Save states record it so a state is
     /// only ever loaded into the game it was taken from.
     rom_crc: u32,
@@ -2100,23 +2008,30 @@ impl GenesisCore {
 
     /// Creates a new Genesis core with no ROM loaded.
     #[must_use]
-    #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of RAM arrays
     pub fn new() -> Self {
+        Self::with_options(CoreOptions::default())
+    }
+
+    /// Creates a core with the given start-up options. With
+    /// [`CoreOptions::device`] the 600 KB RGBA framebuffer is never allocated,
+    /// so the start-up heap peak stays within an ESP32-S3's internal SRAM.
+    #[must_use]
+    pub fn with_options(options: CoreOptions) -> Self {
         let mut core = Self {
             cpu: Cpu::new(),
-            vdp: Vdp::new(),
+            vdp: Vdp::with_rgba_output(options.rgba_framebuffer),
             scheduler: Scheduler::new(),
             port1: ControllerPort::new(),
             port2: ControllerPort::new(),
-            rom: Vec::new(),
+            rom: Cow::Borrowed(&[]),
             rom_crc: 0,
             mapper: Mapper::Flat,
             rom_header: None,
             sram: CartSram::empty(),
             eeprom: Eeprom::empty(),
-            work_ram: Box::new([0; 0x10000]),
+            work_ram: zeroed_box(),
             z80: z80::Z80::new(),
-            z80_ram: Box::new([0; 0x2000]),
+            z80_ram: zeroed_box(),
             z80_bank: 0,
             z80_arbiter: Z80Arbiter::power_on(), // Z80 starts in reset
             z80_tick: 0,
@@ -2192,7 +2107,7 @@ impl GenesisCore {
             frame_count: 0,
             speed_permille: 1000,
             paused: false,
-            rewind: rewind::RewindBuffer::new(rewind::RewindConfig::default()),
+            rewind: rewind::RewindBuffer::new(options.rewind),
             region: Region::Ntsc,
             overseas: true,
             region_override: None,
@@ -2204,7 +2119,8 @@ impl GenesisCore {
     /// Executes a command.
     pub fn execute(&mut self, cmd: Command) {
         match cmd {
-            Command::LoadRom(data) => self.load_rom(data),
+            Command::LoadRom(data) => self.load_rom(Cow::Owned(data)),
+            Command::LoadStaticRom(data) => self.load_rom(Cow::Borrowed(data)),
             Command::PowerCycle => self.power_cycle(),
             Command::Reset => self.reset(),
             Command::StepCpu => self.step_cpu(),
@@ -2328,7 +2244,8 @@ impl GenesisCore {
         self.paused
     }
 
-    /// Returns the cartridge SRAM (battery save) contents.
+    /// Returns the cartridge SRAM (battery save) contents. Empty for a
+    /// header-less cart until the game enables or writes its SRAM window.
     #[must_use]
     pub fn sram(&self) -> &[u8] {
         &self.sram.data
@@ -2364,9 +2281,7 @@ impl GenesisCore {
     /// short buffer leaves the remaining bytes zeroed. Does not mark the SRAM
     /// dirty (the on-disk copy is already current).
     pub fn load_sram(&mut self, bytes: &[u8]) {
-        let n = bytes.len().min(self.sram.data.len());
-        self.sram.data[..n].copy_from_slice(&bytes[..n]);
-        self.sram.dirty = false;
+        self.sram.load(bytes);
     }
 
     /// Returns the serial-EEPROM contents (empty when the cart has no EEPROM).
@@ -2700,6 +2615,19 @@ impl GenesisCore {
         self.z80_bank
     }
 
+    /// The loaded ROM image (empty when none is loaded).
+    #[must_use]
+    pub fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+
+    /// Whether the ROM is borrowed ([`Command::LoadStaticRom`]) rather than
+    /// an owned heap copy ([`Command::LoadRom`]).
+    #[must_use]
+    pub const fn rom_is_borrowed(&self) -> bool {
+        matches!(self.rom, Cow::Borrowed(_))
+    }
+
     /// Read a byte from the ROM at an absolute offset (for debugging).
     #[must_use]
     pub fn rom_byte(&self, offset: usize) -> u8 {
@@ -2731,7 +2659,7 @@ impl GenesisCore {
         }
     }
 
-    fn load_rom(&mut self, data: Vec<u8>) {
+    fn load_rom(&mut self, data: Cow<'static, [u8]>) {
         self.rom_header = rom::parse_header(&data).ok();
         // Allocate/size cartridge SRAM from the header (or a header-less
         // default). A newly loaded ROM starts with a fresh, empty save; the
@@ -2819,7 +2747,8 @@ impl GenesisCore {
 
     fn power_cycle(&mut self) {
         self.cpu = Cpu::new();
-        self.vdp = Vdp::new();
+        // In place: keeps the RGBA framebuffer choice and reuses its buffer.
+        self.vdp.power_cycle();
         // The fresh VDP defaults to NTSC; restore the effective region so the
         // V-counter wrap and V30 availability survive a power cycle.
         self.vdp.set_region(self.region);
@@ -3754,7 +3683,7 @@ impl GenesisCore {
     #[allow(dead_code)]
     fn write_byte_bus(&mut self, addr: u32, val: u8) {
         if addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.enabled = val & 0x01 != 0;
+            self.sram.set_enabled(val & 0x01 != 0);
             return;
         }
         match bus::map_region(addr) {
@@ -3795,7 +3724,7 @@ impl GenesisCore {
     #[allow(dead_code)]
     fn write_word_bus(&mut self, addr: u32, val: u16) {
         if addr == SSF_SRAM_ENABLE_ADDR & !1 || addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.enabled = (val as u8) & 0x01 != 0;
+            self.sram.set_enabled((val as u8) & 0x01 != 0);
             return;
         }
         if self.mapper.write_bank_register(addr | 1, val as u8) {
@@ -4116,7 +4045,7 @@ fn write_68k_byte(
     // SSF SRAM-enable register at 0xA130F1 (bit 0). Maps to `Unmapped` in
     // `bus::map_region`, so special-case it before the region match.
     if addr == SSF_SRAM_ENABLE_ADDR {
-        sram.enabled = val & 0x01 != 0;
+        sram.set_enabled(val & 0x01 != 0);
         return;
     }
     // SSF2 (Sega) bank-select registers at 0xA130F3..0xA130FF (odd). Also
@@ -4456,7 +4385,7 @@ impl Bus for CoreBus<'_> {
         // SSF SRAM-enable register: a word write to 0xA130F0 delivers the
         // control bit in its low byte (0xA130F1). Handle before the region match.
         if addr == SSF_SRAM_ENABLE_ADDR & !1 || addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.enabled = (val as u8) & 0x01 != 0;
+            self.sram.set_enabled((val as u8) & 0x01 != 0);
             return;
         }
         // SSF2 bank-select word write: a word to the even base 0xA130F2/F4/...
@@ -4742,6 +4671,7 @@ impl Default for GenesisCore {
 #[allow(clippy::float_cmp, clippy::large_types_passed_by_value)]
 mod tests {
     mod arbitration;
+    mod device_memory;
     mod open_bus;
     mod save_state;
     mod scanlines;
@@ -7225,8 +7155,8 @@ mod tests {
         const R: u32 = 30;
         let rom = vec![0u8; 0x8000];
 
-        // Core under test (rewind enabled by default).
-        let mut core = GenesisCore::new();
+        // Core under test, rewind on (the default only with `std`).
+        let mut core = GenesisCore::with_options(CoreOptions::desktop());
         core.execute(Command::LoadRom(rom.clone()));
         // Reference core that never rewinds.
         let mut reference = GenesisCore::new();

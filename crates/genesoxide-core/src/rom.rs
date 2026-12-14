@@ -24,7 +24,7 @@ pub enum SramLayout {
 }
 
 /// Parsed Genesis ROM header.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RomHeader {
     /// System type (e.g., "SEGA GENESIS" or "SEGA MEGA DRIVE").
     pub system_type: String,
