@@ -22,6 +22,7 @@ use crate::timing::{
     MASTER_TICKS_PER_LINE_H40,
 };
 use crate::vdp::Vdp;
+use crate::vdp_color::{NoScanlines, ScanlineSink};
 use crate::ym2612;
 use crate::z80;
 use crate::z80_arbiter::{self, Z80Arbiter};
@@ -1154,6 +1155,12 @@ pub enum Command {
     StepBack,
     /// Reconfigure the rewind timeline (history window, keyframe policy, enable).
     SetRewindConfig(rewind::RewindConfig),
+    /// Keep (`true`, the default) or drop the RGBA framebuffer. Dropping it
+    /// frees its 600 KB and skips the RGBA conversion; frames then reach the
+    /// frontend only through [`GenesisCore::step_frame_to`]'s scanline sink,
+    /// and [`GenesisCore::framebuffer_rgba`] is empty. For devices such as
+    /// the ESP32-S3 that stream RGB565 lines to a display.
+    SetRgbaFramebuffer(bool),
 }
 
 /// Queries for reading emulator state without mutation.
@@ -2238,6 +2245,7 @@ impl GenesisCore {
             Command::Rewind { frames } => self.rewind_frames(frames),
             Command::StepBack => self.rewind_frames(1),
             Command::SetRewindConfig(cfg) => self.rewind.set_config(cfg),
+            Command::SetRgbaFramebuffer(on) => self.vdp.set_rgba_output(on),
         }
     }
 
@@ -2258,6 +2266,8 @@ impl GenesisCore {
     /// H40, 256x224 in H32 (packed with a row stride equal to the active width).
     /// Frontends should query [`GenesisCore::framebuffer_dimensions`] to learn
     /// the current dimensions rather than assuming a fixed width.
+    ///
+    /// Empty while [`Command::SetRgbaFramebuffer`] has the framebuffer off.
     #[must_use]
     pub fn framebuffer_rgba(&self) -> &[u8] {
         self.vdp.framebuffer()
@@ -3058,6 +3068,20 @@ impl GenesisCore {
     }
 
     fn step_frame(&mut self) {
+        self.step_frame_to(&mut NoScanlines);
+    }
+
+    /// Runs one frame like [`Command::StepFrame`] and hands every rendered
+    /// output row to `sink` as it is drawn, top to bottom: `frame_height`
+    /// rows, or twice that in interlace mode 2. Each [`crate::Scanline`] converts
+    /// itself to RGB565 or RGBA, so a device can fill its display's line
+    /// buffers directly. The RGBA framebuffer is still written unless
+    /// [`Command::SetRgbaFramebuffer`] turned it off. Does nothing while
+    /// paused.
+    // One out-of-line copy per sink type keeps the frame loop's own inlining
+    // (`sync_z80_to`, the audio clocks) the same as before it was generic.
+    #[inline(never)]
+    pub fn step_frame_to<S: ScanlineSink>(&mut self, sink: &mut S) {
         if self.paused {
             return;
         }
@@ -3190,7 +3214,7 @@ impl GenesisCore {
 
             // Render visible scanlines
             if scanline < active_scanlines {
-                self.vdp.render_scanline(scanline);
+                self.vdp.render_scanline_to(scanline, sink);
             }
 
             // At the first blanking line: enter V-blank and latch the V-blank
@@ -3319,6 +3343,10 @@ impl GenesisCore {
     /// through the banked window cost the Z80
     /// [`z80_arbiter::Z80_BANK_ACCESS_Z80_PENALTY`] T-states and the 68000
     /// [`z80_arbiter::Z80_BANK_ACCESS_68K_PENALTY`] cycles each.
+    // Inlined into its two hot callers (per instruction and per line): as a
+    // call it costs about 1% of a busy frame (`cargo xtask profile scene`).
+    #[allow(clippy::inline_always)] // measured, see the comment above
+    #[inline(always)]
     fn sync_z80_to(&mut self, target: u64, scanline: u16) {
         if self.z80_arbiter.take_reset_release() {
             self.z80.reset();
@@ -4716,6 +4744,7 @@ mod tests {
     mod arbitration;
     mod open_bus;
     mod save_state;
+    mod scanlines;
     use super::*;
     use crate::scheduler::MASTER_CLOCK_PAL;
     use crate::z80::execute::Bus as _;

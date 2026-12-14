@@ -4,6 +4,8 @@
 //! * `frame/<workload>`: one `StepFrame`, rewind off (the device setup).
 //! * `vdp/render_frame`: the 224 active lines of the scene, rendered from a
 //!   VDP restored from a scene snapshot (planes, 80 sprites, scrolling).
+//! * `vdp/render_frame_rgb565`: the same lines with the RGBA framebuffer off,
+//!   each row converted to RGB565 into one line buffer (the ESP32-S3 path).
 //! * `ym2612/sample`: one YM2612 output sample with all six channels keyed.
 //!
 //! `cargo bench -p genesoxide-test-harness --bench hot_paths`.
@@ -11,9 +13,9 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use genesoxide_core::Command;
 use genesoxide_core::vdp::Vdp;
 use genesoxide_core::ym2612::Ym2612;
+use genesoxide_core::{Command, Scanline};
 use genesoxide_test_harness::workloads::Workload;
 
 fn frames(c: &mut Criterion) {
@@ -41,6 +43,19 @@ fn vdp_render(c: &mut Criterion) {
                 vdp.render_scanline(line);
             }
             black_box(vdp.framebuffer().len())
+        });
+    });
+    vdp.set_rgba_output(false);
+    let mut line_buffer = [0u16; 320];
+    c.bench_function("vdp/render_frame_rgb565", |b| {
+        b.iter(|| {
+            for line in 0..224 {
+                vdp.begin_scanline(line);
+                vdp.render_scanline_to(line, &mut |row: &Scanline<'_>| {
+                    row.write_rgb565(&mut line_buffer);
+                });
+            }
+            black_box(line_buffer[0])
         });
     });
 }

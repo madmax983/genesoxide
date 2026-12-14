@@ -9,7 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use genesoxide_core::Command;
+use genesoxide_core::{Command, Scanline};
 use genesoxide_test_harness::workloads::Workload;
 
 thread_local! {
@@ -64,6 +64,39 @@ fn steady_state_frames_do_not_allocate() {
             allocations(&workload, 120),
             0,
             "{} allocated during steady-state frames",
+            workload.name()
+        );
+    }
+}
+
+/// The device configuration: no RGBA framebuffer, every row converted to
+/// RGB565 into one fixed line buffer as it renders.
+#[test]
+fn scanline_frames_without_a_framebuffer_do_not_allocate() {
+    for workload in Workload::SYNTHETIC {
+        let mut core = workload.boot(60).expect("workload boots");
+        core.execute(Command::SetRgbaFramebuffer(false));
+        let mut line_buffer = [0u16; 320];
+        let mut rows = 0u32;
+        let mut sink = |line: &Scanline<'_>| {
+            line.write_rgb565(&mut line_buffer);
+            rows += 1;
+        };
+        COUNT.with(|c| c.set(Some(0)));
+        for _ in 0..120 {
+            core.step_frame_to(&mut sink);
+        }
+        let allocated = COUNT.with(|c| c.replace(None)).unwrap_or(0);
+        assert_eq!(
+            allocated,
+            0,
+            "{} allocated during scanline frames",
+            workload.name()
+        );
+        assert_eq!(
+            rows,
+            120 * core.framebuffer_dimensions().1,
+            "{}",
             workload.name()
         );
     }

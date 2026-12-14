@@ -31,7 +31,7 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 
 ## Not Yet Implemented
 
-- Mappers beyond standard ≤4MB
+- Mappers beyond the standard ≤4MB layout and the SSF2 (Sega) bank mapper
 
 The Z80 CPU (audio driver), YM2612 FM synth, and SN76489 PSG are all implemented;
 audio is generated, not silent.
@@ -71,7 +71,9 @@ audio is generated, not silent.
   save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
   mode 2 pattern/sprite geometry; pattern rows 4-byte aligned inside VRAM), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
   end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
-  value and flags as integer arithmetic; condition codes after CMP mean their comparison) and
+  value and flags as integer arithmetic; condition codes after CMP mean their comparison),
+  `verus/vdp_color.rs` (pixel word round-trip and table index, colour levels, RGB565 = top bits
+  of RGBA, shadow/highlight operator as a saturating step) and
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
   their specs, so a load reaches `restore` only with correctly sized buffers; supported version
   range and migration-chain start).
@@ -108,11 +110,16 @@ audio is generated, not silent.
   in cell-row runs; the old per-pixel renderer is the proptest reference in `vdp.rs` tests. Release
   builds use fat LTO. See `docs/adr/0015-profiling-and-zero-allocation-frames.md` and
   `docs/perf/2026-12-profile.md`.
+- Video output: the renderer composites 16-bit pixel words (`vdp_color::Pixel`: 3-bit RGB levels +
+  shadow/highlight intensity; CRAM converted per span) and converts each finished row once.
+  `GenesisCore::step_frame_to(&mut sink)` hands rows to a `ScanlineSink` (`Scanline::write_rgb565`
+  / `write_rgba`); `Command::SetRgbaFramebuffer(false)` drops the 600 KB RGBA framebuffer (device
+  path). RGBA output is byte-identical to before. See `docs/adr/0016-pixel-words-and-scanline-output.md`.
 - Lints: clippy `pedantic` + `nursery` for every crate via `[workspace.lints]` in the root
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma` and `save_state` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color` and `save_state` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the

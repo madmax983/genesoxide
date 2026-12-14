@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{FRAME_RGBA_BYTES_MAX, FRAME_WIDTH};
 use crate::scheduler::Region;
 use crate::timing::MASTER_TICKS_PER_LINE_H40;
+use crate::vdp_color::{self, NoScanlines, Pixel, Scanline, ScanlineSink};
 pub use crate::vdp_command::AccessType;
 use crate::vdp_command::{self, CommandLatch, ControlWrite, DmaKind};
 use crate::vdp_dma;
@@ -290,8 +291,8 @@ fn composite_cell_run(
     col: u16,
     x: u16,
     run: u16,
-    palette: &[[u8; 4]; CRAM_ENTRIES],
-    pixel_color: &mut [[u8; 4]; 320],
+    palette: &[Pixel; CRAM_ENTRIES],
+    pixel_color: &mut [Pixel; 320],
     pixel_priority: &mut [u8; 320],
 ) {
     let pri_level = if row.priority { 2 } else { 1 };
@@ -328,12 +329,13 @@ pub struct Vdp {
     /// Console region (NTSC/PAL). Governs the V-counter wrap and whether V30
     /// (240-line) mode is available.
     region: Region,
-    /// RGBA framebuffer. Physically sized to the maximum (H40 width × V30 height,
-    /// 320×240) so neither an H32↔H40 width change nor a V28↔V30 height change
-    /// ever reallocates. Only the active `frame_width × active_height()` prefix
-    /// (packed at the latched width stride) is rendered and returned by
-    /// [`Vdp::framebuffer`].
-    framebuffer: Box<[u8; FRAME_RGBA_BYTES_MAX]>,
+    /// RGBA framebuffer, or empty when RGBA output is off
+    /// ([`Vdp::set_rgba_output`]). When on it is physically sized to the
+    /// maximum (H40 width × doubled V30 height) so neither an H32↔H40 width
+    /// change nor a V28↔V30 or interlace change ever reallocates. Only the
+    /// active `frame_width × framebuffer_height()` prefix (packed at the latched
+    /// width stride) is rendered and returned by [`Vdp::framebuffer`].
+    framebuffer: Vec<u8>,
     /// Active display width (in pixels) latched for the current frame.
     ///
     /// Horizontal mode can change mid-frame if a game writes reg 0x0C between
@@ -464,7 +466,7 @@ pub struct Vdp {
 impl Vdp {
     /// Creates a new VDP in its power-on state.
     #[must_use]
-    #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of VRAM and framebuffer
+    #[allow(clippy::large_stack_arrays)] // one-time power-on allocation of VRAM
     #[allow(clippy::large_stack_frames)]
     pub fn new() -> Self {
         Self {
@@ -477,7 +479,7 @@ impl Vdp {
             scanline: 0,
             dot: 0,
             region: Region::Ntsc,
-            framebuffer: Box::new([0; FRAME_RGBA_BYTES_MAX]),
+            framebuffer: vec![0; FRAME_RGBA_BYTES_MAX],
             frame_width: FRAME_WIDTH as u16,
             frame_height: ACTIVE_HEIGHT_V28 as u16,
             frame_interlace_double: false,
@@ -537,9 +539,36 @@ impl Vdp {
     /// latched active width (not the physical 320-wide allocation), and the
     /// backing buffer is always allocated at the 320×240 maximum, so only the
     /// active prefix is exposed.
+    ///
+    /// Empty while RGBA output is off ([`Vdp::set_rgba_output`]).
     #[must_use]
     pub fn framebuffer(&self) -> &[u8] {
-        &self.framebuffer[..self.framebuffer_len()]
+        if self.framebuffer.is_empty() {
+            &[]
+        } else {
+            &self.framebuffer[..self.framebuffer_len()]
+        }
+    }
+
+    /// Turns the RGBA framebuffer on or off. Off frees its 600 KB and skips
+    /// the RGBA conversion; rendered lines still reach a [`ScanlineSink`]
+    /// (see [`Vdp::render_scanline_to`]). Turning it back on allocates a
+    /// cleared buffer, which fills in as the next frame renders. On by default.
+    pub fn set_rgba_output(&mut self, on: bool) {
+        if on == self.rgba_output() {
+            return;
+        }
+        self.framebuffer = if on {
+            vec![0; FRAME_RGBA_BYTES_MAX]
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Whether the RGBA framebuffer is kept ([`Vdp::set_rgba_output`]).
+    #[must_use]
+    pub const fn rgba_output(&self) -> bool {
+        !self.framebuffer.is_empty()
     }
 
     /// Returns the width (in pixels) of the framebuffer returned by
@@ -1032,7 +1061,10 @@ impl Vdp {
         (u16::from(v) << 8) | u16::from(h)
     }
 
-    /// Converts a 9-bit Genesis color (0BBB0GGG0RRR) to RGBA.
+    /// Converts a 9-bit Genesis color (0BBB0GGG0RRR) to RGBA. The renderer's
+    /// conversion before pixel words, kept as the tests' independent oracle
+    /// for [`vdp_color`].
+    #[cfg(test)]
     #[must_use]
     const fn color_to_rgba(color: u16) -> [u8; 4] {
         let r = ((color & 0x00E) >> 1) as u8;
@@ -1048,7 +1080,8 @@ impl Vdp {
     /// in the 8-bit Normal value, the transform is applied directly to the
     /// stored RGBA rather than re-derived from CRAM. Only RGB is modified; the
     /// alpha channel is preserved. `intensity`: 0 = Shadow, 1 = Normal,
-    /// 2 = Highlight.
+    /// 2 = Highlight. Test oracle, like [`Self::color_to_rgba`].
+    #[cfg(test)]
     #[must_use]
     const fn apply_intensity(rgba: [u8; 4], intensity: u8) -> [u8; 4] {
         match intensity {
@@ -1063,15 +1096,20 @@ impl Vdp {
         }
     }
 
-    /// Returns the background color (palette 0, color 0).
+    /// Returns the background (backdrop) color as RGBA: the CRAM entry that
+    /// register 7 selects.
     #[must_use]
-    pub const fn background_color(&self) -> [u8; 4] {
-        let bg_index = (self.registers[7] & 0x3F) as usize;
-        if bg_index < CRAM_ENTRIES {
-            Self::color_to_rgba(self.cram[bg_index])
-        } else {
-            [0, 0, 0, 0xFF]
-        }
+    pub fn background_color(&self) -> [u8; 4] {
+        vdp_color::rgba(self.background_pixel())
+    }
+
+    /// The backdrop as a pixel word: the CRAM entry register 7 bits 5-0 name.
+    #[must_use]
+    const fn background_pixel(&self) -> Pixel {
+        vdp_color::pixel(
+            self.cram[(self.registers[7] & 0x3F) as usize],
+            vdp_color::NORMAL,
+        )
     }
 
     // ---- DMA ----
@@ -1719,23 +1757,13 @@ impl Vdp {
         core::array::from_fn(|col| ((row >> (28 - 4 * col)) & 0x0F) as u8)
     }
 
-    /// Resolve a CRAM color from palette + index (test reference for the
-    /// renderer's [`Self::cram_rgba`] table).
+    /// Resolve a CRAM color from palette + index as RGBA (test reference for
+    /// the renderer's pixel words).
     #[cfg(test)]
     #[must_use]
     fn resolve_color(&self, palette: u8, color_index: u8) -> [u8; 4] {
         let cram_index = (usize::from(palette) * 16 + usize::from(color_index)) & 0x3F;
         Self::color_to_rgba(self.cram[cram_index])
-    }
-
-    /// All 64 CRAM entries as RGBA, for one span's worth of plane pixels.
-    ///
-    /// The span renderer resolves colours through this table instead of
-    /// converting a CRAM word per pixel. Built per span because a mid-line
-    /// CRAM write starts a new span.
-    #[must_use]
-    fn cram_rgba(&self) -> [[u8; 4]; CRAM_ENTRIES] {
-        core::array::from_fn(|i| Self::color_to_rgba(self.cram[i]))
     }
 
     /// Decodes the pattern row of the nametable cell at `nt_addr` that
@@ -1783,7 +1811,17 @@ impl Vdp {
     /// 3. Render Scroll A / Window plane (window replaces Scroll A in active region)
     /// 4. Render sprites
     /// 5. Handle priority: high-priority tiles/sprites draw over low-priority
+    ///
+    /// The line goes to the RGBA framebuffer (when on) only; see
+    /// [`Self::render_scanline_to`] to also receive it as a [`Scanline`].
     pub fn render_scanline(&mut self, line: u16) {
+        self.render_scanline_to(line, &mut NoScanlines);
+    }
+
+    /// Renders one scanline like [`Self::render_scanline`] and hands each
+    /// output row to `sink` (two rows in interlace mode 2, `y` = `2 * line`
+    /// and `2 * line + 1`).
+    pub fn render_scanline_to<S: ScanlineSink>(&mut self, line: u16, sink: &mut S) {
         // Latch the per-frame framebuffer shape once at the start of the frame so
         // the whole frame uses one consistent stride/height even if reg 0x0C is
         // written mid-frame; a mode change only takes effect at the next frame
@@ -1799,10 +1837,10 @@ impl Vdp {
         // (field = out_y & 1), each computed independently from its own doubled
         // vertical coordinate `out_y`. Otherwise a single row out_y == line.
         if self.frame_interlace_double {
-            self.render_row(line, line << 1, true);
-            self.render_row(line, (line << 1) | 1, true);
+            self.render_row(line, line << 1, true, sink);
+            self.render_row(line, (line << 1) | 1, true, sink);
         } else {
-            self.render_row(line, line, false);
+            self.render_row(line, line, false, sink);
         }
     }
 
@@ -1817,37 +1855,33 @@ impl Vdp {
     /// the window active-region test (per source field line) are unchanged. With
     /// `im2 == false` and `out_y == line` this reproduces the non-interlaced
     /// output byte-for-byte.
-    fn render_row(&mut self, line: u16, out_y: u16, im2: bool) {
+    fn render_row<S: ScanlineSink>(&mut self, line: u16, out_y: u16, im2: bool, sink: &mut S) {
         let width = self.frame_width;
         let stride = width as usize;
         let active_height = self.frame_height as usize;
-        if line as usize >= active_height || !self.display_enabled() {
-            // During V-blank or if display disabled, fill with background.
-            let bg = self.background_color();
-            let y = out_y as usize;
-            if (line as usize) < active_height {
-                for x in 0..stride {
-                    let offset = (y * stride + x) * 4;
-                    self.framebuffer[offset..offset + 4].copy_from_slice(&bg);
-                }
-            }
+        if line as usize >= active_height {
+            return;
+        }
+        if !self.display_enabled() {
+            // Display disabled: the whole line is the backdrop.
+            let row = [self.background_pixel(); 320];
+            self.emit_row(out_y, &row[..stride], sink);
             return;
         }
 
-        // Physical framebuffer row: the source line normally, the doubled weave
-        // coordinate (2*line or 2*line+1) in interlace mode 2. The plane vertical
-        // geometry is threaded into `render_planes_span` (via `out_y`/`im2`) so
-        // the fast and span paths both weave correctly.
-        let y = out_y as usize;
+        // `out_y` is the physical output row: the source line normally, the
+        // doubled weave coordinate (2*line or 2*line+1) in interlace mode 2. The
+        // plane vertical geometry is threaded into `render_planes_span` (via
+        // `out_y`/`im2`) so the fast and span paths both weave correctly.
 
         // Per-pixel compositing buffers
         // We use a simple layered approach with a priority scheme.
-        // pixel_color[x] = final RGBA
+        // pixel_color[x] = final pixel word (see `vdp_color`)
         // pixel_priority[x] = priority level of the winning pixel
         //   0 = background only
         //   1 = low-priority plane/sprite pixel
         //   2 = high-priority plane/sprite pixel
-        let mut pixel_color = [[0u8; 4]; 320];
+        let mut pixel_color: [Pixel; 320] = [0; 320];
         let mut pixel_priority = [0u8; 320];
         // Per-pixel operator-sprite modifier: 0 = none, 1 = shadow op, 2 = highlight op.
         // Only populated by render_sprites_on_line when `sh` is true.
@@ -1964,7 +1998,7 @@ impl Vdp {
         // (a documented approximation — mid-line CRAM changes are reflected in
         // plane pixels per span but not retroactively in sprites).
         let sh = self.registers[0x0C] & 0x08 != 0;
-        let bg_color = self.background_color();
+        let bg_color = self.background_pixel();
 
         // Step 4: Sprites
         self.render_sprites_on_line(
@@ -1984,33 +2018,33 @@ impl Vdp {
             }
         }
 
-        // Write final pixel data to framebuffer
-        let (row, _) = self.framebuffer[y * stride * 4..(y + 1) * stride * 4].as_chunks_mut::<4>();
+        // Fold the shadow/highlight intensity into the pixel words: the base
+        // intensity comes from the winning pixel's priority (high = normal,
+        // otherwise shadow), then any operator sprite steps it once.
         if sh {
-            // Shadow/highlight: derive per-pixel base intensity from the winning
-            // pixel's priority, fold in any operator-sprite modifier, then apply.
-            for (x, (color, out_px)) in pixel_color.iter().zip(row.iter_mut()).enumerate() {
-                // Base: high-priority winners are Normal, everything else Shadow.
-                let base: u8 = u8::from(pixel_priority[x] == 2);
-                let intensity = match (base, sh_op[x]) {
-                    (_, 0) => base, // no operator
-                    (0, 2) => 1,    // Shadow  + Highlight op -> Normal
-                    (1, 2) => 2,    // Normal  + Highlight op -> Highlight
-                    (2, 2) => 2,    // Highlight + Highlight op -> Highlight
-                    (2, 1) => 1,    // Highlight + Shadow op -> Normal
-                    (1, 1) => 0,    // Normal  + Shadow op -> Shadow
-                    (0, 1) => 0,    // Shadow  + Shadow op -> Shadow
-                    _ => base,
-                };
-                *out_px = Self::apply_intensity(*color, intensity);
-            }
-        } else {
-            for (color, out_px) in pixel_color.iter().zip(row.iter_mut()) {
-                *out_px = *color;
+            for ((color, &priority), &op) in pixel_color.iter_mut().zip(&pixel_priority).zip(&sh_op)
+            {
+                let base = vdp_color::base_intensity(priority == 2);
+                *color = vdp_color::with_intensity(*color, vdp_color::apply_operator(base, op));
             }
         }
+        self.emit_row(out_y, &pixel_color[..stride], sink);
 
         self.in_hblank = false;
+    }
+
+    /// Writes a finished output row of pixel words to the RGBA framebuffer
+    /// (when on) at row `y` and hands it to `sink`.
+    fn emit_row<S: ScanlineSink>(&mut self, y: u16, row: &[Pixel], sink: &mut S) {
+        if !self.framebuffer.is_empty() {
+            let stride = row.len();
+            let start = usize::from(y) * stride * 4;
+            let (out, _) = self.framebuffer[start..start + stride * 4].as_chunks_mut::<4>();
+            for (out_px, &p) in out.iter_mut().zip(row) {
+                *out_px = vdp_color::rgba(p);
+            }
+        }
+        sink.scanline(&Scanline::new(y, row));
     }
 
     /// Composites the backdrop + Scroll B + Scroll A/Window planes into the
@@ -2040,7 +2074,7 @@ impl Vdp {
         x1: u16,
         hscroll: (i16, i16),
         im2: bool,
-        pixel_color: &mut [[u8; 4]; 320],
+        pixel_color: &mut [Pixel; 320],
         pixel_priority: &mut [u8; 320],
     ) {
         let width = self.frame_width;
@@ -2054,7 +2088,7 @@ impl Vdp {
         let (hscroll_a, hscroll_b) = hscroll;
         let nt_a = self.scroll_a_nametable_addr();
         let nt_b = self.scroll_b_nametable_addr();
-        let bg_color = self.background_color();
+        let bg_color = self.background_pixel();
         // Plane vertical modulus: 8px cells normally, 16px cells in interlace
         // mode 2 (LSM=0b11), so the plane wraps over v_cells*16 doubled rows.
         let v_mod = if im2 { v_cells * 16 } else { v_cells * 8 };
@@ -2062,7 +2096,9 @@ impl Vdp {
         // Step 1: Background fill
         pixel_color[usize::from(x0)..usize::from(x1)].fill(bg_color);
 
-        let palette = self.cram_rgba();
+        // CRAM as pixel words, per span because a mid-line CRAM write starts
+        // a new span.
+        let palette = &vdp_color::palette(&self.cram);
         // Cell is 8px tall normally, 16px in interlace mode 2 (LSM=0b11).
         let cell_h = if im2 { 16 } else { 8 };
         let cell_shift = if im2 { 4 } else { 3 };
@@ -2104,7 +2140,7 @@ impl Vdp {
         let mut x = x0;
         while x < x1 {
             let (row, col, run) = plane_run(&mut cache, nt_b, 1, hscroll_b, x);
-            composite_cell_run(&row, col, x, run, &palette, pixel_color, pixel_priority);
+            composite_cell_run(&row, col, x, run, palette, pixel_color, pixel_priority);
             x += run;
         }
 
@@ -2143,7 +2179,7 @@ impl Vdp {
                 }
                 (row, col, run)
             };
-            composite_cell_run(&row, col, x, run, &palette, pixel_color, pixel_priority);
+            composite_cell_run(&row, col, x, run, palette, pixel_color, pixel_priority);
             x += run;
         }
     }
@@ -2161,7 +2197,7 @@ impl Vdp {
         &mut self,
         out_y: u16,
         width: u16,
-        pixel_color: &mut [[u8; 4]; 320],
+        pixel_color: &mut [Pixel; 320],
         pixel_priority: &mut [u8; 320],
         sh: bool,
         sh_op: &mut [u8; 320],
@@ -2187,7 +2223,7 @@ impl Vdp {
         // by later sprites at the same priority level.
         let mut pixel_has_sprite = [false; 320];
         // Sprites take end-of-line CRAM (see `render_row`).
-        let palette_rgba = self.cram_rgba();
+        let cram = vdp_color::palette(&self.cram);
         // X=0 sprite masking bookkeeping (see the mask handling below).
         let mut first_sprite_on_line = true;
         // Whether THIS line overflowed (count or dot budget). Recorded into
@@ -2304,7 +2340,7 @@ impl Vdp {
 
                 let tile_row = actual_row / cell;
                 let pixel_row = actual_row % cell;
-                let palette_rgba = &palette_rgba[usize::from(palette) * 16..][..16];
+                let palette_colors = &cram[usize::from(palette) * 16..][..16];
 
                 for hcell in 0..h_size {
                     let actual_hcell = if hflip { h_size - 1 - hcell } else { hcell };
@@ -2336,7 +2372,11 @@ impl Vdp {
                         // nearer operator was already recorded.
                         if sh && palette == 3 && (color_index == 14 || color_index == 15) {
                             if !pixel_has_sprite[xi] && sh_op[xi] == 0 {
-                                sh_op[xi] = if color_index == 15 { 1 } else { 2 };
+                                sh_op[xi] = if color_index == 15 {
+                                    vdp_color::OP_SHADOW
+                                } else {
+                                    vdp_color::OP_HIGHLIGHT
+                                };
                             }
                             continue;
                         }
@@ -2360,7 +2400,7 @@ impl Vdp {
                             pri_level >= pixel_priority[xi]
                         };
                         if can_draw {
-                            pixel_color[xi] = palette_rgba[usize::from(color_index)];
+                            pixel_color[xi] = palette_colors[usize::from(color_index)];
                             pixel_priority[xi] = pri_level;
                             pixel_has_sprite[xi] = true;
                         }
@@ -2425,7 +2465,11 @@ impl Vdp {
     /// (it is re-derived when subsequent scanlines are rendered).
     pub fn restore(&mut self, snap: &VdpSnapshot) {
         self.vram.copy_from_slice(&snap.vram);
-        self.cram.copy_from_slice(&snap.cram);
+        // CRAM holds only `0BBB0GGG0RRR` bits (every write masks them); mask a
+        // loaded snapshot too, since the renderer uses CRAM words as pixels.
+        for (dst, &src) in self.cram.iter_mut().zip(&snap.cram) {
+            *dst = src & vdp_color::CRAM_MASK;
+        }
         self.vsram.copy_from_slice(&snap.vsram);
         self.registers.copy_from_slice(&snap.registers);
         // The access type is derived from the code register, so the saved
@@ -3542,6 +3586,74 @@ mod tests {
             &normal,
             "S/H disabled: low-priority plane must render at full normal color"
         );
+    }
+
+    /// Rows `render_scanline_to` hands out: `(y, pixel words)`.
+    fn collect_rows(vdp: &mut Vdp, line: u16) -> Vec<(u16, Vec<Pixel>)> {
+        let mut rows = Vec::new();
+        vdp.render_scanline_to(line, &mut |row: &Scanline<'_>| {
+            rows.push((row.y(), row.pixels().to_vec()));
+        });
+        rows
+    }
+
+    #[test]
+    fn scanline_pixel_words_carry_shadow_highlight_intensity() {
+        let mut vdp = setup_vdp_for_rendering();
+        enable_shadow_highlight(&mut vdp);
+        vdp.cram[1] = SH_GRAY;
+        write_tile_pattern(&mut vdp, 1, &[[1u8; 8]; 8]);
+        let nt_a = vdp.scroll_a_nametable_addr();
+        vram_write_word(&mut vdp, nt_a, 0x0001); // low priority: shadowed
+        vram_write_word(&mut vdp, nt_a + 2, 0x8001); // high priority: normal
+        let rows = collect_rows(&mut vdp, 0);
+        assert_eq!(rows.len(), 1);
+        let (y, px) = &rows[0];
+        assert_eq!((*y, px.len()), (0, 320));
+        assert_eq!(px[0], vdp_color::pixel(SH_GRAY, vdp_color::SHADOW));
+        assert_eq!(px[8], vdp_color::pixel(SH_GRAY, vdp_color::NORMAL));
+        // The framebuffer row is the same pixels converted.
+        let shadow = Vdp::apply_intensity(Vdp::color_to_rgba(SH_GRAY), 0);
+        assert_eq!(&vdp.framebuffer[0..4], &shadow);
+        assert_eq!(vdp_color::rgba(px[0]), shadow);
+    }
+
+    #[test]
+    fn interlace_mode_2_hands_out_both_woven_rows() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.registers[0x0C] = 0x87; // H40, LSM = 0b11 (interlace mode 2)
+        vdp.end_frame(); // latch the interlace mode
+        vdp.render_scanline(0);
+        let rows = collect_rows(&mut vdp, 5);
+        let ys: Vec<u16> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(ys, [10, 11]);
+    }
+
+    #[test]
+    fn rgba_output_off_frees_the_framebuffer_but_still_renders_rows() {
+        let mut vdp = setup_vdp_for_rendering();
+        vdp.cram[0] = 0x000E;
+        vdp.set_rgba_output(false);
+        assert!(!vdp.rgba_output());
+        assert_eq!(vdp.framebuffer(), [0u8; 0]);
+        let rows = collect_rows(&mut vdp, 0);
+        assert_eq!(
+            rows[0].1,
+            vec![vdp_color::pixel(0x000E, vdp_color::NORMAL); 320]
+        );
+        vdp.set_rgba_output(true);
+        assert_eq!(vdp.framebuffer().len(), 320 * 224 * 4);
+        vdp.render_scanline(0);
+        assert_eq!(&vdp.framebuffer()[..4], &Vdp::color_to_rgba(0x000E));
+    }
+
+    #[test]
+    fn restore_masks_cram_to_its_stored_bits() {
+        let mut vdp = Vdp::new();
+        let mut snap = vdp.snapshot();
+        snap.cram[3] = 0xFFFF;
+        vdp.restore(&snap);
+        assert_eq!(vdp.cram[3], 0x0EEE);
     }
 
     #[test]
@@ -4747,7 +4859,10 @@ mod tests {
     fn random_plane_vdp(vram: &[u8], cram: &[u16], vsram: &[u16], regs: [u8; 9]) -> Vdp {
         let mut vdp = Vdp::new();
         vdp.vram.copy_from_slice(vram);
-        vdp.cram.copy_from_slice(cram);
+        // CRAM holds only the bits a write keeps (`0BBB0GGG0RRR`).
+        for (dst, &c) in vdp.cram.iter_mut().zip(cram) {
+            *dst = c & vdp_color::CRAM_MASK;
+        }
         vdp.vsram.copy_from_slice(vsram);
         vdp.registers[0x01] = 0x44;
         vdp.registers[0x02] = regs[0];
@@ -4783,11 +4898,14 @@ mod tests {
             let out_y = if im2 { line * 2 + u16::from(regs[5] >> 1 & 1) } else { line };
             let (x0, x1) = (span.0.min(span.1), span.0.max(span.1));
             let seed_priority: [u8; 320] = core::array::from_fn(|i| vram[i] % 3);
-            let (mut fast_c, mut fast_p) = ([[7u8; 4]; 320], seed_priority);
-            let (mut ref_c, mut ref_p) = ([[7u8; 4]; 320], seed_priority);
+            // Pixels outside the span keep the seed; the fast renderer's pixel
+            // words must convert to exactly the reference's RGBA.
+            let seed: Pixel = 0x0222;
+            let (mut fast_c, mut fast_p) = ([seed; 320], seed_priority);
+            let (mut ref_c, mut ref_p) = ([vdp_color::rgba(seed); 320], seed_priority);
             vdp.render_planes_span(line, out_y, x0, x1, hscroll, im2, &mut fast_c, &mut fast_p);
             reference_planes_span(&vdp, line, out_y, x0, x1, hscroll, im2, &mut ref_c, &mut ref_p);
-            proptest::prop_assert_eq!(fast_c, ref_c);
+            proptest::prop_assert_eq!(fast_c.map(vdp_color::rgba), ref_c);
             proptest::prop_assert_eq!(fast_p, ref_p);
         }
 
