@@ -102,6 +102,26 @@ Top functions by self cost: `render_planes_span` 2.68M, YM2612 channel output
 (sprites + write-out) 1.12M, `plane_cell_row` 1.02M, `step_cpu_at` 0.83M.
 Full lists: `target/profile/summary.md` after a run.
 
+## Packed pattern rows and transparent runs
+
+The plane path now keeps each tile row as the packed `u32` VRAM holds
+(`vdp_pattern.rs`, proved in `verus/vdp_pattern.rs`) instead of unpacking it
+into eight bytes, and the compositor walks a run by shifting that word. A run
+whose pixels are all transparent is then one test (`run_bits(..) == 0`) and
+is skipped; a sprite cell row that is all transparent is skipped whole the
+same way. Output is unchanged (the per-pixel reference proptest now also
+runs on sparse VRAM full of transparent rows; goldens unchanged).
+
+| Measure | Before | After | Change |
+|---------|-------:|------:|-------:|
+| `scene` instructions / frame | 15,368,712 | 14,299,852 | -7% |
+| `vdp/render_frame` (dense scene) | 618 µs | 479 µs | -22% |
+| `vdp/render_frame_sparse` (3 in 4 plane A cells tile 0) | 593 µs | 414 µs | -30% |
+
+(Criterion medians, same container, back to back.) The scene's planes use
+tile 0 for only 1 cell in 16, so most of its gain is the packed row; a game's
+mostly empty foreground plane gets the skip as well.
+
 ## What this means for the ESP32-S3
 
 Two ways to scale the scene to one 240 MHz LX7 core disagree:
@@ -128,8 +148,10 @@ follow-up 1) settles it. Either way the order of the remaining work is clear.
    covered on a line. *Partly done (ADR 0016)*: lines are composited as
    16-bit pixel words and converted once, to RGBA or to RGB565 through a
    scanline sink, and the framebuffer is optional. On x86 that left `scene`
-   at 15.37M instructions per frame (rendering about 1% cheaper); skipping
-   covered or transparent planes is still open.
+   at 15.37M instructions per frame (rendering about 1% cheaper). *Transparent
+   runs done (see "Packed pattern rows" below)*; skipping covered planes is
+   not planned: a plane is only covered by an opaque high-priority plane or
+   sprite drawn after it, which real games rarely have.
 2. **Audio to the second core (30% with the mix chain)**: the renderer
    already replays the timed write traces, which are now one frame long and
    allocation-free, so they can be handed to core 1 per frame. The audio
