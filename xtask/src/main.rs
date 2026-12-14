@@ -38,7 +38,7 @@ enum Task {
     Build,
     /// Clippy with `-D warnings` (lint set from `[workspace.lints]`).
     Clippy,
-    /// The core, config, test-harness and xtask test suites.
+    /// The core, config, test-harness, firmware and xtask test suites.
     Test,
     /// The honest skip report: which suites ran and which were gated.
     TestSummary,
@@ -87,7 +87,8 @@ enum Task {
     NoStd,
     /// Install the pinned espup and esp toolchain (Xtensa Rust) for the ESP32-S3.
     XtensaInstall,
-    /// Build genesoxide-core for the ESP32-S3 (needs `xtensa-install` first).
+    /// Build genesoxide-core and the frame-time firmware for the ESP32-S3, and
+    /// lint the firmware (needs `xtensa-install` first).
     Xtensa,
     /// Profile the core under callgrind and dhat; writes target/profile/.
     Profile {
@@ -163,7 +164,7 @@ fn run(task: Task, root: &Path) -> Result<()> {
         Task::DecodeMirror { check } => decode_mirror::run(root, check),
         Task::NoStd => plan::run_all(&no_std::thumb(), root),
         Task::XtensaInstall => plan::run_all(&no_std::install(), root),
-        Task::Xtensa => plan::run_all(&no_std::xtensa(), root),
+        Task::Xtensa => no_std::run_xtensa(root),
     }
 }
 

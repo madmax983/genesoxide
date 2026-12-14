@@ -1,0 +1,33 @@
+[package]
+name = "genesoxide-esp32s3"
+version = "0.1.0"
+edition = "2024"
+description = "ESP32-S3 bring-up firmware: runs a homebrew scene ROM and reports frame time over serial"
+publish = false
+
+# The library (frame statistics, the measurement loop, the embedded ROM) is
+# `no_std` and builds and tests on the host. The binary is the firmware on
+# `xtensa-esp32s3-none-elf` (`cargo xtask firmware`) and a host twin of the same
+# loop elsewhere (`cargo run -p genesoxide-esp32s3 --release`).
+# See docs/adr/0018-esp32s3-frame-time-firmware.md.
+
+[dependencies]
+genesoxide-core = { path = "../genesoxide-core", default-features = false }
+
+[target.'cfg(target_arch = "xtensa")'.dependencies]
+esp-hal = { version = "=1.3.0", features = ["esp32s3", "unstable"] }
+esp-alloc = { version = "=0.12.0", features = ["esp32s3"] }
+esp-println = { version = "=0.19.0", features = ["esp32s3"] }
+esp-backtrace = { version = "=0.21.0", features = ["esp32s3", "println", "panic-handler"] }
+esp-bootloader-esp-idf = { version = "=0.7.0", features = ["esp32s3"] }
+
+[build-dependencies]
+# Builds the scene ROM (original code, `RomBuilder`) into OUT_DIR at build time,
+# so no ROM image is committed.
+genesoxide-test-harness = { path = "../genesoxide-test-harness" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

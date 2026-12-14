@@ -48,7 +48,7 @@ jobs:
       - name: Clippy
         run: cargo xtask clippy
 
-      # Core, config, test-harness and xtask suites. The harness runs, by
+      # Core, config, test-harness, firmware and xtask suites. The harness runs, by
       # default: the committed F1 SGDK boot proof, the video goldens and the
       # VENDORED SingleStepTests subsets for the 68000 (m68k_suite) and the Z80
       # (z80_suite); those PANIC if a committed opcode file is missing. The
@@ -258,8 +258,9 @@ jobs:
   # genesoxide-core without std, on the way to the ESP32-S3 (see
   # docs/adr/0014-no-std-core-and-esp32-s3.md). Builds and lints the core for
   # thumbv7em-none-eabihf (stable, tier 2), runs its tests with the std
-  # feature off, then builds it for the ESP32-S3 itself with the esp-rs
-  # Xtensa toolchain pinned in xtask/src/no_std.rs.
+  # feature off, then builds it and the frame-time firmware
+  # (crates/genesoxide-esp32s3, ADR 0018) for the ESP32-S3 itself with the
+  # esp-rs Xtensa toolchain pinned in xtask/src/no_std.rs.
   no-std:
     runs-on: ubuntu-latest
     steps:
