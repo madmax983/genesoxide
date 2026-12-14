@@ -6,6 +6,9 @@
 //!   VDP restored from a scene snapshot (planes, 80 sprites, scrolling).
 //! * `vdp/render_frame_rgb565`: the same lines with the RGBA framebuffer off,
 //!   each row converted to RGB565 into one line buffer (the ESP32-S3 path).
+//! * `vdp/render_frame_sparse`: the scene with three plane A cells in four
+//!   set to the transparent tile 0, like a game's mostly empty foreground
+//!   plane (the case the renderer's transparent-run skip is for).
 //! * `ym2612/sample`: one YM2612 output sample with all six channels keyed.
 //!
 //! `cargo bench -p genesoxide-test-harness --bench hot_paths`.
@@ -43,6 +46,29 @@ fn vdp_render(c: &mut Criterion) {
                 vdp.render_scanline(line);
             }
             black_box(vdp.framebuffer().len())
+        });
+    });
+    let mut sparse = core.vdp_snapshot();
+    // Plane A is 64x32 cells at 0xC000: keep every fourth cell row.
+    for (cell, entry) in sparse.vram[0xC000..0xD000]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if (cell / 64) % 4 != 0 {
+            entry.fill(0);
+        }
+    }
+    let mut sparse_vdp = Vdp::new();
+    sparse_vdp.restore(&sparse);
+    c.bench_function("vdp/render_frame_sparse", |b| {
+        b.iter(|| {
+            for line in 0..224 {
+                sparse_vdp.begin_scanline(line);
+                sparse_vdp.render_scanline(line);
+            }
+            black_box(sparse_vdp.framebuffer().len())
         });
     });
     vdp.set_rgba_output(false);

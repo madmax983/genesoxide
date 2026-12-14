@@ -80,6 +80,8 @@ audio is generated, not silent.
   value and flags as integer arithmetic; condition codes after CMP mean their comparison),
   `verus/vdp_color.rs` (pixel word round-trip and table index, colour levels, RGB565 = top bits
   of RGBA, shadow/highlight operator as a saturating step),
+  `verus/vdp_pattern.rs` (packed pattern rows: pixel extraction, horizontal flip mirrors and
+  is an involution, a run's bits are zero exactly when the run is transparent),
   `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
   allocation behaves exactly like an eager buffer),
   `verus/frame_stats.rs` (firmware frame-time statistics: counters describe the recorded times,
@@ -117,7 +119,9 @@ audio is generated, not silent.
   instruction counts (deterministic), not wall time. A warmed-up `StepFrame` must not allocate
   (`tests/frame_allocations.rs`): no per-line `to_vec`/`clone` of chips or traces. The timed
   YM/PSG write traces hold one frame unless `set_audio_trace_capture(true)`. Plane rendering works
-  in cell-row runs; the old per-pixel renderer is the proptest reference in `vdp.rs` tests. Release
+  in cell-row runs on packed `u32` pattern rows (`vdp_pattern.rs`) and skips all-transparent runs
+  and sprite cells; the old per-pixel renderer is the proptest reference in `vdp.rs` tests (dense
+  and sparse VRAM). Release
   builds use fat LTO. See `docs/adr/0015-profiling-and-zero-allocation-frames.md` and
   `docs/perf/2026-12-profile.md`.
 - Video output: the renderer composites 16-bit pixel words (`vdp_color::Pixel`: 3-bit RGB levels +
@@ -135,7 +139,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `cart_sram`, `save_state` and the firmware's `stats` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cart_sram`, `save_state` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the
