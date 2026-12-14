@@ -17,6 +17,12 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 - **genesoxide-config**: TOML config, `GenesisConfig::load_or_default()`
 - **genesoxide-desktop**: CLI frontend. Winit + Pixels + cpal + ringbuf + Gilrs.
 - **genesoxide-test-harness**: ROM-based integration tests, golden frame comparison.
+- **genesoxide-esp32s3**: ESP32-S3 bring-up firmware. Runs the `scene` workload ROM (built by
+  `build.rs`, never committed) through the device path and prints frame-time windows and an RGB565
+  row checksum over serial; esp-hal deps are gated to `target_arch = "xtensa"`, so on the host the
+  same loop runs (`cargo run -p genesoxide-esp32s3 --release`, checksums must match the device's).
+  Built and linted for the chip by `cargo xtask xtensa`. Stats proved in `verus/frame_stats.rs`.
+  See `docs/adr/0018-esp32s3-frame-time-firmware.md` (flashing steps there).
 - **xtask**: every CI job and maintenance script, as `cargo xtask <task>` (written with
   the `smop` scripting crate). `cargo xtask --help` lists them; `cargo xtask ci` runs the
   whole `ci` job locally. New CI logic goes here, never in workflow YAML or shell/Python
@@ -75,7 +81,9 @@ audio is generated, not silent.
   `verus/vdp_color.rs` (pixel word round-trip and table index, colour levels, RGB565 = top bits
   of RGBA, shadow/highlight operator as a saturating step),
   `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
-  allocation behaves exactly like an eager buffer) and
+  allocation behaves exactly like an eager buffer),
+  `verus/frame_stats.rs` (firmware frame-time statistics: counters describe the recorded times,
+  min ≤ mean ≤ max, real-time percentage ≥ 100 exactly at full speed) and
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
   their specs, so a load reaches `restore` only with correctly sized buffers; supported version
   range and migration-chain start).
@@ -127,7 +135,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `cart_sram` and `save_state` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `cart_sram`, `save_state` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the
@@ -151,7 +159,8 @@ cargo xtask m68k-corpus | z80-corpus
 cargo xtask coverage && cargo xtask coverage-gate
 cargo xtask decode-mirror [--check]
 cargo xtask no-std                  # core without std (needs thumbv7em-none-eabihf target)
-cargo xtask xtensa-install && cargo xtask xtensa   # core for the ESP32-S3
+cargo xtask xtensa-install && cargo xtask xtensa   # core + firmware for the ESP32-S3
+cargo run -p genesoxide-esp32s3 --release [windows] # host twin of the frame-time firmware
 cargo xtask profile [blank|midline|scene|ROM...] [--cache-sim]   # callgrind + dhat -> target/profile/
 cargo bench -p genesoxide-test-harness --bench hot_paths        # criterion: frames, VDP, YM2612
 ```

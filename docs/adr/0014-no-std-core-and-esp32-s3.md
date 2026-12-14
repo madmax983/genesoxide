@@ -129,7 +129,8 @@ flowchart LR
 
 1. A firmware crate (`genesoxide-esp32s3`, `esp-hal`, `no_std` binary) that
    links the core, embeds a homebrew test ROM, and reports frame time over
-   serial. Built in the `no-std` CI job.
+   serial. Built in the `no-std` CI job. Done in ADR 0018
+   (`crates/genesoxide-esp32s3`, `cargo xtask xtensa`).
 2. ROM as borrowed data: `Command::LoadRom` takes a `Vec<u8>`; add a
    `&'static [u8]` source so a flash-mapped ROM is never copied. Done in ADR 0017
    (`Command::LoadStaticRom`).

@@ -35,6 +35,7 @@ pub fn test() -> Vec<Cmd> {
         "genesoxide-core",
         "genesoxide-config",
         "genesoxide-test-harness",
+        "genesoxide-esp32s3",
         "xtask",
     ]
     .into_iter()
@@ -80,6 +81,7 @@ mod tests {
                 "cargo test -p genesoxide-core",
                 "cargo test -p genesoxide-config",
                 "cargo test -p genesoxide-test-harness",
+                "cargo test -p genesoxide-esp32s3",
                 "cargo test -p xtask",
                 "cargo test -p genesoxide-test-harness --test coverage_summary -- --nocapture",
             ]

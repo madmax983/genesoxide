@@ -1,7 +1,11 @@
 //! The `no-std` job: genesoxide-core builds without `std`, for the targets
 //! the ESP32-S3 port needs. See docs/adr/0014-no-std-core-and-esp32-s3.md.
 
-use crate::plan::Cmd;
+use std::path::Path;
+
+use smop::prelude::*;
+
+use crate::plan::{self, Cmd};
 
 /// A stable, tier-2 bare-metal target with an FPU, like the ESP32-S3's
 /// LX7. rustup ships its `core` and `alloc`, so stable Rust checks it.
@@ -54,22 +58,77 @@ pub fn install() -> Vec<Cmd> {
     ]
 }
 
-/// The core built for the ESP32-S3 with the esp toolchain (release, as the
-/// firmware will be).
-pub fn xtensa() -> Vec<Cmd> {
-    vec![Cmd::new("rustup").args([
-        "run",
-        ESP_TOOLCHAIN,
-        "cargo",
-        "build",
-        "-p",
-        "genesoxide-core",
-        "--no-default-features",
-        "--release",
-        "--target",
-        XTENSA_TARGET,
-        "-Zbuild-std=core,alloc",
-    ])]
+/// The frame-time firmware (`crates/genesoxide-esp32s3`, ADR 0018).
+pub const FIRMWARE: &str = "genesoxide-esp32s3";
+
+/// `rustup run esp cargo <sub> -p <package> ... --release --target xtensa
+/// -Zbuild-std=core,alloc`: a release build for the ESP32-S3.
+fn esp_cargo(sub: &str, package: &[&str]) -> Cmd {
+    Cmd::new("rustup")
+        .args(["run", ESP_TOOLCHAIN, "cargo", sub, "-p"])
+        .args(package.iter().copied())
+        .args([
+            "--release",
+            "--target",
+            XTENSA_TARGET,
+            "-Zbuild-std=core,alloc",
+        ])
+}
+
+/// The core built for the ESP32-S3 with the esp toolchain, then the firmware
+/// that links it (release, as flashed), built and linted for the device.
+///
+/// `export_file` is the shell file `espup install` writes (`~/export-esp.sh`):
+/// its `PATH` entry holds the Xtensa GCC the firmware links with, so each
+/// command gets that `PATH` (prepended to `path`, the current one).
+pub fn xtensa(export_file: Option<&str>, path: &str) -> Vec<Cmd> {
+    let cmds = vec![
+        esp_cargo("build", &["genesoxide-core", "--no-default-features"]),
+        esp_cargo("build", &[FIRMWARE]),
+        esp_cargo("clippy", &[FIRMWARE]).args(["--", "-D", "warnings"]),
+    ];
+    let env = export_file.map_or_else(Vec::new, |text| export_vars(text, path));
+    cmds.into_iter()
+        .map(|cmd| {
+            env.iter().fold(cmd, |cmd, (key, value)| {
+                cmd.env(key.as_str(), value.as_str())
+            })
+        })
+        .collect()
+}
+
+/// Runs [`xtensa`] with the export file `espup install` wrote to `$HOME`.
+///
+/// # Errors
+///
+/// Fails if a command fails or an environment variable is not UTF-8.
+pub fn run_xtensa(root: &Path) -> Result<()> {
+    let export_file = match env::var_opt::<String>("HOME")? {
+        Some(home) => {
+            let file = Path::new(&home).join("export-esp.sh");
+            if file.is_file() {
+                Some(fs::read_string(&file)?)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let path = env::var_or("PATH", String::new())?;
+    plan::run_all(&xtensa(export_file.as_deref(), &path), root)
+}
+
+/// The `export NAME="value"` lines of an espup export file, with `$PATH`
+/// replaced by `path`. Other lines are ignored.
+pub fn export_vars(text: &str, path: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("export "))
+        .filter_map(|assignment| assignment.split_once('='))
+        .map(|(name, value)| {
+            let value = value.trim().trim_matches('"').replace("$PATH", path);
+            (name.trim().to_owned(), value)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -106,13 +165,55 @@ mod tests {
         );
     }
 
+    const EXPORT_FILE: &str = "export LIBCLANG_PATH=\"/esp/clang/lib\"\n\
+        export PATH=\"/esp/xtensa-esp-elf/bin:$PATH\"\n\
+        # comment\n";
+
+    #[test]
+    fn export_file_variables_are_read() {
+        assert_eq!(
+            export_vars(EXPORT_FILE, "/usr/bin"),
+            [
+                ("LIBCLANG_PATH".to_owned(), "/esp/clang/lib".to_owned()),
+                (
+                    "PATH".to_owned(),
+                    "/esp/xtensa-esp-elf/bin:/usr/bin".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(export_vars("echo hi\n", "/usr/bin").len(), 0);
+    }
+
+    #[test]
+    fn xtensa_commands_get_the_esp_path() {
+        for cmd in xtensa(Some(EXPORT_FILE), "/usr/bin") {
+            assert!(
+                cmd.env.contains(&(
+                    "PATH".to_owned(),
+                    "/esp/xtensa-esp-elf/bin:/usr/bin".to_owned()
+                )),
+                "{cmd}"
+            );
+        }
+        assert!(
+            xtensa(None, "/usr/bin")
+                .iter()
+                .all(|cmd| cmd.env.is_empty())
+        );
+    }
+
     #[test]
     fn xtensa_builds_the_core_with_the_esp_toolchain() {
         assert_eq!(
-            lines(&xtensa()),
+            lines(&xtensa(None, "/usr/bin")),
             [
                 "rustup run esp cargo build -p genesoxide-core --no-default-features \
-              --release --target xtensa-esp32s3-none-elf -Zbuild-std=core,alloc"
+                 --release --target xtensa-esp32s3-none-elf -Zbuild-std=core,alloc",
+                "rustup run esp cargo build -p genesoxide-esp32s3 \
+                 --release --target xtensa-esp32s3-none-elf -Zbuild-std=core,alloc",
+                "rustup run esp cargo clippy -p genesoxide-esp32s3 \
+                 --release --target xtensa-esp32s3-none-elf -Zbuild-std=core,alloc \
+                 -- -D warnings",
             ]
         );
     }
