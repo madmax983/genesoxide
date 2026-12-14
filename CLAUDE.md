@@ -73,7 +73,9 @@ audio is generated, not silent.
   end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
   value and flags as integer arithmetic; condition codes after CMP mean their comparison),
   `verus/vdp_color.rs` (pixel word round-trip and table index, colour levels, RGB565 = top bits
-  of RGBA, shadow/highlight operator as a saturating step) and
+  of RGBA, shadow/highlight operator as a saturating step),
+  `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
+  allocation behaves exactly like an eager buffer) and
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
   their specs, so a load reaches `restore` only with correctly sized buffers; supported version
   range and migration-chain start).
@@ -119,7 +121,13 @@ audio is generated, not silent.
   `Cargo.toml` (CI: `-D warnings`). Workspace-wide allows and their reasons live there; a
   local `#[allow]` needs a comment. Don't apply `mul_add`/`midpoint` rewrites: they change
   audio rounding. See `docs/adr/0004-clippy-pedantic-nursery.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color` and `save_state` have
+- Device memory: `GenesisCore::with_options(CoreOptions::device())` never allocates the RGBA
+  framebuffer and keeps rewind off; `Command::LoadStaticRom(&'static [u8])` reads a flash-mapped
+  ROM in place (core holds `Cow<'static, [u8]>`). Framebuffer/rewind settings survive ROM loads,
+  power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
+  save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
+  under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `cart_sram` and `save_state` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the

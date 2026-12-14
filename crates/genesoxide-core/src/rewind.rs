@@ -800,9 +800,11 @@ pub struct RewindConfig {
 }
 
 impl Default for RewindConfig {
+    /// Enabled with `std`; off on `no_std` builds, where a 30-second history
+    /// does not fit the device heap (ADR 0014 follow-up 4).
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: cfg!(feature = "std"),
             keyframe_base_interval: 60,
             max_history_seconds: 30,
             delta_spike_threshold: 2048,
@@ -1031,12 +1033,13 @@ mod tests {
         target.mapper = Mapper::Ssf2 {
             banks: [7, 6, 5, 4, 3, 2, 1, 0],
         };
-        // SRAM: flip the scalar flags and mutate a backing byte.
+        // SRAM: enable the header-less buffer (allocating it, so the delta
+        // also resizes), flip the scalar flags and mutate a backing byte.
+        target.sram.set_enabled(true);
         assert!(
             !target.sram.data.is_empty(),
-            "test setup expects a non-empty SRAM buffer",
+            "enabling allocates the SRAM buffer",
         );
-        target.sram.enabled = true;
         target.sram.touched = true;
         target.sram.dirty = true;
         let sram_idx = target.sram.data.len() / 2;
