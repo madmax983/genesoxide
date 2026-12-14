@@ -125,7 +125,11 @@ follow-up 1) settles it. Either way the order of the remaining work is clear.
    RGBA per layer (also ADR 0014 follow-up 3, which removes the 600 KB
    framebuffer). Keep `cram_rgba` as a table updated on CRAM writes rather
    than rebuilt per span. Skip planes that are fully transparent or fully
-   covered on a line.
+   covered on a line. *Partly done (ADR 0016)*: lines are composited as
+   16-bit pixel words and converted once, to RGBA or to RGB565 through a
+   scanline sink, and the framebuffer is optional. On x86 that left `scene`
+   at 15.37M instructions per frame (rendering about 1% cheaper); skipping
+   covered or transparent planes is still open.
 2. **Audio to the second core (30% with the mix chain)**: the renderer
    already replays the timed write traces, which are now one frame long and
    allocation-free, so they can be handed to core 1 per frame. The audio

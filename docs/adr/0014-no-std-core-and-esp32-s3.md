@@ -133,7 +133,8 @@ flowchart LR
 2. ROM as borrowed data: `Command::LoadRom` takes a `Vec<u8>`; add a
    `&'static [u8]` source so a flash-mapped ROM is never copied.
 3. Scanline output in RGB565 and an opt-out of the 600 KB RGBA buffer (keep it
-   for the desktop and goldens).
+   for the desktop and goldens). Done in ADR 0016 (`step_frame_to`,
+   `Command::SetRgbaFramebuffer`).
 4. Rewind off by default on `no_std` builds; trim start-up heap (audio
    buffers sized for the device's sample rate).
 5. Profile on the device and move hot paths to IRAM; then decide on dual-core

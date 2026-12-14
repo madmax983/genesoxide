@@ -27,6 +27,7 @@ pub mod save_state;
 pub mod scheduler;
 pub mod timing;
 pub mod vdp;
+pub mod vdp_color;
 pub mod vdp_command;
 pub mod vdp_dma;
 pub mod vdp_interlace;
@@ -48,3 +49,4 @@ pub use rewind::{
 };
 pub use save_state::{FormatError, SaveStateError};
 pub use scheduler::Region;
+pub use vdp_color::{NoScanlines, Pixel, Scanline, ScanlineSink};
