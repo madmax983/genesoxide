@@ -11,8 +11,7 @@
 //!   carry the magic, a format version from `MIN_FORMAT_VERSION` to
 //!   `FORMAT_VERSION` and a zero reserved field, and reports the first failing
 //!   check;
-//! * the upgrade plan is sound: `payload_encoding` picks bincode exactly for
-//!   the pre-CBOR formats, and `first_migration` of every supported version is
+//! * the upgrade plan is sound: `first_migration` of every supported version is
 //!   a valid start in the migration chain, at the step that upgrades that very
 //!   version, so running the chain from there ends at `FORMAT_VERSION`;
 //! * `check_body` accepts exactly when the declared payload length equals the
@@ -22,7 +21,7 @@
 //!   lengths `GenesisCore::restore` copies into (its precondition), so a load
 //!   never reaches `restore` with a buffer that would panic `copy_from_slice`.
 //!
-//! CRC-32 itself, the bincode/CBOR payloads and the migration steps are
+//! CRC-32 itself, the CBOR payloads and the migration steps are
 //! unverified glue: the runtime
 //! module's property tests cover them (any single-byte corruption is rejected,
 //! arbitrary bytes never panic). Keep the two files in step: change these specs
@@ -36,12 +35,10 @@ verus! {
 
 pub const FORMAT_VERSION: u16 = 2;
 
-pub const MIN_FORMAT_VERSION: u16 = 1;
-
-pub const FIRST_CBOR_VERSION: u16 = 2;
+pub const MIN_FORMAT_VERSION: u16 = 2;
 
 /// `MIGRATIONS.len()` in the runtime module (its array length is
-/// `FORMAT_VERSION - FIRST_CBOR_VERSION`).
+/// `FORMAT_VERSION - MIN_FORMAT_VERSION`).
 pub const MIGRATION_COUNT: usize = 0;
 
 pub const HEADER_LEN: usize = 20;
@@ -87,12 +84,6 @@ pub struct Shape {
     pub cram: u64,
     pub vsram: u64,
     pub vdp_registers: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PayloadEncoding {
-    Bincode,
-    Cbor,
 }
 
 #[derive(Clone, Copy)]
@@ -311,36 +302,18 @@ pub fn round_trip(h: Header) -> (r: Result<Header, FormatError>)
 }
 
 // ── Upgrade plan ─────────────────────────────────────────────────────────────
-pub fn payload_encoding(version: u16) -> (r: PayloadEncoding)
-    ensures
-        r == PayloadEncoding::Bincode <==> version < FIRST_CBOR_VERSION,
-        r == PayloadEncoding::Cbor <==> version >= FIRST_CBOR_VERSION,
-{
-    if version < FIRST_CBOR_VERSION {
-        PayloadEncoding::Bincode
-    } else {
-        PayloadEncoding::Cbor
-    }
-}
-
-/// Step `i` of the chain upgrades format `FIRST_CBOR_VERSION + i`. A file
-/// starts at the step for its own version (bincode files are read in
-/// `FIRST_CBOR_VERSION`'s shape, so they start at step 0), the start is never
-/// past the end of the chain, and the steps it runs bring it to exactly
+/// Step `i` of the chain upgrades format `MIN_FORMAT_VERSION + i`. A file
+/// starts at the step for its own version, the start is never past the end of the chain, and the steps it runs bring it to exactly
 /// `FORMAT_VERSION`.
 pub fn first_migration(version: u16) -> (r: usize)
     ensures
         supported(version) ==> r <= MIGRATION_COUNT,
-        supported(version) ==> FIRST_CBOR_VERSION as int + r as int + (MIGRATION_COUNT - r)
+        supported(version) ==> MIN_FORMAT_VERSION as int + r as int + (MIGRATION_COUNT - r)
             == FORMAT_VERSION as int,
-        version >= FIRST_CBOR_VERSION ==> FIRST_CBOR_VERSION as int + r as int == version as int,
-        version < FIRST_CBOR_VERSION ==> r == 0,
+        version >= MIN_FORMAT_VERSION ==> MIN_FORMAT_VERSION as int + r as int == version as int,
+        version < MIN_FORMAT_VERSION ==> r == 0,
 {
-    if version < FIRST_CBOR_VERSION {
-        0
-    } else {
-        (version - FIRST_CBOR_VERSION) as usize
-    }
+    version.saturating_sub(MIN_FORMAT_VERSION) as usize
 }
 
 // ── Body and shape checks ────────────────────────────────────────────────────

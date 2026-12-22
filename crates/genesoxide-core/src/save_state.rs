@@ -17,10 +17,10 @@
 //!
 //! # Versions and upgrades
 //!
-//! | Version | Payload                                                     |
-//! |---------|-------------------------------------------------------------|
-//! | 1       | `bincode` (positional), PR #36                              |
-//! | 2       | CBOR with field names ([`FORMAT_VERSION`], written today)    |
+//! | Version | Payload                                                       |
+//! |---------|---------------------------------------------------------------|
+//! | 1       | positional `bincode`; no longer read (ADR 0012, amended)      |
+//! | 2       | CBOR with field names ([`FORMAT_VERSION`], written today)     |
 //!
 //! Every version from [`MIN_FORMAT_VERSION`] to [`FORMAT_VERSION`] loads.
 //! Because the CBOR payload names its fields, adding a snapshot field marked
@@ -32,11 +32,8 @@
 //! A file is upgraded by running every step from its own version to the
 //! current one ([`first_migration`]), then deserialized.
 //!
-//! Version 1 files are decoded with `bincode` into today's snapshot type and
-//! then join the chain at version 2. That works only while the snapshot keeps
-//! its version-1 layout; the committed fixtures under
-//! `tests/fixtures/save-states/` fail the build on the first change that
-//! breaks it (see `docs/adr/0012-save-state-upgrades.md`).
+//! Version 1 had no field names, so it could only be read by the exact snapshot
+//! type that wrote it. It is refused with [`FormatError::UnsupportedVersion`].
 //!
 //! # Load contract
 //!
@@ -47,9 +44,8 @@
 //! core restores into ([`check_shape`]). Those sizes are the precondition of
 //! `GenesisCore::restore`, which copies the buffers with `copy_from_slice`.
 //!
-//! `parse_header`, [`encode_header`], `check_body`, `check_shape`,
-//! [`payload_encoding`] and [`first_migration`] are pure,
-//! so `verus/save_state.rs` mirrors them and proves their contracts: the header
+//! `parse_header`, [`encode_header`], `check_body`, `check_shape`
+//! and [`first_migration`] are pure, so `verus/save_state.rs` mirrors them and proves their contracts: the header
 //! round-trips, and each check accepts exactly the inputs its specification
 //! allows. The tests below check the same properties against this code. See
 //! `docs/adr/0010-save-state-files.md`.
@@ -67,24 +63,9 @@ pub const MAGIC: [u8; 4] = *b"GXSS";
 /// older files no longer decode correctly as they are (see the module docs).
 pub const FORMAT_VERSION: u16 = 2;
 
-/// The oldest save-state format this build still reads.
-pub const MIN_FORMAT_VERSION: u16 = 1;
-
-/// The oldest format whose payloads this build can decode.
-///
-/// That is [`MIN_FORMAT_VERSION`] with the `std` feature and
-/// [`FIRST_CBOR_VERSION`] without it (format 1 needs `bincode`, which needs
-/// `std`). Older supported files pass the header checks and then fail with
-/// [`SaveStateError::Decode`].
-pub const MIN_DECODABLE_VERSION: u16 = if cfg!(feature = "std") {
-    MIN_FORMAT_VERSION
-} else {
-    FIRST_CBOR_VERSION
-};
-
-/// The first format whose payload is CBOR; the [`MIGRATIONS`] chain starts
-/// here. Older formats are `bincode`.
-pub const FIRST_CBOR_VERSION: u16 = 2;
+/// The oldest save-state format this build still reads: the first with a CBOR
+/// payload. The [`MIGRATIONS`] chain starts here.
+pub const MIN_FORMAT_VERSION: u16 = 2;
 
 /// Size in bytes of the fixed header.
 pub const HEADER_LEN: usize = 20;
@@ -229,15 +210,6 @@ pub enum SaveStateError {
         /// What the step found wrong.
         reason: String,
     },
-}
-
-/// How a payload of a given format version is encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadEncoding {
-    /// Positional `bincode` (format 1).
-    Bincode,
-    /// CBOR with field names (format 2 on).
-    Cbor,
 }
 
 // ---- Pure, Verus-mirrored part (keep in step with verus/save_state.rs) ----
@@ -387,30 +359,14 @@ pub const fn check_shape(s: Shape) -> Result<(), FormatError> {
     Ok(())
 }
 
-/// How the payload of a file at `version` is encoded. Total: callers pass
-/// only versions [`parse_header`] accepted.
-#[must_use]
-pub const fn payload_encoding(version: u16) -> PayloadEncoding {
-    if version < FIRST_CBOR_VERSION {
-        PayloadEncoding::Bincode
-    } else {
-        PayloadEncoding::Cbor
-    }
-}
-
 /// Index in [`MIGRATIONS`] of the first step a file at `version` needs.
 ///
-/// Step `i` upgrades format `FIRST_CBOR_VERSION + i` to the next version, so a
+/// Step `i` upgrades format `MIN_FORMAT_VERSION + i` to the next version, so a
 /// file runs steps `first_migration(version)..MIGRATIONS.len()` and ends at
-/// [`FORMAT_VERSION`]. Bincode files decode into version
-/// [`FIRST_CBOR_VERSION`]'s shape and start at step 0.
+/// [`FORMAT_VERSION`]. Callers pass only versions [`parse_header`] accepted.
 #[must_use]
 pub const fn first_migration(version: u16) -> usize {
-    if version < FIRST_CBOR_VERSION {
-        0
-    } else {
-        (version - FIRST_CBOR_VERSION) as usize
-    }
+    version.saturating_sub(MIN_FORMAT_VERSION) as usize
 }
 
 // ---- Unverified glue ----
@@ -419,12 +375,12 @@ pub const fn first_migration(version: u16) -> usize {
 /// one format version's snapshot shape to the next one's.
 pub type Migration = fn(&mut Value) -> Result<(), String>;
 
-/// The upgrade chain. Step `i` upgrades format `FIRST_CBOR_VERSION + i` to
-/// `FIRST_CBOR_VERSION + i + 1`.
+/// The upgrade chain. Step `i` upgrades format `MIN_FORMAT_VERSION + i` to
+/// `MIN_FORMAT_VERSION + i + 1`.
 ///
 /// The array length is tied to [`FORMAT_VERSION`], so bumping the version
 /// without adding its step does not compile. Empty today: format 2 is current.
-pub const MIGRATIONS: [Migration; (FORMAT_VERSION - FIRST_CBOR_VERSION) as usize] = [];
+pub const MIGRATIONS: [Migration; (FORMAT_VERSION - MIN_FORMAT_VERSION) as usize] = [];
 
 /// CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB88320) lookup table.
 const CRC_TABLE: [u32; 256] = {
@@ -457,19 +413,6 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// Why format-1 files are refused without the `std` feature: `bincode` 1,
-/// which reads and writes them, needs `std`. No `no_std` target ever wrote one.
-#[cfg(not(feature = "std"))]
-const FORMAT_1_NEEDS_STD: &str = "format 1 (bincode) save states need the std feature";
-
-/// `bincode` options shared by encode and decode: the payload cap bounds what
-/// a corrupt length prefix can make the decoder allocate.
-#[cfg(feature = "std")]
-fn codec() -> impl bincode::Options {
-    use bincode::Options;
-    bincode::DefaultOptions::new().with_limit(u64::from(MAX_PAYLOAD_LEN))
-}
-
 /// Wraps an encoded snapshot of the ROM with CRC `rom_crc` in a save-state
 /// file at the current [`FORMAT_VERSION`].
 ///
@@ -481,8 +424,8 @@ pub fn encode<T: Serialize>(snapshot: &T, rom_crc: u32) -> Result<Vec<u8>, SaveS
     encode_as(snapshot, rom_crc, FORMAT_VERSION)
 }
 
-/// Like [`encode`], but writes the payload encoding of `version`. Older
-/// versions exist so tests can build the files earlier releases wrote.
+/// Like [`encode`], but labels the file `version`, so tests can build the files
+/// earlier releases wrote.
 ///
 /// # Errors
 ///
@@ -492,25 +435,9 @@ pub fn encode_as<T: Serialize>(
     rom_crc: u32,
     version: u16,
 ) -> Result<Vec<u8>, SaveStateError> {
-    let payload = match payload_encoding(version) {
-        #[cfg(feature = "std")]
-        PayloadEncoding::Bincode => {
-            use bincode::Options;
-            codec()
-                .serialize(snapshot)
-                .map_err(|e| SaveStateError::Encode(e.to_string()))?
-        }
-        #[cfg(not(feature = "std"))]
-        PayloadEncoding::Bincode => {
-            return Err(SaveStateError::Encode(FORMAT_1_NEEDS_STD.into()));
-        }
-        PayloadEncoding::Cbor => {
-            let mut buf = Vec::new();
-            ciborium::into_writer(snapshot, &mut buf)
-                .map_err(|e| SaveStateError::Encode(e.to_string()))?;
-            buf
-        }
-    };
+    let mut payload = Vec::new();
+    ciborium::into_writer(snapshot, &mut payload)
+        .map_err(|e| SaveStateError::Encode(e.to_string()))?;
     let payload_len = u32::try_from(payload.len())
         .ok()
         .filter(|&n| n <= MAX_PAYLOAD_LEN)
@@ -526,7 +453,7 @@ pub fn encode_as<T: Serialize>(
 }
 
 /// Runs steps `first..` of `chain` on `value`, which is in the shape of format
-/// `FIRST_CBOR_VERSION + first`.
+/// `MIN_FORMAT_VERSION + first`.
 ///
 /// # Errors
 ///
@@ -538,7 +465,7 @@ pub fn apply_migrations(
 ) -> Result<(), SaveStateError> {
     for (i, step) in chain.iter().enumerate().skip(first) {
         step(value).map_err(|reason| SaveStateError::Migrate {
-            from: FIRST_CBOR_VERSION + i as u16,
+            from: MIN_FORMAT_VERSION + i as u16,
             reason,
         })?;
     }
@@ -549,32 +476,21 @@ pub fn apply_migrations(
 /// it to the current format and decodes its snapshot. Runs the header and
 /// body checks before decoding anything.
 ///
-/// `T` is the current snapshot type, and also the type format-1 (`bincode`)
-/// payloads are read through; that holds while [`MIGRATIONS`] is empty. Once
-/// it is not, call [`decode_with`] with a frozen copy of the format-2 type.
-///
 /// # Errors
 ///
 /// [`SaveStateError::Format`] if a check fails, [`SaveStateError::Decode`] if
 /// the payload does not decode, [`SaveStateError::Migrate`] if an upgrade step
 /// rejects it.
-pub fn decode<T: Serialize + DeserializeOwned>(
-    bytes: &[u8],
-    rom_crc: u32,
-) -> Result<T, SaveStateError> {
-    decode_with::<T, T>(bytes, rom_crc, &MIGRATIONS)
+pub fn decode<T: DeserializeOwned>(bytes: &[u8], rom_crc: u32) -> Result<T, SaveStateError> {
+    decode_with(bytes, rom_crc, &MIGRATIONS)
 }
 
-/// [`decode`] with an explicit upgrade chain and legacy type.
-///
-/// `L` is the snapshot type in format [`FIRST_CBOR_VERSION`]'s shape: format-1
-/// (`bincode`, positional) payloads are decoded into it, re-encoded as a CBOR
-/// tree, and then run the whole chain.
+/// [`decode`] with an explicit upgrade chain.
 ///
 /// # Errors
 ///
 /// As [`decode`].
-pub fn decode_with<T: DeserializeOwned, L: Serialize + DeserializeOwned>(
+pub fn decode_with<T: DeserializeOwned>(
     bytes: &[u8],
     rom_crc: u32,
     chain: &[Migration],
@@ -583,31 +499,14 @@ pub fn decode_with<T: DeserializeOwned, L: Serialize + DeserializeOwned>(
     let payload = &bytes[HEADER_LEN..];
     check_body(header, payload.len() as u64, crc32(payload), rom_crc)?;
     let decode_err = |e: &dyn core::fmt::Display| SaveStateError::Decode(e.to_string());
-    let mut value: Value = match payload_encoding(header.version) {
-        #[cfg(not(feature = "std"))]
-        PayloadEncoding::Bincode => {
-            return Err(SaveStateError::Decode(FORMAT_1_NEEDS_STD.into()));
-        }
-        #[cfg(feature = "std")]
-        PayloadEncoding::Bincode => {
-            use bincode::Options;
-            // Format 1 has no field names, so it is read through the
-            // format-2 type, then rejoins the chain at FIRST_CBOR_VERSION.
-            let legacy: L = codec().deserialize(payload).map_err(|e| decode_err(&e))?;
-            Value::serialized(&legacy).map_err(|e| decode_err(&e))?
-        }
-        PayloadEncoding::Cbor => {
-            let mut rest = payload;
-            let value = ciborium::from_reader(&mut rest).map_err(|e| decode_err(&e))?;
-            if !rest.is_empty() {
-                return Err(SaveStateError::Decode(format!(
-                    "{} bytes follow the snapshot",
-                    rest.len()
-                )));
-            }
-            value
-        }
-    };
+    let mut rest = payload;
+    let mut value: Value = ciborium::from_reader(&mut rest).map_err(|e| decode_err(&e))?;
+    if !rest.is_empty() {
+        return Err(SaveStateError::Decode(format!(
+            "{} bytes follow the snapshot",
+            rest.len()
+        )));
+    }
     apply_migrations(&mut value, first_migration(header.version), chain)?;
     value.deserialized().map_err(|e| decode_err(&e))
 }
@@ -732,7 +631,7 @@ mod tests {
             payload_len: 0,
             payload_crc: 0,
         });
-        for v in [0, FORMAT_VERSION + 1, 0x0100, u16::MAX] {
+        for v in [0, 1, FORMAT_VERSION + 1, 0x0100, u16::MAX] {
             bytes[4..6].copy_from_slice(&v.to_le_bytes());
             assert_eq!(
                 parse_header(&bytes),
@@ -746,13 +645,8 @@ mod tests {
     }
 
     #[test]
-    fn encoding_and_first_step_follow_the_version() {
-        assert_eq!(payload_encoding(1), PayloadEncoding::Bincode);
-        for v in FIRST_CBOR_VERSION..=FORMAT_VERSION {
-            assert_eq!(payload_encoding(v), PayloadEncoding::Cbor);
-        }
-        assert_eq!(first_migration(1), 0);
-        assert_eq!(first_migration(FIRST_CBOR_VERSION), 0);
+    fn first_step_follows_the_version() {
+        assert_eq!(first_migration(MIN_FORMAT_VERSION), 0);
         assert_eq!(first_migration(FORMAT_VERSION), MIGRATIONS.len());
     }
 
@@ -762,7 +656,7 @@ mod tests {
             frames: 77,
             ram: (0..=255).collect(),
         };
-        for v in MIN_DECODABLE_VERSION..=FORMAT_VERSION {
+        for v in MIN_FORMAT_VERSION..=FORMAT_VERSION {
             let file = encode_as(&value, 9, v).expect("encodes");
             assert_eq!(parse_header(&file).map(|h| h.version), Ok(v));
             assert_eq!(
@@ -773,36 +667,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    /// Without `std` there is no `bincode`: format 1 neither encodes nor
-    /// decodes, and says why, while its header still passes the checks.
-    #[cfg(not(feature = "std"))]
-    #[test]
-    fn format_1_needs_std() {
-        assert_eq!(MIN_DECODABLE_VERSION, FIRST_CBOR_VERSION);
-        assert_eq!(
-            encode_as(&1u8, 0, 1),
-            Err(SaveStateError::Encode(FORMAT_1_NEEDS_STD.into()))
-        );
-        let payload = [0u8; 4];
-        let mut file = encode_header(Header {
-            version: 1,
-            rom_crc: 0,
-            payload_len: payload.len() as u32,
-            payload_crc: crc32(&payload),
-        });
-        file.extend_from_slice(&payload);
-        assert_eq!(
-            decode::<u8>(&file, 0),
-            Err(SaveStateError::Decode(FORMAT_1_NEEDS_STD.into()))
-        );
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn std_decodes_every_supported_format() {
-        assert_eq!(MIN_DECODABLE_VERSION, MIN_FORMAT_VERSION);
     }
 
     #[test]
@@ -817,23 +681,11 @@ mod tests {
             ram: vec![1, 2, 3],
             region: "ntsc".into(),
         };
-        // A format-2 file runs both steps; a format-1 (bincode) file joins the
-        // chain at format 2 and runs both too.
-        for v in MIN_DECODABLE_VERSION..=2 {
-            let file = encode_as(&old, 0, v).expect("encodes");
-            assert_eq!(
-                decode_with::<NewShape, OldShape>(&file, 0, &chain),
-                Ok(NewShape {
-                    frame_count: expected.frame_count,
-                    ram: expected.ram.clone(),
-                    region: expected.region.clone()
-                })
-            );
-        }
+        let file = encode_as(&old, 0, MIN_FORMAT_VERSION).expect("encodes");
+        assert_eq!(decode_with::<NewShape>(&file, 0, &chain), Ok(expected));
         // Without its step the old file does not decode as the new type.
-        let file = encode_as(&old, 0, 2).expect("encodes");
         assert!(matches!(
-            decode_with::<NewShape, OldShape>(&file, 0, &[]),
+            decode_with::<NewShape>(&file, 0, &[]),
             Err(SaveStateError::Decode(_))
         ));
     }
@@ -855,11 +707,11 @@ mod tests {
 
     #[test]
     fn a_failing_step_names_its_version() {
-        let file = encode_as(&7u32, 0, FIRST_CBOR_VERSION).expect("encodes");
+        let file = encode_as(&7u32, 0, MIN_FORMAT_VERSION).expect("encodes");
         assert_eq!(
-            decode_with::<u32, u32>(&file, 0, &[always_fails]),
+            decode_with::<u32>(&file, 0, &[always_fails]),
             Err(SaveStateError::Migrate {
-                from: FIRST_CBOR_VERSION,
+                from: MIN_FORMAT_VERSION,
                 reason: "unrecognised layout".into()
             })
         );
@@ -1114,7 +966,7 @@ mod tests {
 
         /// Every supported version decodes what it encodes.
         #[test]
-        fn versions_round_trip(version in MIN_DECODABLE_VERSION..=FORMAT_VERSION, frames: u64, ram in proptest::collection::vec(any::<u8>(), 0..64)) {
+        fn versions_round_trip(version in MIN_FORMAT_VERSION..=FORMAT_VERSION, frames: u64, ram in proptest::collection::vec(any::<u8>(), 0..64)) {
             let file = encode_as(&OldShape { frames, ram: ram.clone() }, 1, version).expect("encodes");
             prop_assert_eq!(decode::<OldShape>(&file, 1), Ok(OldShape { frames, ram }));
         }

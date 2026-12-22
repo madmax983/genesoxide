@@ -1,6 +1,6 @@
 # ADR 0012: Save-state format upgrades
 
-- **Status:** Accepted (2026-12-11)
+- **Status:** Accepted (2026-12-11); amended 2026-12-22: format 1 is no longer read
 - **Context:** ADR 0010 shipped save-state files as format 1 with a positional
   `bincode` payload and rejected every other version. Any later change to the
   snapshot would have made every existing file unloadable.
@@ -71,3 +71,23 @@ or a payload that names its fields.
 - Loads build a `Value` tree before deserializing (a few MB of temporary
   memory for a 180 KB file). Save and load are user actions, not per-frame
   work, so this is acceptable. Rewind does not use this path.
+
+## Amendment (2026-12-22): format 1 dropped
+
+The first snapshot changes since this ADR (cartridge boards and controller
+ports, the VDP, and the sound chips, in parallel) all alter the `bincode`
+layout. Of the two choices above, `MIN_FORMAT_VERSION` is now 2:
+
+- Format 1 was only written on 2026-12-11, between PR #36 and PR #38. Freezing
+  about 36 snapshot types to keep those files is not worth it.
+- A format-1 file is refused with `FormatError::UnsupportedVersion(1)` before
+  anything is decoded, and the running game is untouched. The real `v1.gxss`
+  fixture now tests exactly that. Battery saves (`.srm`, `.eep`) are separate
+  files and are not affected.
+- `bincode`, `PayloadEncoding`, `MIN_DECODABLE_VERSION` and the legacy type
+  parameter of `decode_with` are gone; `MIN_FORMAT_VERSION` is also where the
+  migration chain starts, with and without `std`.
+
+Points 2, 4 and 6 of the decision and the first consequence describe format 1
+as it was before this amendment. Format-2 files keep loading: a new snapshot
+field needs only a correct `#[serde(default)]`.
