@@ -2798,7 +2798,9 @@ impl GenesisCore {
         self.cpu.stopped = false;
     }
 
-    fn step_cpu_at(&mut self, scanline: u16, master_tick: u64) {
+    /// Runs one 68000 instruction that starts at `master_tick` on the audio
+    /// timeline, `line_tick` ticks into line `scanline` for the VDP.
+    fn step_cpu_at(&mut self, scanline: u16, master_tick: u64, line_tick: u32) {
         if self.cpu.halted || self.cpu.stopped {
             return;
         }
@@ -2809,7 +2811,6 @@ impl GenesisCore {
 
         // Build a bus wrapper that borrows the non-CPU fields.
         let version_reg = self.version_register_byte();
-        let interrupt_mask = self.cpu.sr.interrupt_mask();
         let mut bus = CoreBus {
             rom: &self.rom,
             mapper: &mut self.mapper,
@@ -2834,9 +2835,9 @@ impl GenesisCore {
             frame_count: self.frame_count,
             scanline,
             master_tick,
+            line_tick,
             version_reg,
             prefetch_addr: self.cpu.pc,
-            interrupt_mask,
         };
 
         let cycles = cpu::execute_instruction(&mut self.cpu, opcode, &mut bus);
@@ -2846,18 +2847,13 @@ impl GenesisCore {
         let cycles_u64 = u64::from(cycles);
         self.cpu.cycles += cycles_u64;
         self.scheduler.advance_cpu(cycles_u64);
-        // Drain the VDP write FIFO by the cycles this instruction consumed.
-        let blanking = self.vdp.in_blanking();
-        self.vdp.advance_fifo(cycles, blanking);
         // Charge any FIFO-full write stall this instruction incurred: the data
         // write was held off the bus, so add those dead cycles to the 68000 /
-        // scheduler (mirrors the DMA-busy stall accounting) and let the FIFO
-        // drain across them.
+        // scheduler (mirrors the DMA-busy stall accounting).
         let stall = self.vdp.take_pending_write_stall();
         if stall > 0 {
             self.cpu.cycles += u64::from(stall);
             self.scheduler.advance_cpu(u64::from(stall));
-            self.vdp.advance_fifo(stall, blanking);
         }
         // Advance the controllers' 6-button idle timers so a stalled TH poll
         // resets its phase counter after ~1.5 ms of no TH activity.
@@ -2867,7 +2863,8 @@ impl GenesisCore {
 
     fn step_cpu(&mut self) {
         let tick = self.scheduler.master_ticks();
-        self.step_cpu_at(self.vdp.scanline(), tick);
+        let line_tick = (tick % MASTER_TICKS_PER_LINE_H40) as u32;
+        self.step_cpu_at(self.vdp.scanline(), tick, line_tick);
         // Debug stepping does not run the Z80, and the scheduler's timeline can
         // differ from the Z80's: re-express any in-flight BUSACK latency
         // relative to the Z80's position so a later frame step sees it.
@@ -2897,15 +2894,13 @@ impl GenesisCore {
                 self.cpu.cycles += stall;
                 self.scheduler.advance_cpu(stall);
                 self.vdp.advance_dma_busy(stall as u32);
-                // The write FIFO also drains while the CPU is stalled off the bus.
-                let blanking = self.vdp.in_blanking();
-                self.vdp.advance_fifo(stall as u32, blanking);
                 continue;
             }
+            let line_tick = (self.scheduler.master_ticks() % MASTER_TICKS_PER_LINE_H40) as u32;
             self.step_cpu();
             // After each instruction, check if DMA is pending
             if self.vdp.dma_pending() {
-                self.execute_vdp_dma();
+                self.execute_vdp_dma(line_tick);
             }
             if self.cpu.halted || self.cpu.stopped {
                 // The 68000 is idle (HALT / STOP) but the master clock keeps
@@ -2943,6 +2938,7 @@ impl GenesisCore {
         let lines_per_frame = u64::from(self.region.total_scanlines());
         let line_boundary = (self.frame_count * lines_per_frame + u64::from(scanline) + 1)
             * MASTER_TICKS_PER_LINE_H40;
+        let line_start = line_boundary - MASTER_TICKS_PER_LINE_H40;
         let cpu_cycle_base = self.cpu.cycles;
         while self.scheduler.master_ticks() < line_boundary {
             // See comment in `step_scanline` — stall the 68000 during DMA,
@@ -2955,9 +2951,6 @@ impl GenesisCore {
                 self.cpu.cycles += stall;
                 self.scheduler.advance_cpu(stall);
                 self.vdp.advance_dma_busy(stall as u32);
-                // The write FIFO also drains while the CPU is stalled off the bus.
-                let blanking = self.vdp.in_blanking();
-                self.vdp.advance_fifo(stall as u32, blanking);
                 continue;
             }
             let instruction_tick =
@@ -2974,13 +2967,14 @@ impl GenesisCore {
                 self.m68k_bus_stall -= stall;
                 self.cpu.cycles += stall;
                 self.scheduler.advance_cpu(stall);
-                let blanking = self.vdp.in_blanking();
-                self.vdp.advance_fifo(stall as u32, blanking);
                 continue;
             }
-            self.step_cpu_at(scanline, instruction_tick);
+            // Where the VDP's beam is. Unlike `instruction_tick` this counts
+            // the time the previous line's last instruction ran into this one.
+            let line_tick = (self.scheduler.master_ticks() - line_start) as u32;
+            self.step_cpu_at(scanline, instruction_tick, line_tick);
             if self.vdp.dma_pending() {
-                self.execute_vdp_dma();
+                self.execute_vdp_dma(line_tick);
             }
             if self.cpu.halted || self.cpu.stopped {
                 // The 68000 is idle (HALT / STOP) but the master clock keeps
@@ -3024,8 +3018,7 @@ impl GenesisCore {
             self.psg_timed_write_trace.clear();
         }
 
-        // Clear V-blank at frame start and de-assert Z80 INT
-        self.vdp.set_vblank(false);
+        // De-assert Z80 INT at frame start
         self.z80.int_line = false;
 
         // Region-aware frame geometry: total lines come from the region (262
@@ -3046,6 +3039,16 @@ impl GenesisCore {
             self.vdp.begin_scanline(scanline);
             if scanline == 0 {
                 active_scanlines = self.vdp.frame_height();
+            }
+            // A 68000 transfer too long for the previous line continues now,
+            // before the line is drawn.
+            if self.vdp.dma_pending() {
+                self.execute_vdp_dma(0);
+            }
+            // The whole line is drawn at its start. What the CPU changes during
+            // the line then corrects the part the beam has not reached.
+            if scanline < active_scanlines {
+                self.vdp.draw_scanline(scanline);
             }
 
             // Lower the Z80 /INT after one scanline of assertion.
@@ -3129,27 +3132,20 @@ impl GenesisCore {
                     frame_count: self.frame_count,
                     scanline,
                     master_tick: cpu_master_tick,
+                    line_tick: MASTER_TICKS_PER_LINE_H40 as u32,
                     version_reg,
-                    // Interrupt delivery only pushes to RAM / reads the vector;
-                    // it issues no VDP writes, so mid-line recording never
-                    // consults this. Tag it as a level-4 (video) context anyway.
                     prefetch_addr: self.cpu.pc,
-                    interrupt_mask: 4,
                 };
                 let cycles = cpu::deliver_interrupt(&mut self.cpu, &mut bus, 4);
                 self.cpu.cycles += u64::from(cycles);
                 self.scheduler.advance_cpu(u64::from(cycles));
             }
 
-            // Render visible scanlines
-            if scanline < active_scanlines {
-                self.vdp.render_scanline_to(scanline, sink);
-            }
+            // Hand the finished line out (nothing to do on a blanking line).
+            self.vdp.finish_scanline_to(sink);
 
-            // At the first blanking line: enter V-blank and latch the V-blank
-            // interrupt.
+            // At the first blanking line, latch the V-blank interrupt.
             if scanline == active_scanlines {
-                self.vdp.set_vblank(true);
                 // Assert Z80 INT — the Genesis directly connects this to V-blank.
                 // The Z80 has already been synchronised to the end of this line,
                 // so it services it during the next line when
@@ -3205,11 +3201,9 @@ impl GenesisCore {
                     frame_count: self.frame_count,
                     scanline,
                     master_tick: cpu_master_tick,
+                    line_tick: MASTER_TICKS_PER_LINE_H40 as u32,
                     version_reg,
-                    // See the level-4 delivery bus above: no VDP writes occur
-                    // here, so this value is inert; tag it as a level-6 context.
                     prefetch_addr: self.cpu.pc,
-                    interrupt_mask: 6,
                 };
                 let cycles = cpu::deliver_interrupt(&mut self.cpu, &mut bus, 6);
                 self.cpu.cycles += u64::from(cycles);
@@ -3560,20 +3554,25 @@ impl GenesisCore {
         self.synthesize_audio_interval(&[], &[], start_tick, end_tick);
     }
 
-    /// Executes a pending VDP DMA transfer by providing a bus read callback.
-    fn execute_vdp_dma(&mut self) {
-        // We need to read from the 68K bus, so we build a closure that
-        // accesses ROM and work RAM.
+    /// Runs the part of the pending 68000-to-VDP transfer that fits in this
+    /// line, from `line_tick` ticks into it.
+    ///
+    /// The VDP reads cartridge space (with any battery RAM mapped there) and
+    /// work RAM. Other sources are not meant for DMA and read as 0.
+    fn execute_vdp_dma(&mut self, line_tick: u32) {
         let rom = &self.rom;
         let mapper = &self.mapper;
+        let sram = &self.sram;
         let work_ram = &self.work_ram;
         let mut read_word = |addr: u32| -> u16 {
             match bus::map_region(addr) {
                 bus::BusRegion::CartridgeRom => {
                     // Compose per byte so window boundaries map correctly.
-                    let hi = u16::from(rom_read_byte(rom, mapper, addr));
-                    let lo = u16::from(rom_read_byte(rom, mapper, addr.wrapping_add(1)));
-                    (hi << 8) | lo
+                    let byte = |addr| {
+                        sram.read(addr)
+                            .unwrap_or_else(|| rom_read_byte(rom, mapper, addr))
+                    };
+                    u16::from_be_bytes([byte(addr), byte(addr.wrapping_add(1))])
                 }
                 bus::BusRegion::WorkRam => {
                     let offset = bus::work_ram_offset(addr);
@@ -3584,7 +3583,7 @@ impl GenesisCore {
                 _ => 0,
             }
         };
-        self.vdp.run_dma(&mut read_word);
+        self.vdp.run_dma(line_tick, &mut read_word);
     }
 
     /// Reads a big-endian u32 from the bus.
@@ -3649,7 +3648,8 @@ impl GenesisCore {
                         // Status register. This is the read-only DEBUG bus
                         // (`&self`), so it uses the non-mutating peek and does
                         // NOT apply the read-to-clear side effect of a real read.
-                        let status = self.vdp.status_bits();
+                        let line_tick = self.scheduler.master_ticks() % MASTER_TICKS_PER_LINE_H40;
+                        let status = self.vdp.status_bits(line_tick as u32);
                         if vdp_addr & 1 == 0 {
                             (status >> 8) as u8
                         } else {
@@ -3767,14 +3767,14 @@ impl GenesisCore {
             },
             bus::BusRegion::Vdp => {
                 let vdp_addr = addr & 0x1F;
-                // Debug/untimed bus: apply globally, never record a mid-line event.
+                // Debug bus: a write takes effect as if at the line's start.
                 match vdp_addr {
                     // Debug/untimed bus: discard the FIFO stall (this path does
                     // not drive CPU timing).
                     0x00 | 0x02 => {
-                        self.vdp.write_data(val, None);
+                        self.vdp.write_data(val, 0);
                     }
-                    0x04 | 0x06 => self.vdp.write_control(val, None),
+                    0x04 | 0x06 => self.vdp.write_control(val, 0),
                     _ => {}
                 }
             }
@@ -3899,6 +3899,7 @@ fn read_68k_byte(
     ym2612: &ym2612::Ym2612,
     z80_busreq_status: u8,
     version_reg: u8,
+    line_tick: u32,
     prefetch_addr: Option<u32>,
 ) -> u8 {
     // Undriven data lines float to the 68000's last prefetched word (see
@@ -3967,7 +3968,7 @@ fn read_68k_byte(
             let vdp_addr = addr & 0x1F;
             match vdp_addr {
                 0x04 | 0x06 => {
-                    let status = vdp.read_status();
+                    let status = vdp.read_status(line_tick);
                     if addr & 1 == 0 {
                         (status >> 8) as u8
                     } else {
@@ -4155,24 +4156,15 @@ struct CoreBus<'a> {
     frame_count: u64,
     scanline: u16,
     master_tick: u64,
+    /// The VDP's beam position when the instruction starts, in master ticks
+    /// from the start of the line.
+    line_tick: u32,
     /// Region-aware value returned by the 0xA10001 version register.
     version_reg: u8,
     /// Address of the 68000's next prefetch: the program counter after the
     /// instruction words fetched so far. Undriven reads return the word there
     /// (see [`OpenBus`]).
     prefetch_addr: u32,
-    /// 68000 interrupt mask (SR bits 8-10) at the time this bus was built.
-    ///
-    /// Used to gate mid-line VDP raster recording: a VDP write issued while the
-    /// CPU is inside a video-interrupt handler (level 4 HINT / level 6 VINT)
-    /// executes during the blanking interval and applies to the whole line, so
-    /// it is passed to the VDP as an untimed (`dot: None`) write. Only a
-    /// mainline write (mask below 4) carries a real intra-line beam dot. In this
-    /// emulator the HINT handler runs at the top of the next line's CPU budget
-    /// via the ordinary per-instruction path (not the interrupt-delivery bus),
-    /// so the interrupt mask — not the construction site — is the reliable
-    /// discriminator that keeps per-line HINT raster effects line-granular.
-    interrupt_mask: u8,
 }
 
 impl CoreBus<'_> {
@@ -4240,6 +4232,7 @@ impl Bus for CoreBus<'_> {
             self.ym2612,
             self.z80_arbiter.busreq_status_bit(self.master_tick),
             self.version_reg,
+            self.line_tick,
             Some(self.prefetch_addr),
         )
     }
@@ -4324,23 +4317,8 @@ impl Bus for CoreBus<'_> {
                 let vdp_addr = addr & 0x1F;
                 match vdp_addr {
                     0x00 | 0x02 => self.vdp.read_data(),
-                    0x04 | 0x06 => self.vdp.read_status(),
-                    0x08 | 0x0A | 0x0C | 0x0E => {
-                        // Beam position within the current scanline, in master
-                        // ticks. `master_tick` runs on the audio/master-tick
-                        // timeline whose per-line start (`scanline_start_tick =
-                        // audio_master_tick`) is always an exact multiple of
-                        // MASTER_TICKS_PER_LINE_H40, so `master_tick % line`
-                        // yields the intra-line offset (0..line-1). HV reads
-                        // happen at 68000 instruction boundaries while the
-                        // scheduler is still below the line boundary, so the
-                        // offset is always in range — no clamp is needed here
-                        // (read_hv_counter clamps defensively regardless).
-                        // Granularity is therefore per-instruction, which is
-                        // acceptable for HV-based RNG / raster timing.
-                        let line_offset = self.master_tick % MASTER_TICKS_PER_LINE_H40;
-                        self.vdp.read_hv_counter(line_offset)
-                    }
+                    0x04 | 0x06 => self.vdp.read_status(self.line_tick),
+                    0x08 | 0x0A | 0x0C | 0x0E => self.vdp.read_hv_counter(self.line_tick),
                     _ => 0,
                 }
             }
@@ -4414,28 +4392,14 @@ impl Bus for CoreBus<'_> {
             }
             bus::BusRegion::Vdp => {
                 let vdp_addr = addr & 0x1F;
-                // Intra-line beam dot for mid-line raster recording. A write
-                // issued from inside a video-interrupt handler (level 4 HINT /
-                // level 6 VINT) runs during blanking and applies to the whole
-                // line, so it is recorded as untimed (`None`, line-granular);
-                // only a mainline active-display write carries a real beam dot.
-                // The linear offset→dot map ignores the hblank porch; the
-                // accurate dot-with-jump model is `read_hv_counter` (see
-                // `dot_from_line_offset`).
-                let dot = if self.interrupt_mask >= 4 {
-                    None
-                } else {
-                    let offset = self.master_tick % MASTER_TICKS_PER_LINE_H40;
-                    Some(self.vdp.dot_from_line_offset(offset))
-                };
                 match vdp_addr {
                     // The FIFO-full stall this write may incur is accumulated
                     // inside the VDP (`pending_write_stall`) and charged to the
                     // 68000 by the core after the instruction (see `step_cpu_at`).
                     0x00 | 0x02 => {
-                        self.vdp.write_data(val, dot);
+                        self.vdp.write_data(val, self.line_tick);
                     }
-                    0x04 | 0x06 => self.vdp.write_control(val, dot),
+                    0x04 | 0x06 => self.vdp.write_control(val, self.line_tick),
                     0x10 | 0x12 | 0x14 | 0x16 => {
                         // PSG port (write low byte). Recorded in the timed trace
                         // like a byte write, or the audio renderer never hears it.
@@ -4593,6 +4557,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
                     self.ym2612,
                     self.z80_arbiter.busreq_status_bit(self.master_tick),
                     self.version_reg,
+                    (self.master_tick % MASTER_TICKS_PER_LINE_H40) as u32,
                     None,
                 )
             }
@@ -4706,9 +4671,9 @@ mod tests {
             frame_count: core.frame_count,
             scanline,
             master_tick,
+            line_tick: (master_tick % MASTER_TICKS_PER_LINE_H40) as u32,
             version_reg,
             prefetch_addr: core.cpu.pc,
-            interrupt_mask: core.cpu.sr.interrupt_mask(),
         }
     }
 
@@ -6298,8 +6263,8 @@ mod tests {
         let mut pal = GenesisCore::new();
         pal.execute(Command::SetRegionOverride(Some(Region::Pal)));
         pal.execute(Command::LoadRom(rom_with_region("E")));
-        pal.vdp.write_control(0x8100 | 0x48, None); // reg 0x01 = display on (0x40) + V30 (0x08)
-        pal.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        pal.vdp.write_control(0x8100 | 0x4C, 0); // reg 0x01 = display on (0x40) + mode 5 (0x04) + V30 (0x08)
+        pal.vdp.write_control(0x8C00 | 0x81, 0); // H40, so the width stays 320
         // REG-2: the new height is latched at the next frame start.
         assert_eq!(pal.frame_dimensions(), (320, 224));
         pal.execute(Command::StepFrame);
@@ -6309,8 +6274,8 @@ mod tests {
         // Same register bit on NTSC is ignored → 224 lines.
         let mut ntsc = GenesisCore::new();
         ntsc.execute(Command::LoadRom(rom_with_region("U")));
-        ntsc.vdp.write_control(0x8100 | 0x48, None);
-        ntsc.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        ntsc.vdp.write_control(0x8100 | 0x4C, 0);
+        ntsc.vdp.write_control(0x8C00 | 0x81, 0); // H40, so the width stays 320
         ntsc.execute(Command::StepFrame);
         assert_eq!(ntsc.frame_dimensions(), (320, 224));
         assert_eq!(ntsc.framebuffer_rgba().len(), 320 * 224 * 4);
@@ -6319,8 +6284,8 @@ mod tests {
         let mut pal_v28 = GenesisCore::new();
         pal_v28.execute(Command::SetRegionOverride(Some(Region::Pal)));
         pal_v28.execute(Command::LoadRom(rom_with_region("E")));
-        pal_v28.vdp.write_control(0x8100 | 0x40, None); // display on, V28
-        pal_v28.vdp.write_control(0x8C00 | 0x81, None); // H40, so the width stays 320
+        pal_v28.vdp.write_control(0x8100 | 0x44, 0); // display on, V28
+        pal_v28.vdp.write_control(0x8C00 | 0x81, 0); // H40, so the width stays 320
         pal_v28.execute(Command::StepFrame);
         assert_eq!(pal_v28.frame_dimensions(), (320, 224));
         assert_eq!(pal_v28.framebuffer_rgba().len(), 320 * 224 * 4);
@@ -6331,11 +6296,11 @@ mod tests {
         let mut core = GenesisCore::new();
         core.execute(Command::SetRegionOverride(Some(Region::Pal)));
         core.execute(Command::LoadRom(rom_with_region("E")));
-        core.vdp.write_control(0x8100 | 0x48, None); // V30
+        core.vdp.write_control(0x8100 | 0x4C, 0); // V30
         // Force H40 (RS0|RS1) so the native display width is a deterministic 320
         // that survives the snapshot/restore of the horizontal-mode register
         // (reg 0x0C); the V30 assertion below is about the 240-line height.
-        core.vdp.write_control(0x8C00 | 0x81, None); // reg 0x0C = H40
+        core.vdp.write_control(0x8C00 | 0x81, 0); // reg 0x0C = H40
         core.execute(Command::StepFrame); // REG-2: V30 takes effect at frame start
         assert_eq!(core.frame_dimensions(), (320, 240));
 
@@ -7279,7 +7244,7 @@ mod tests {
         core.execute(Command::LoadRom(vec![0u8; 0x8000]));
         core.cpu.sr.set_interrupt_mask(7);
         // Enable V-interrupts on the VDP (reg 1 bit 5).
-        core.vdp.write_control(0x8120, None);
+        core.vdp.write_control(0x8120, 0);
 
         // Advance a single frame — VBlank hits and the VIP flag must latch.
         core.execute(Command::StepFrame);
@@ -7289,7 +7254,7 @@ mod tests {
             "V-interrupt raised while the CPU mask=7 must be latched, not dropped"
         );
         assert_ne!(
-            core.vdp.read_status() & 0x0080,
+            core.vdp.read_status(0) & 0x0080,
             0,
             "status bit 7 (VIP) is set while the interrupt is latched"
         );
@@ -7333,7 +7298,7 @@ mod tests {
         // the fix must latch the VInt across that window rather than dropping
         // it.
         core.cpu.sr.set_interrupt_mask(7);
-        core.vdp.write_control(0x8120, None);
+        core.vdp.write_control(0x8120, 0);
 
         // Step one frame at mask 7: the VInt is raised at V-blank, cannot be
         // taken, and must be latched. Neither PC nor the VIP latch may change
@@ -7393,22 +7358,22 @@ mod tests {
         // and execute it, so the DMA-busy cycle countdown is charged. The
         // transfer is bigger than any single scanline could burn, so the stall
         // remains asserted across a StepScanline call.
-        core.vdp.write_control(0x8F02, None); // autoinc = 2
-        core.vdp.write_control(0x9300, None); // DMA length low  = 0x00
-        core.vdp.write_control(0x9440, None); // DMA length high = 0x40  → length = 0x4000 words
-        core.vdp.write_control(0x9500, None); // DMA src low  = 0x00
-        core.vdp.write_control(0x9600, None); // DMA src mid  = 0x00
-        core.vdp.write_control(0x9700, None); // DMA src high = 0x00 (mode 68K→VRAM)
-        core.vdp.write_control(0x8154, None); // reg 1 = 0x54: DMA enable + VInt (display off)
+        core.vdp.write_control(0x8F02, 0); // autoinc = 2
+        core.vdp.write_control(0x9300, 0); // DMA length low  = 0x00
+        core.vdp.write_control(0x9440, 0); // DMA length high = 0x40  → length = 0x4000 words
+        core.vdp.write_control(0x9500, 0); // DMA src low  = 0x00
+        core.vdp.write_control(0x9600, 0); // DMA src mid  = 0x00
+        core.vdp.write_control(0x9700, 0); // DMA src high = 0x00 (mode 68K→VRAM)
+        core.vdp.write_control(0x8154, 0); // reg 1 = 0x54: DMA enable + VInt (display off)
         // Command word pair: VRAM write + DMA at address 0xE000.
-        core.vdp.write_control(0x4000, None); // hi word: CD1..0 = 01 (VRAM), addr[13..0] = 0x0000
-        core.vdp.write_control(0x0083, None); // lo word: CD5 = 1 (DMA), addr[15..14] = 3 → 0xE000
+        core.vdp.write_control(0x4000, 0); // hi word: CD1..0 = 01 (VRAM), addr[13..0] = 0x0000
+        core.vdp.write_control(0x0083, 0); // lo word: CD5 = 1 (DMA), addr[15..14] = 3 → 0xE000
         // The DMA runs synchronously via the core's execute path; step a couple
         // of instructions to trigger it (LoadRom placed a NOP/bra.s at 0x200).
         let cpu_cycles_before_trigger = core.cpu.cycles;
         // Manually drive the DMA (the core normally does this from step_cpu when
         // dma_pending is observed after an instruction; here we short-circuit).
-        core.execute_vdp_dma();
+        core.execute_vdp_dma(0);
         let cycles_charged = core.vdp.dma_busy_cpu_cycles();
         assert!(
             cycles_charged > 0,

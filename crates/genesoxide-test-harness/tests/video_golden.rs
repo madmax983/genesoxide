@@ -125,7 +125,7 @@ fn check_golden(scene: &str, rendered: &[u8]) {
 /// is present in these tiny ROMs).
 fn base_registers(b: &mut RomBuilder, reg0c: u8, backdrop_index: u8) {
     b.set_register(0x00, 0x04); // Mode 1: no H-int
-    b.set_register(0x01, 0x40); // Mode 2: display on, no VInt, no DMA
+    b.set_register(0x01, 0x44); // Mode 2: display on, mode 5, no VInt, no DMA
     b.set_register(0x02, 0x30); // Scroll A nametable = 0xC000
     b.set_register(0x03, 0x28); // Window nametable = 0xA000
     b.set_register(0x04, 0x07); // Scroll B nametable = 0xE000
@@ -223,12 +223,13 @@ fn build_shadow_highlight_rom() -> Vec<u8> {
     fill_nametable_32(&mut b, SCROLL_A_NT, &row);
 
     // Operator sprites, 4 cells wide x 1 cell tall (32x8), band y=100..107.
-    // Palette 3. word2 = palette(3<<13) | base_tile.
+    // Palette 3. word2 = priority | palette(3<<13) | base_tile. The sprites over
+    // high-priority columns need priority themselves to act there.
     let y_raw = 100 + 128; // 0x0E4
     // Sprite 0 (C): shadow operator, tiles 2..5, x = 64.
-    write_sprite(&mut b, 0, y_raw, 0, 3, 1, 0x6000 | 2, 64 + 128);
+    write_sprite(&mut b, 0, y_raw, 0, 3, 1, 0xE000 | 2, 64 + 128);
     // Sprite 1 (D): highlight operator, tiles 6..9, x = 96.
-    write_sprite(&mut b, 1, y_raw, 0, 3, 2, 0x6000 | 6, 96 + 128);
+    write_sprite(&mut b, 1, y_raw, 0, 3, 2, 0xE000 | 6, 96 + 128);
     // Sprite 2 (E): highlight operator, tiles 6..9, x = 128, end of list.
     write_sprite(&mut b, 2, y_raw, 0, 3, 0, 0x6000 | 6, 128 + 128);
 
@@ -335,8 +336,8 @@ fn build_window_rom() -> Vec<u8> {
 
     // Window: left side, 10 units. WHP is in 16px units -> boundary at 160px.
     b.set_register(0x11, 0x0A);
-    // Window vertical: full screen (31 cells -> 248 lines, covers 224).
-    b.set_register(0x12, 0x1F);
+    // No whole lines of window: the window covers what either split selects.
+    b.set_register(0x12, 0x00);
 
     b.finish()
 }
@@ -580,7 +581,7 @@ fn build_pal_v30_rom() -> Vec<u8> {
     // H32 (256px).
     base_registers(&mut b, 0x81, 0x00);
     // Enable V30: reg 0x01 = display on (0x40) + M2/V30 (0x08).
-    b.set_register(0x01, 0x48);
+    b.set_register(0x01, 0x4C);
 
     // Red plane at index 1.
     b.set_cram_color(1, 0x000E); // red
@@ -731,7 +732,7 @@ fn build_hint_raster_bands_rom() -> Vec<u8> {
     // Enable interrupts last, after all VRAM/CRAM setup is complete.
     b.set_register(0x00, 0x14); // Mode 1: H-int enable (bit 4) + bit 2
     b.set_register(0x0A, 0x00); // HINT counter = 0 -> fire every line
-    b.set_register(0x01, 0x60); // Mode 2: display on (bit 6) + V-int enable (bit 5)
+    b.set_register(0x01, 0x64); // Mode 2: display on (bit 6), V-int enable (bit 5), mode 5
 
     // Lower the 68000 interrupt mask to 0 so levels 4 and 6 are delivered
     // (supervisor mode is retained). move.w #0x2000, sr.
@@ -814,19 +815,9 @@ fn hint_raster_bands() {
 //
 // Unlike `hint_raster_bands` (strictly per-scanline bands driven from a HINT
 // handler), these scenes drive a color/scroll change from MAINLINE 68000 code
-// running at interrupt mask 0 (< 4). A VDP write issued mid-active-line by the
-// mainline is recorded by the VDP at the beam dot where it landed, so the line
-// is rendered in spans and a single scanline shows two-or-more states. This is
-// the capability that per-line HINT delivery cannot express.
-//
-// Why mainline and not a HINT handler: mid-line register/CRAM/VSRAM writes are
-// recorded ONLY when the 68000 interrupt mask is < 4. Writes at mask >= 4
-// (inside a level-4 HINT / level-6 VINT handler) are treated as whole-line by
-// design, so that `hint_raster_bands` stays byte-identical. The 68000 resets
-// with the mask at 7 (0x2700), so — exactly like a real game before it relies
-// on mainline raster timing, and like `hint_raster_bands` — each ROM lowers the
-// mask to 0 (`move.w #0x2000, sr`) in its prologue. Its write loop then runs at
-// mask 0 throughout, so every write carries a real beam dot.
+// running at interrupt mask 0. A VDP write issued mid-active-line changes the
+// picture from the beam position on, so a single scanline shows two-or-more
+// states. This is the capability that per-line HINT delivery cannot express.
 //
 // Each ROM ends in an INFINITE write loop (not a `bra.s *` spin): the loop runs
 // across every scanline of every frame, so the captured frame (FRAMES-1) shows
@@ -928,8 +919,7 @@ fn build_midline_backdrop_rom() -> Vec<u8> {
     let mut b = RomBuilder::new();
     // H40, backdrop starts at index 0. Display on, no interrupts.
     base_registers(&mut b, 0x81, 0x00);
-    // Lower the CPU interrupt mask to 0 (reset leaves it at 7) so the mainline
-    // write loop's VDP writes are recorded dot-accurately. move.w #0x2000, sr.
+    // Interrupts on, as in a running game. move.w #0x2000, sr.
     b.emit(&[0x46FC, 0x2000]);
 
     // Preload the backdrop palette (CRAM 0..7). No tiles/sprites are written, so
@@ -1007,8 +997,7 @@ fn build_midline_cram_rom() -> Vec<u8> {
     let mut b = RomBuilder::new();
     // H40, backdrop black. Display on, no interrupts.
     base_registers(&mut b, 0x81, 0x00);
-    // Lower the CPU interrupt mask to 0 (reset leaves it at 7) so the mainline
-    // write loop's VDP writes are recorded dot-accurately. move.w #0x2000, sr.
+    // Interrupts on, as in a running game. move.w #0x2000, sr.
     b.emit(&[0x46FC, 0x2000]);
 
     // CRAM index 1 starts red; the loop rewrites it live. Tile 1 is solid color
@@ -1085,32 +1074,24 @@ fn midline_cram_swap() {
 }
 
 // ---------------------------------------------------------------------------
-// Scene 10: mid-line VERTICAL-SCROLL split (VSRAM rewritten mid-scanline)
+// Scene 10: whole-screen vertical scroll is read once per line
 // ---------------------------------------------------------------------------
 //
-// MECHANISM CHOICE: this is a scroll split driven by a mid-line VSRAM write
-// (recorded as `LineChange::Vsram`), not an HSCROLL-table write. Stage 1 does
-// record a VRAM write that lands on the current line's HSCROLL slot, but an
-// HSCROLL split on a horizontally-striped plane produces stripe transitions
-// everywhere, which cannot be distinguished from the split itself. A VERTICAL
-// scroll change instead re-selects the horizontal band the beam samples: on a
-// plane of 8px horizontal color bands, each span between VSRAM writes is a
-// single uniform color, so the split shows as ONE clean interior transition
-// with uniform regions on either side — an unambiguous, programmatically
-// verifiable within-line scroll split. VSRAM writes are recorded cleanly for
-// any full-screen-scroll ROM, so this needs no HSCROLL-slot address matching.
+// The mainline toggles VSRAM[0] between 0 and 8 all the time. In whole-screen
+// mode the VDP reads it at the start of each line, so every line is one colour
+// and the lines differ. (In 2-cell mode it is read along the line; the core's
+// `vdp/line_tests.rs` covers that split.)
 
 /// Colors for the two alternating horizontal bands of the scroll plane.
 const VSCROLL_BAND_A: u16 = 0x000E; // red  (even tile rows)
 const VSCROLL_BAND_B: u16 = 0x0E00; // blue (odd tile rows)
 
-fn build_midline_vscroll_rom() -> Vec<u8> {
+fn build_line_vscroll_rom() -> Vec<u8> {
     let mut b = RomBuilder::new();
     // H40, backdrop black. reg 0x0B = 0x00 -> full-screen vertical scroll (a
     // single VSRAM[0] value drives all of Scroll A). Display on, no interrupts.
     base_registers(&mut b, 0x81, 0x00);
-    // Lower the CPU interrupt mask to 0 (reset leaves it at 7) so the mainline
-    // write loop's VDP writes are recorded dot-accurately. move.w #0x2000, sr.
+    // Interrupts on, as in a running game. move.w #0x2000, sr.
     b.emit(&[0x46FC, 0x2000]);
 
     b.set_cram_color(1, VSCROLL_BAND_A); // red
@@ -1135,9 +1116,7 @@ fn build_midline_vscroll_rom() -> Vec<u8> {
 
     // Infinite mainline loop (mask 0). Each iteration reprograms the VSRAM write
     // address to entry 0, writes the current vertical scroll, then toggles it by
-    // 8 lines (one band). Columns the beam has not yet rendered pick up the new
-    // scroll, so the sampled band — and thus the color — flips part-way across
-    // the scanline. a0 = control port, a1 = data port.
+    // 8 lines (one band). a0 = control port, a1 = data port.
     //
     //   move.w #0x4000, (a0)   ; VSRAM write addr, high command word (index 0)
     //   move.w #0x0010, (a0)   ; ... low command word
@@ -1158,8 +1137,8 @@ fn build_midline_vscroll_rom() -> Vec<u8> {
 }
 
 #[test]
-fn midline_vscroll_split() {
-    let rom = build_midline_vscroll_rom();
+fn vscroll_latches_per_line() {
+    let rom = build_line_vscroll_rom();
     let fb = run_rom_frames(rom, FRAMES);
 
     let red = normal_rgba(VSCROLL_BAND_A); // [255,0,0,255]
@@ -1167,29 +1146,28 @@ fn midline_vscroll_split() {
     assert_eq!(red, [255, 0, 0, 255]);
     assert_eq!(blue, [0, 0, 255, 255]);
 
-    // A mid-line vertical-scroll change re-selects the horizontal band sampled,
-    // so the scanline splits into uniform red/blue regions at interior x.
-    for &y in &[40usize, 100, 160] {
-        assert_midline_split(&fb, y, FRAME_W, "midline_vscroll_split");
-    }
-    // Only the two band colors appear, and both are present on the line.
-    for x in 0..FRAME_W {
-        let p = pixel(&fb, x, 100);
-        assert!(
-            p == red || p == blue,
-            "x={x},y=100 color {p:?} must be a band color (red or blue)"
+    // Every line is a single band colour.
+    let line_color = |y| {
+        let first = pixel(&fb, 0, y);
+        assert!(first == red || first == blue, "line {y}: {first:?}");
+        assert_eq!(
+            distinct_colors_on_row(&fb, y, FRAME_W),
+            1,
+            "line {y} splits"
         );
-    }
+        first
+    };
+    let colors: Vec<_> = (0..FRAME_H).map(line_color).collect();
+    // The scroll does change: with a fixed one, eight-line bands would never
+    // differ inside a band.
     assert!(
-        (0..FRAME_W).any(|x| pixel(&fb, x, 100) == red),
-        "line y=100 must contain the red band"
-    );
-    assert!(
-        (0..FRAME_W).any(|x| pixel(&fb, x, 100) == blue),
-        "line y=100 must contain the blue band"
+        colors
+            .chunks(8)
+            .any(|band| band.iter().any(|c| *c != band[0])),
+        "the scroll writes have no effect"
     );
 
-    check_golden("midline_vscroll_split", &fb);
+    check_golden("vscroll_per_line", &fb);
 }
 
 // ---------------------------------------------------------------------------

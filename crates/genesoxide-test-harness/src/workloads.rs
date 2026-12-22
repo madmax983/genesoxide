@@ -117,7 +117,7 @@ pub fn env_roms() -> Vec<Workload> {
 fn midline_rom() -> Vec<u8> {
     let mut b = RomBuilder::new();
     b.set_register(0x00, 0x04)
-        .set_register(0x01, 0x40)
+        .set_register(0x01, 0x44)
         .set_register(0x07, 0x00)
         .set_register(0x0C, 0x81)
         .set_register(0x0F, 0x02);

@@ -50,6 +50,10 @@ pub const CRAM_MASK: u16 = 0x0EEE;
 /// The largest valid pixel word: white at highlight intensity.
 pub const PIXEL_MAX: u16 = 0x05FF;
 
+/// The lowest bit of each colour level: all that counts while register 0 bit
+/// 2 is clear.
+pub const LOW_LEVEL_BITS: Pixel = 0x0049;
+
 /// Intensity: normal (no shadow/highlight).
 pub const NORMAL: u8 = 0;
 /// Intensity: shadow (half brightness).

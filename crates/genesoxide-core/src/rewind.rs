@@ -33,8 +33,9 @@ use crate::api::{GenesisCoreSnapshot, Mapper};
 use crate::eeprom::Eeprom;
 use crate::rom::SramLayout;
 use crate::scheduler::Region;
-use crate::vdp::{AccessType, ControlState, VdpSnapshot};
+use crate::vdp::{AccessType, ControlState, DmaState, VdpSnapshot};
 use crate::vdp_interlace::InterlaceMode;
+use crate::vdp_sprite::SpriteLine;
 
 /// NTSC frames per second, used to convert history seconds to a frame budget.
 const FRAMES_PER_SECOND: u64 = 60;
@@ -125,7 +126,6 @@ pub struct VdpMeta {
     pub auto_increment: u16,
     pub access_type: Option<AccessType>,
     pub in_vblank: bool,
-    pub in_hblank: bool,
     pub dma_pending: bool,
     pub dma_fill_pending: bool,
     pub h_interrupt_counter: i16,
@@ -138,12 +138,14 @@ pub struct VdpMeta {
     pub sprite_overflow: bool,
     pub sprite_collision: bool,
     pub prev_line_sprite_overflow: bool,
-    pub fifo_len: u8,
-    pub fifo_drain_counter: u16,
     pub addr_latch: Option<u16>,
     pub interlace: Option<InterlaceMode>,
     pub fifo_words: [u16; 4],
     pub fifo_index: u8,
+    pub fifo_ready: [i32; 4],
+    pub dma: DmaState,
+    pub next_sprites: Option<[SpriteLine; 2]>,
+    pub hv_latch: Option<u16>,
 }
 
 impl VdpMeta {
@@ -159,7 +161,6 @@ impl VdpMeta {
             auto_increment: v.auto_increment,
             access_type: v.access_type,
             in_vblank: v.in_vblank,
-            in_hblank: v.in_hblank,
             dma_pending: v.dma_pending,
             dma_fill_pending: v.dma_fill_pending,
             h_interrupt_counter: v.h_interrupt_counter,
@@ -172,12 +173,14 @@ impl VdpMeta {
             sprite_overflow: v.sprite_overflow,
             sprite_collision: v.sprite_collision,
             prev_line_sprite_overflow: v.prev_line_sprite_overflow,
-            fifo_len: v.fifo_len,
-            fifo_drain_counter: v.fifo_drain_counter,
             addr_latch: v.addr_latch,
             interlace: v.interlace,
             fifo_words: v.fifo_words,
             fifo_index: v.fifo_index,
+            fifo_ready: v.fifo_ready,
+            dma: v.dma,
+            next_sprites: v.next_sprites,
+            hv_latch: v.hv_latch,
         }
     }
 
@@ -192,7 +195,6 @@ impl VdpMeta {
         v.auto_increment = self.auto_increment;
         v.access_type = self.access_type;
         v.in_vblank = self.in_vblank;
-        v.in_hblank = self.in_hblank;
         v.dma_pending = self.dma_pending;
         v.dma_fill_pending = self.dma_fill_pending;
         v.h_interrupt_counter = self.h_interrupt_counter;
@@ -205,16 +207,22 @@ impl VdpMeta {
         v.sprite_overflow = self.sprite_overflow;
         v.sprite_collision = self.sprite_collision;
         v.prev_line_sprite_overflow = self.prev_line_sprite_overflow;
-        v.fifo_len = self.fifo_len;
-        v.fifo_drain_counter = self.fifo_drain_counter;
         v.addr_latch = self.addr_latch;
         v.interlace = self.interlace;
         v.fifo_words = self.fifo_words;
         v.fifo_index = self.fifo_index;
+        v.fifo_ready = self.fifo_ready;
+        v.dma = self.dma;
+        v.next_sprites = self.next_sprites;
+        v.hv_latch = self.hv_latch;
     }
 
     const fn estimated_bytes(&self) -> usize {
-        self.cram.len() * 2 + self.vsram.len() * 2 + self.registers.len() + 32
+        self.cram.len() * 2
+            + self.vsram.len() * 2
+            + self.registers.len()
+            + size_of::<[SpriteLine; 2]>()
+            + 64
     }
 }
 
@@ -438,6 +446,8 @@ pub struct FrameDelta {
     pub frame_id: u64,
     pub work_ram_deltas: Vec<ArrayDelta>,
     pub vram_deltas: Vec<ArrayDelta>,
+    /// Changed runs of the VDP's sprite table copy.
+    pub sprite_cache_deltas: Vec<ArrayDelta>,
     pub z80_ram_deltas: Vec<ArrayDelta>,
     /// Byte diff of the cartridge SRAM backing buffer (`sram.data`). Empty when
     /// SRAM is absent/unchanged; a full run is emitted when the buffer length
@@ -470,6 +480,7 @@ impl FrameDelta {
     ) -> Self {
         let work_ram_deltas = diff_array(&before.work_ram, &after.work_ram);
         let vram_deltas = diff_array(&before.vdp.vram, &after.vdp.vram);
+        let sprite_cache_deltas = diff_array(&before.vdp.sprite_cache, &after.vdp.sprite_cache);
         let z80_ram_deltas = diff_array(&before.z80_ram, &after.z80_ram);
         let sram_deltas = diff_array(&before.sram.data, &after.sram.data);
         let eeprom_deltas = diff_array(before.eeprom.data(), after.eeprom.data());
@@ -478,6 +489,7 @@ impl FrameDelta {
         let run_bytes = |ds: &[ArrayDelta]| ds.iter().map(|d| d.data.len()).sum::<usize>();
         let compressed_size = (run_bytes(&work_ram_deltas)
             + run_bytes(&vram_deltas)
+            + run_bytes(&sprite_cache_deltas)
             + run_bytes(&z80_ram_deltas)
             + run_bytes(&sram_deltas)
             + run_bytes(&eeprom_deltas)) as u32;
@@ -486,6 +498,7 @@ impl FrameDelta {
             frame_id: after.frame_count,
             work_ram_deltas,
             vram_deltas,
+            sprite_cache_deltas,
             z80_ram_deltas,
             sram_deltas,
             sram_len: after.sram.data.len() as u32,
@@ -501,6 +514,7 @@ impl FrameDelta {
     pub fn apply(&self, target: &mut GenesisCoreSnapshot) {
         apply_deltas(&mut target.work_ram, &self.work_ram_deltas);
         apply_deltas(&mut target.vdp.vram, &self.vram_deltas);
+        apply_deltas(&mut target.vdp.sprite_cache, &self.sprite_cache_deltas);
         apply_deltas(&mut target.z80_ram, &self.z80_ram_deltas);
         // Resize the SRAM buffer to this frame's length before applying the
         // byte runs so growth/shrink (and an initially-empty buffer) reconstruct
@@ -580,6 +594,7 @@ const fn snapshot_estimated_bytes(s: &GenesisCoreSnapshot) -> usize {
     s.work_ram.len()
         + s.z80_ram.len()
         + s.vdp.vram.len()
+        + s.vdp.sprite_cache.len()
         + s.vdp.cram.len() * 2
         + s.vdp.vsram.len() * 2
         + s.vdp.registers.len()
@@ -1023,8 +1038,9 @@ mod tests {
         target.vdp.sprite_overflow = true;
         target.vdp.sprite_collision = true;
         target.vdp.prev_line_sprite_overflow = true;
-        target.vdp.fifo_len = 3;
-        target.vdp.fifo_drain_counter = 77;
+        target.vdp.fifo_ready = [820, 948, 1076, 352];
+        target.vdp.hv_latch = Some(0x1234);
+        target.vdp.sprite_cache[5] = 0x0A;
         target.vdp.fifo_words = [0x1111, 0x2222, 0x3333, 0x4444];
         target.vdp.fifo_index = 2;
         target.region = Region::Pal;
@@ -1069,8 +1085,9 @@ mod tests {
             recon.vdp.prev_line_sprite_overflow,
             target.vdp.prev_line_sprite_overflow
         );
-        assert_eq!(recon.vdp.fifo_len, target.vdp.fifo_len);
-        assert_eq!(recon.vdp.fifo_drain_counter, target.vdp.fifo_drain_counter);
+        assert_eq!(recon.vdp.fifo_ready, target.vdp.fifo_ready);
+        assert_eq!(recon.vdp.hv_latch, target.vdp.hv_latch);
+        assert_eq!(recon.vdp.sprite_cache, target.vdp.sprite_cache);
         assert_eq!(recon.vdp.fifo_words, target.vdp.fifo_words);
         assert_eq!(recon.vdp.fifo_index, target.vdp.fifo_index);
         assert_eq!(recon.region, target.region);
