@@ -85,9 +85,8 @@ fn busack_granted_clears_only_the_status_bit() {
         0xA1_1100,
         0xFFFF,
     ))));
-    // Bus requested and granted (the Z80 is in reset, so the grant is
-    // immediate).
-    core.z80_arbiter.write_busreq(true, 0, 0);
+    // Bus requested and granted.
+    core.z80_arbiter = Z80Arbiter::from_parts(true, false, 0, false);
     core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0] & 0xFFFF, 0xFEFF);
 }

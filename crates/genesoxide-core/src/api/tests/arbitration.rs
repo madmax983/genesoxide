@@ -169,7 +169,8 @@ fn z80_reset_release_runs_z80_within_the_same_line() {
     // Run a single scanline's worth of the frame loop's body.
     core.vdp.begin_scanline(0);
     let start = core.audio_master_tick;
-    core.step_scanline_with_timing(0, start);
+    let base = core.cpu.cycles;
+    core.run_line_until(0, (start, base), MASTER_TICKS_PER_LINE_H40);
 
     assert_eq!(
         core.work_ram[0], 0x5A,
@@ -224,6 +225,7 @@ fn m68k_z80_area_access_costs_a_wait_state() {
     fn cycles_for(prog: &[u8]) -> u64 {
         let mut core = GenesisCore::new();
         core.execute(Command::LoadRom(rom_with_program(prog)));
+        core.z80_arbiter = Z80Arbiter::from_parts(true, false, 0, false);
         let before = core.cpu.cycles;
         core.step_cpu_at(0, 0, 0);
         core.cpu.cycles - before

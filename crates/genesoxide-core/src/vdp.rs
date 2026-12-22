@@ -21,6 +21,7 @@ use crate::vdp_color::{self, Pixel};
 pub use crate::vdp_command::AccessType;
 use crate::vdp_command::{self, CommandLatch, ControlWrite};
 use crate::vdp_interlace::{FieldState, InterlaceMode};
+use crate::vdp_interrupt;
 use crate::vdp_sprite::{self, SpriteCache, SpriteLine};
 use crate::vdp_timing::{self, LINE_TICKS};
 
@@ -896,8 +897,8 @@ impl Vdp {
         self.vint_pending
     }
 
-    /// Latches the V-interrupt-pending (VIP) flag. Called by the core at the
-    /// start of V-blank when the V-interrupt is enabled.
+    /// Latches the V-interrupt-pending (VIP) flag. Called by the core once per
+    /// frame, whether or not the V-interrupt is enabled.
     pub const fn set_vint_pending(&mut self) {
         self.vint_pending = true;
     }
@@ -912,7 +913,7 @@ impl Vdp {
 
     /// Called at the start of each scanline, before anything else happens in
     /// it: moves the FIFO and DMA times into the new line, continues a fill or
-    /// copy, sets the V-blank flag, and manages the H-interrupt counter.
+    /// copy and sets the V-blank flag.
     ///
     /// V-blank starts with the first line below the picture and ends with the
     /// last line of the frame, on which the VDP already prepares line 0.
@@ -932,33 +933,52 @@ impl Vdp {
         if line == last_line {
             self.find_first_line_sprites();
         }
+    }
 
-        // H-interrupt counter (reg 0x0A) behaviour, per the Genesis Software
-        // Manual / Charles MacDonald VDP notes: the counter is reloaded from
-        // reg 0x0A at the top of the frame (line 0) AND on every VBlank line.
-        // On each active display line it decrements; when it underflows past
-        // zero it reloads and, if H-interrupts are enabled (reg 0 bit 4),
-        // latches an H-interrupt.
-        //
-        // The active/blanking boundary is the frame's latched `frame_height`
-        // (224 in NTSC/V28, 240 in PAL V30, from PR #12's region model), so the
-        // VBlank reload window is `line >= frame_height` — the correct region's
-        // vertical blanking. Reloading throughout VBlank (not only at line 0) is
-        // what makes the first HINT of the next frame land on the correct line:
-        // the counter always re-arms to its programmed period before active
-        // display resumes.
-        if line == 0 || line >= self.frame_height {
-            self.h_interrupt_counter = i16::from(self.registers[0x0A]);
+    /// Clocks the H-interrupt counter for `line` and latches an interrupt if
+    /// it expired, enabled or not (see [`vdp_interrupt::clock_hint_counter`]).
+    ///
+    /// The core calls this at the point of the line where the interrupt
+    /// happens, which is not the same point as [`Vdp::begin_scanline`].
+    pub fn clock_h_interrupt(&mut self, line: u16) {
+        let (counter, fired) = vdp_interrupt::clock_hint_counter(
+            self.h_interrupt_counter as u8,
+            self.registers[0x0A],
+            line,
+            self.frame_height,
+            self.region.total_scanlines(),
+        );
+        self.h_interrupt_counter = i16::from(counter);
+        self.h_interrupt_pending |= fired;
+    }
+
+    /// The interrupt level the VDP drives onto the 68000's IPL lines (0 = none).
+    #[must_use]
+    pub const fn interrupt_level(&self) -> u8 {
+        vdp_interrupt::irq_level(
+            self.registers[0],
+            self.registers[1],
+            self.h_interrupt_pending,
+            self.vint_pending,
+        )
+    }
+
+    /// Clears the latch of the interrupt being driven: the 68000 took it.
+    pub const fn acknowledge_interrupt(&mut self) {
+        (self.h_interrupt_pending, self.vint_pending) = vdp_interrupt::acknowledge(
+            self.registers[1],
+            self.h_interrupt_pending,
+            self.vint_pending,
+        );
+    }
+
+    /// Master ticks from the start of the first blanking line to the V-int.
+    #[must_use]
+    pub const fn vint_delay_ticks(&self) -> u64 {
+        if self.is_h40() {
+            vdp_interrupt::VINT_DELAY_H40
         } else {
-            // Active scanlines (1..active_height): decrement counter.
-            self.h_interrupt_counter -= 1;
-            if self.h_interrupt_counter < 0 {
-                // Counter expired — reload and fire interrupt if enabled.
-                self.h_interrupt_counter = i16::from(self.registers[0x0A]);
-                if self.registers[0] & 0x10 != 0 {
-                    self.h_interrupt_pending = true;
-                }
-            }
+            vdp_interrupt::VINT_DELAY_H32
         }
     }
 
@@ -1478,11 +1498,9 @@ mod tests {
     #[test]
     fn begin_scanline_sets_scanline() {
         let mut vdp = Vdp::new();
-        vdp.registers[0x0A] = 0x0A; // H-interrupt counter reload value
 
         vdp.begin_scanline(0);
         assert_eq!(vdp.scanline(), 0);
-        assert_eq!(vdp.h_interrupt_counter, 10); // Reloaded at line 0
 
         vdp.begin_scanline(42);
         assert_eq!(vdp.scanline(), 42);
@@ -1837,41 +1855,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn h_interrupt_counter_fires_at_zero() {
-        let mut vdp = Vdp::new();
-        vdp.registers[0x0A] = 0x03; // fire every 4 scanlines
-        vdp.registers[0] = 0x10; // enable H-interrupt
-
-        vdp.begin_scanline(0); // counter loaded with 3
-        assert!(!vdp.h_interrupt_pending());
-
-        vdp.begin_scanline(1); // counter = 2
-        assert!(!vdp.h_interrupt_pending());
-
-        vdp.begin_scanline(2); // counter = 1
-        assert!(!vdp.h_interrupt_pending());
-
-        vdp.begin_scanline(3); // counter = 0
-        assert!(!vdp.h_interrupt_pending());
-
-        vdp.begin_scanline(4); // counter was 0, now -1 < 0, fire!
-        assert!(vdp.h_interrupt_pending());
-        vdp.clear_h_interrupt();
-
-        vdp.begin_scanline(5); // counter reloaded to 3, decremented to 2
-        assert!(!vdp.h_interrupt_pending());
+    /// Runs whole frames of line clocks and returns the lines that latched an
+    /// H-interrupt in the last one.
+    fn hint_lines(vdp: &mut Vdp) -> Vec<u16> {
+        let mut fired = Vec::new();
+        for _ in 0..2 {
+            fired.clear();
+            for line in 0..vdp.region.total_scanlines() {
+                vdp.begin_scanline(line);
+                vdp.clock_h_interrupt(line);
+                if vdp.h_interrupt_pending() {
+                    fired.push(line);
+                    vdp.clear_h_interrupt();
+                }
+            }
+        }
+        fired
     }
 
     #[test]
-    fn h_interrupt_disabled_does_not_fire() {
+    fn h_interrupt_fires_on_the_programmed_line() {
         let mut vdp = Vdp::new();
-        vdp.registers[0x0A] = 0x00; // fire every scanline
-        vdp.registers[0] = 0x00; // H-interrupt DISABLED
+        vdp.registers[0x0A] = 0x03;
+        vdp.registers[0] = 0x10;
+        // Regression: the first interrupt used to come one line later.
+        assert_eq!(hint_lines(&mut vdp)[..3], [3, 7, 11]);
+        vdp.registers[0x0A] = 0;
+        assert_eq!(hint_lines(&mut vdp), (0..=224).collect::<Vec<_>>());
+    }
 
+    #[test]
+    fn disabled_h_interrupt_is_latched_until_enabled() {
+        let mut vdp = Vdp::new();
+        vdp.registers[0x0A] = 0;
         vdp.begin_scanline(0);
-        vdp.begin_scanline(1); // would fire if enabled
-        assert!(!vdp.h_interrupt_pending());
+        vdp.clock_h_interrupt(0);
+        assert!(vdp.h_interrupt_pending());
+        assert_eq!(vdp.interrupt_level(), 0);
+        vdp.registers[0] = 0x10;
+        assert_eq!(vdp.interrupt_level(), 4);
+        vdp.acknowledge_interrupt();
+        assert_eq!(vdp.interrupt_level(), 0);
     }
 
     // ---- HV counter tests ----
@@ -1894,37 +1918,18 @@ mod tests {
     }
 
     #[test]
-    fn h_interrupt_counter_reloads_during_vblank() {
+    fn h_interrupt_counter_reloads_on_the_last_line_only() {
         let mut vdp = Vdp::new();
-        vdp.registers[0x0A] = 0x05; // HINT period
-        vdp.registers[0] = 0x10; // enable H-interrupt
-
-        // Run through several active lines so the counter is mid-count (not at
-        // its reload value).
-        vdp.begin_scanline(0); // reload -> 5
-        vdp.begin_scanline(1); // -> 4
-        vdp.begin_scanline(2); // -> 3
-        assert_eq!(
-            vdp.h_interrupt_counter, 3,
-            "counter should be decremented mid-frame"
-        );
-
-        // Enter VBlank (line >= ACTIVE_SCANLINES): the counter must reload from
-        // reg 0x0A even though we never hit line 0.
-        vdp.begin_scanline(ACTIVE_SCANLINES);
-        assert_eq!(
-            vdp.h_interrupt_counter,
-            i16::from(vdp.registers[0x0A]),
-            "H-interrupt counter should reload from reg 0x0A during VBlank"
-        );
-
-        // A change to reg 0x0A during VBlank takes effect on the next VBlank line.
+        vdp.registers[0x0A] = 0x05;
+        vdp.h_interrupt_counter = 3;
+        for line in ACTIVE_SCANLINES..261 {
+            vdp.clock_h_interrupt(line);
+            assert_eq!(vdp.h_interrupt_counter, 3);
+        }
+        // The last line takes the value the register holds by then.
         vdp.registers[0x0A] = 0x07;
-        vdp.begin_scanline(ACTIVE_SCANLINES + 10);
-        assert_eq!(
-            vdp.h_interrupt_counter, 0x07,
-            "reload during VBlank tracks the current reg 0x0A value"
-        );
+        vdp.clock_h_interrupt(261);
+        assert_eq!(vdp.h_interrupt_counter, 7);
     }
 
     // ---- Status register completeness tests ----
@@ -3095,10 +3100,8 @@ mod tests {
         // finished frame reported 240 rows, 16 of them never rendered.
         vdp.h_interrupt_counter = 2;
         vdp.begin_scanline(230);
-        assert_eq!(
-            vdp.h_interrupt_counter, 5,
-            "VBlank line reloads the counter"
-        );
+        vdp.clock_h_interrupt(230);
+        assert_eq!(vdp.h_interrupt_counter, 2, "not an active line");
         assert_eq!(vdp.framebuffer_height(), 224);
         assert_eq!(vdp.framebuffer().len(), 320 * 224 * 4);
 
@@ -3112,16 +3115,19 @@ mod tests {
     #[test]
     fn v30_disabled_mid_frame_keeps_lines_active_until_frame_end() {
         let mut vdp = pal_vdp_with_hint(true, 0xFF);
+        vdp.h_interrupt_counter = 0xFF;
         vdp.begin_scanline(0);
+        vdp.clock_h_interrupt(0);
         assert_eq!(vdp.frame_height(), 240);
         vdp.write_control(0x8100 | 0x44, 0); // back to V28 at line 0
         for line in 1..=230 {
             vdp.begin_scanline(line);
+            vdp.clock_h_interrupt(line);
         }
         // Line 230 is still active display in this V30 frame.
         vdp.draw_scanline(230);
         assert!(vdp.line.is_open());
-        assert_eq!(vdp.h_interrupt_counter, 0xFF - 230);
+        assert_eq!(vdp.h_interrupt_counter, 0xFF - 231);
         vdp.render_scanline(230);
         assert_eq!(vdp.framebuffer_height(), 240);
 

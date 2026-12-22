@@ -97,12 +97,12 @@ espflash flash --monitor --chip esp32s3 \
 The monitor shows lines like
 
 ```text
-window 1: frames 60: mean 41.2 ms, min 40.1 ms, max 45.0 ms, 40% of real time, 60 over 16.6 ms, rows 20160, checksum c61816d5
+window 1: frames 60: mean 41.2 ms, min 40.1 ms, max 45.0 ms, 40% of real time, 60 over 16.6 ms, rows 20160, checksum ec209107
 ```
 
 and the host twin prints the expected checksums:
-`cargo run -p genesoxide-esp32s3 --release` (window 1: `c61816d5`,
-window 2: `f5f90fa1`). On the CI-class x86 container the host twin runs a
+`cargo run -p genesoxide-esp32s3 --release` (window 1: `ec209107`,
+window 2: `d2d3b019`). On the CI-class x86 container the host twin runs a
 scene frame in about 1.6 ms (1,020% of real time).
 
 ## Consequences

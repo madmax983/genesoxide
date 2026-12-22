@@ -647,15 +647,13 @@ fn pal_v30_240_lines() {
 // 0), the whole screen shows the backdrop, so the result is a stack of 14
 // solid horizontal color bands, each 16 scanlines tall.
 //
-// GRANULARITY NOTE: HINT delivery in this core is line-granular (documented in
-// the VDP HINT-delivery comment in `api.rs` / Commit 3 — the handler's register
-// writes land in the hblank *between* rendered lines, not mid-line). A true
-// MID-LINE split (two colors within a single scanline) is therefore NOT
-// representable at the current documented granularity and is deliberately out
-// of scope for this scene; the bands here are strictly per-scanline.
+// GRANULARITY NOTE: the interrupt comes at the start of the line's H-blank and
+// this handler writes register 0x07 before the picture starts, so each write
+// changes the whole of the line its interrupt belongs to.
 
 /// Backdrop colors preloaded into CRAM entries 0..13. The HINT handler selects
-/// entry `scanline / 16`, so band `b` (lines `16b..16b+15`) shows `BAND_COLORS[b]`.
+/// entry `(scanline + 1) / 16`, so band `b` (lines `16b-1..=16b+14`) shows
+/// `BAND_COLORS[b]`.
 const BAND_COLORS: [u16; 14] = [
     0x0000, // 0  black
     0x000E, // 1  red
@@ -673,7 +671,7 @@ const BAND_COLORS: [u16; 14] = [
     0x0880, // 13 dim cyan
 ];
 
-/// Height of each color band, in scanlines (= the HINT handler's `line / 16`).
+/// Height of each color band, in scanlines (the HINT handler's `count / 16`).
 const BAND_HEIGHT: usize = 16;
 
 fn build_hint_raster_bands_rom() -> Vec<u8> {
@@ -748,13 +746,11 @@ fn hint_raster_bands() {
 
     // Expected backdrop color for scanline `y`.
     //
-    // HINT delivery is line-granular: the handler for scanline L runs during
-    // L's hblank and its reg 0x07 write takes effect on the NEXT rendered line.
-    // The net result is a one-line lag — band 0 covers lines 0..=16 (line 0 has
-    // no HINT, then the first 16 HINTs still select index 0), and band `b`
-    // (b >= 1) covers lines `16b+1..=16b+16`. So the band index is
-    // `(y - 1) / 16` for y >= 1, and 0 at y = 0.
-    let band_of = |y: usize| if y == 0 { 0 } else { (y - 1) / BAND_HEIGHT };
+    // The H-int counter is reloaded on the last line of the frame, so with
+    // reg 0x0A = 0 the first HINT belongs to line 0 (ADR 0019). Its handler
+    // runs in the H-blank before line 0's picture, so `y + 1` HINTs have been
+    // handled when line `y` is drawn.
+    let band_of = |y: usize| (y + 1) / BAND_HEIGHT;
     let expected_at = |y: usize| normal_rgba(BAND_COLORS[band_of(y)]);
 
     // Sanity on a couple of band colors.
@@ -793,18 +789,13 @@ fn hint_raster_bands() {
         "band 2 (y=40) and band 12 (y=200) are different colors"
     );
 
-    // The band-0/band-1 boundary lands exactly at the 16-line HINT step (with
-    // the one-line delivery lag): the last line of band 0 (y=16) still shows
-    // band 0's color, the first line of band 1 (y=17) shows band 1's color.
-    assert_eq!(band_of(16), 0, "model: y=16 is band 0");
-    assert_eq!(band_of(17), 1, "model: y=17 is band 1");
-    assert_eq!(pixel(&fb, 160, 16), expected_at(16), "y=16 is still band 0");
-    assert_eq!(pixel(&fb, 160, 17), expected_at(17), "y=17 is band 1");
-    assert_ne!(
-        pixel(&fb, 160, 16),
-        pixel(&fb, 160, 17),
-        "the band boundary falls between y=16 and y=17"
-    );
+    // The band-0/band-1 boundary: the 16th HINT belongs to line 15, and all of
+    // that line shows the new colour.
+    assert_eq!((band_of(14), band_of(15)), (0, 1));
+    for x in [0, 160, 319] {
+        assert_eq!(pixel(&fb, x, 14), expected_at(14), "y=14 is still band 0");
+        assert_eq!(pixel(&fb, x, 15), expected_at(15), "y=15 is band 1");
+    }
 
     check_golden("hint_raster_bands", &fb);
 }

@@ -32,6 +32,7 @@ pub mod vdp_color;
 pub mod vdp_command;
 pub mod vdp_dma;
 pub mod vdp_interlace;
+pub mod vdp_interrupt;
 pub mod vdp_layers;
 pub mod vdp_pattern;
 pub mod vdp_plane;

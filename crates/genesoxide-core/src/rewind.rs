@@ -241,6 +241,10 @@ pub struct ScalarState {
     pub z80_tick_lead: u64,
     #[serde(default)]
     pub m68k_bus_stall: u64,
+    #[serde(default)]
+    pub m68k_refresh_at: u64,
+    #[serde(default)]
+    pub irq_delay: bool,
     pub frame_count: u64,
     pub speed_permille: u16,
     pub paused: bool,
@@ -272,6 +276,8 @@ impl ScalarState {
             z80_busack_remaining: s.z80_busack_remaining,
             z80_tick_lead: s.z80_tick_lead,
             m68k_bus_stall: s.m68k_bus_stall,
+            m68k_refresh_at: s.m68k_refresh_at,
+            irq_delay: s.irq_delay,
             frame_count: s.frame_count,
             speed_permille: s.speed_permille,
             paused: s.paused,
@@ -298,6 +304,8 @@ impl ScalarState {
         s.z80_busack_remaining = self.z80_busack_remaining;
         s.z80_tick_lead = self.z80_tick_lead;
         s.m68k_bus_stall = self.m68k_bus_stall;
+        s.m68k_refresh_at = self.m68k_refresh_at;
+        s.irq_delay = self.irq_delay;
         s.frame_count = self.frame_count;
         s.speed_permille = self.speed_permille;
         s.paused = self.paused;
@@ -1032,7 +1040,9 @@ mod tests {
         // Build a target frame in which every one of the new fields differs
         // from the keyframe.
         let mut target = keyframe.clone();
-        target.vdp.vint_pending = true;
+        target.vdp.vint_pending = !keyframe.vdp.vint_pending;
+        target.m68k_refresh_at = 9_999;
+        target.irq_delay = true;
         target.vdp.dma_busy_cpu_cycles = 12_345;
         target.vdp.region = Region::Pal;
         target.vdp.sprite_overflow = true;
@@ -1074,6 +1084,8 @@ mod tests {
         // Every new field must reconstruct to the target value, not the stale
         // keyframe value.
         assert_eq!(recon.vdp.vint_pending, target.vdp.vint_pending);
+        assert_eq!(recon.m68k_refresh_at, target.m68k_refresh_at);
+        assert_eq!(recon.irq_delay, target.irq_delay);
         assert_eq!(
             recon.vdp.dma_busy_cpu_cycles,
             target.vdp.dma_busy_cpu_cycles

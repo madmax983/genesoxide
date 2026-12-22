@@ -45,11 +45,13 @@ audio is generated, not silent.
 
 - Z80 CPU: full instruction set, validated per-opcode against the
   SingleStepTests/z80 suite (see `genesoxide-test-harness --test z80_suite`).
-  VBlank /INT is asserted to the Z80 for one scanline per frame.
+  VBlank /INT is asserted to the Z80 from the V-int point (788/770 master clocks into the first
+  blanking line) to the end of that line.
 - Z80/68000 bus arbitration (`z80_arbiter.rs`): the Z80 runs in lockstep with
   the 68000 (`GenesisCore::sync_z80_to`, called before every 68000 instruction
   and at each line end) and only while it owns its bus. BUSACK latency is
-  modeled (≤ 5 Z80 T-states); banked-window and Z80-area accesses cost wait
+  modeled (≤ 5 Z80 T-states); a Z80 held in reset never grants, and without the bus 68000
+  accesses to the Z80 area are open bus / lost (ADR 0019); banked-window and Z80-area accesses cost wait
   states. See `docs/adr/0001-z80-bus-arbitration.md`.
 - Open bus (`open_bus.rs`): undriven 68000 reads return the last prefetched
   word (the word at the PC after the current instruction's words), as in
@@ -85,10 +87,15 @@ audio is generated, not silent.
   `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
   allocation behaves exactly like an eager buffer),
   `verus/frame_stats.rs` (firmware frame-time statistics: counters describe the recorded times,
-  min ≤ mean ≤ max, real-time percentage ≥ 100 exactly at full speed) and
+  min ≤ mean ≤ max, real-time percentage ≥ 100 exactly at full speed),
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
   their specs, so a load reaches `restore` only with correctly sized buffers; supported version
-  range and migration-chain start).
+  range and migration-chain start) and `verus/vdp_interrupt.rs` (interrupt level, acknowledge
+  clears exactly the driven interrupt, H-int counter).
+- Interrupts (`vdp_interrupt.rs`): events always latch; the enable bits only gate the level. The
+  H counter reloads on the frame's last line (first H-int on line N = reg 0x0A). `TAS` does not
+  write back on the console bus. 68000 word accesses to Z80 RAM move one byte. The 68000 loses 2
+  cycles per 126 to refresh. See `docs/adr/0019-cpu-bus-and-interrupt-parity.md`.
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -139,7 +146,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cart_sram`, `save_state` and the firmware's `stats` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cart_sram`, `save_state` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the
