@@ -84,6 +84,25 @@ pub enum RegionSetting {
     Pal,
 }
 
+/// Device plugged into a controller port (TOML `port1` / `port2` fields).
+///
+/// Mirrors the core's `PortDevice`, like [`RegionSetting`] does its region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PortSetting {
+    /// Nothing.
+    None,
+    /// One control pad (default).
+    #[default]
+    Pad,
+    /// Sega Team Player with four pads.
+    TeamPlayer,
+    /// EA 4-Way Play with four pads. It fills both ports.
+    FourWayPlay,
+    /// Sega Mega Mouse, driven by the host's mouse.
+    Mouse,
+}
+
 /// Desktop frontend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
@@ -103,15 +122,20 @@ pub struct DesktopConfig {
     /// file is written next to the ROM.
     #[serde(default)]
     pub saves_dir: Option<String>,
-    /// Whether controller port 1 has a 6-button pad (`false` = 3-button).
-    /// Mirrors the core's pad-type notion locally so this crate does not depend
-    /// on `genesoxide-core`; the desktop frontend maps it into
-    /// `Command::SetPadType`.
-    #[serde(default = "default_true")]
-    pub pad1_six_button: bool,
-    /// Whether controller port 2 has a 6-button pad (`false` = 3-button).
-    #[serde(default = "default_true")]
-    pub pad2_six_button: bool,
+    /// Device on controller port 1: `pad`, `none`, `team-player`,
+    /// `four-way-play` or `mouse`.
+    #[serde(default)]
+    pub port1: PortSetting,
+    /// Device on controller port 2.
+    #[serde(default)]
+    pub port2: PortSetting,
+    /// Whether the pads on port 1 have six buttons. Unset, each game gets a
+    /// 6-button pad if its ROM header lists one and a 3-button pad otherwise.
+    #[serde(default)]
+    pub pad1_six_button: Option<bool>,
+    /// Whether the pads on port 2 have six buttons.
+    #[serde(default)]
+    pub pad2_six_button: Option<bool>,
     /// Console region: `auto` (detect from ROM header), `ntsc`, or `pal`.
     #[serde(default)]
     pub region: RegionSetting,
@@ -125,8 +149,10 @@ impl Default for DesktopConfig {
             audio_enabled: false,
             step_mode: default_step_mode(),
             saves_dir: None,
-            pad1_six_button: default_true(),
-            pad2_six_button: default_true(),
+            port1: PortSetting::default(),
+            port2: PortSetting::default(),
+            pad1_six_button: None,
+            pad2_six_button: None,
             region: RegionSetting::default(),
         }
     }
@@ -134,10 +160,6 @@ impl Default for DesktopConfig {
 
 const fn default_scale() -> u32 {
     3
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 fn default_step_mode() -> String {
@@ -241,19 +263,36 @@ mod tests {
     }
 
     #[test]
-    fn pad_type_defaults_to_six_button_and_parses() {
+    fn pad_type_defaults_to_the_rom_header_and_parses() {
         let config = GenesisConfig::default();
-        assert!(config.desktop.pad1_six_button);
-        assert!(config.desktop.pad2_six_button);
+        assert_eq!(config.desktop.pad1_six_button, None);
 
         let toml = r"
             [desktop]
             pad1_six_button = false
         ";
         let config: GenesisConfig = toml::from_str(toml).unwrap();
-        assert!(!config.desktop.pad1_six_button);
-        // Unspecified port keeps the six-button default.
-        assert!(config.desktop.pad2_six_button);
+        assert_eq!(config.desktop.pad1_six_button, Some(false));
+        assert_eq!(config.desktop.pad2_six_button, None);
+    }
+
+    #[test]
+    fn ports_default_to_pads_and_parse() {
+        let config = GenesisConfig::default();
+        assert_eq!(config.desktop.port1, PortSetting::Pad);
+
+        for (name, setting) in [
+            ("none", PortSetting::None),
+            ("pad", PortSetting::Pad),
+            ("team-player", PortSetting::TeamPlayer),
+            ("four-way-play", PortSetting::FourWayPlay),
+            ("mouse", PortSetting::Mouse),
+        ] {
+            let toml = format!("[desktop]\nport2 = \"{name}\"");
+            let config: GenesisConfig = toml::from_str(&toml).unwrap();
+            assert_eq!(config.desktop.port1, PortSetting::Pad);
+            assert_eq!(config.desktop.port2, setting);
+        }
     }
 
     #[test]

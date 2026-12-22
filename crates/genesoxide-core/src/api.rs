@@ -7,16 +7,15 @@
 use alloc::borrow::Cow;
 
 use crate::bus;
-pub use crate::cart_sram::CartSram;
-use crate::cart_sram::SSF_SRAM_ENABLE_ADDR;
+use crate::cartridge::{CartSram, Cartridge, Eeprom};
 use crate::cpu::execute::Bus;
 use crate::cpu::{self, Cpu};
-use crate::eeprom::Eeprom;
-use crate::io::ControllerPort;
+use crate::io::{ControllerPort, Controllers, MAX_PLAYERS, SharedIo};
 use crate::math;
 use crate::open_bus::OpenBus;
 use crate::prelude::*;
 use crate::psg;
+use crate::region;
 use crate::rewind;
 use crate::rom::{self, RomHeader};
 use crate::save_state::{self, SaveStateError};
@@ -104,9 +103,10 @@ const LEGACY_YM_CUTOFF_HZ: f32 = 14_000.0;
 const DEFAULT_PSG_MIX: f32 = 0.22;
 const MAX_POST_DELAY_SAMPLES: usize = 4;
 
+pub use crate::cartridge::Mapper;
 /// Genesis controller button (re-exported from io module).
 pub use crate::io::Button;
-pub use crate::io::PadType;
+pub use crate::io::{PadType, PortDevice};
 
 /// Post-mix analog/capture profile applied after raw YM2612/PSG synthesis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1135,15 +1135,25 @@ pub enum Command {
     StepScanline,
     /// Execute one full frame.
     StepFrame,
-    /// Set controller state from raw bitmask.
+    /// Set the buttons a player holds from a raw bitmask ([`Button::mask`]).
+    ///
+    /// `port` is the player, from 0: the pads on port 1 in order, then those on
+    /// port 2, then a J-Cart's two. With one pad per port it is the port.
     SetControllerState { port: u8, buttons: u16 },
-    /// Press a single button.
+    /// Press one of a player's buttons (`port` as in `SetControllerState`).
+    /// On a mouse, B, C and A are the left, right and middle buttons.
     PressButton { port: u8, button: Button },
-    /// Release a single button.
+    /// Release one of a player's buttons.
     ReleaseButton { port: u8, button: Button },
-    /// Select the physical pad type on a port (`true` = 6-button, `false` =
-    /// 3-button).
-    SetPadType { port: u8, six_button: bool },
+    /// Choose a player's pad type. `None` (the default) follows the ROM header:
+    /// a 6-button pad if the game lists it, else a 3-button one, because some
+    /// older games misread a 6-button pad.
+    SetPadType { port: u8, pad_type: Option<PadType> },
+    /// Plug a device into controller port 0 or 1. The 4-Way Play takes both.
+    ConnectDevice { port: u8, device: PortDevice },
+    /// Move the mouse on controller port 0 or 1 by screen pixels (right and
+    /// down positive).
+    MoveMouse { port: u8, dx: i32, dy: i32 },
     /// Override the console region (`None` = auto-detect from the ROM header).
     /// Applied immediately: the effective region and version register update to
     /// reflect the override (or fall back to the loaded header when cleared).
@@ -1196,94 +1206,6 @@ pub enum CoreQuery {
     /// Current framebuffer dimensions `(width, height)` in pixels. Width tracks
     /// the horizontal mode (320 in H40, 256 in H32); height is always 224.
     FramebufferDimensions,
-}
-
-/// Base address of the SSF2 (Sega) bank-register block. The odd bytes
-/// 0xA130F3, F5, F7, F9, FB, FD, FF select the physical bank mapped into
-/// windows 1..=7 of the 4MB cartridge window. (0xA130F1 is the SRAM-enable
-/// register handled separately.)
-const SSF2_BANK_BASE: u32 = 0x00A1_30F1;
-/// Size of one SSF2 window / physical bank (512KB).
-const SSF2_BANK_SIZE: usize = 0x8_0000;
-
-/// Cartridge address mapper. Decides how a 68000 cartridge-window address
-/// (0x000000–0x3FFFFF) maps onto the flat ROM backing store.
-///
-/// - `Flat`: plain 4MB-masked pass-through (all ROMs ≤4MB).
-/// - `Ssf2`: the Sega/SSF2 >4MB banking scheme. The 4MB window is divided
-///   into eight 512KB windows; window 0 is fixed to physical bank 0, windows
-///   1..=7 are steered by the odd 0xA130F3..0xA130FF byte registers, letting an
-///   up-to-8MB ROM be paged into 0x080000–0x3FFFFF.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Mapper {
-    /// Flat 4MB-masked ROM (no banking).
-    #[default]
-    Flat,
-    /// SSF2 (Sega) bank mapper; `banks[w]` is the physical bank in window `w`.
-    Ssf2 {
-        /// Physical 512KB bank selected for each of the 8 windows.
-        banks: [u8; 8],
-    },
-}
-
-impl Mapper {
-    /// Default identity bank table for a freshly powered SSF2 cartridge.
-    const SSF2_DEFAULT_BANKS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-
-    /// Chooses a mapper for a ROM of the given length. ROMs larger than 4MB
-    /// use the SSF2 banker; everything else stays flat.
-    #[must_use]
-    const fn for_rom(rom_len: usize) -> Self {
-        if rom_len > 0x40_0000 {
-            Self::Ssf2 {
-                banks: Self::SSF2_DEFAULT_BANKS,
-            }
-        } else {
-            Self::Flat
-        }
-    }
-
-    /// Translates a 68000 cartridge-window address into a physical offset into
-    /// the flat ROM backing store.
-    #[must_use]
-    const fn rom_offset(&self, addr: u32) -> usize {
-        match self {
-            Self::Flat => (addr & 0x3F_FFFF) as usize,
-            Self::Ssf2 { banks } => {
-                let window = ((addr >> 19) & 0x7) as usize;
-                let bank = banks[window] as usize;
-                bank * SSF2_BANK_SIZE + (addr & 0x7_FFFF) as usize
-            }
-        }
-    }
-
-    /// Handles a byte write to a bank-select register (0xA130F3..0xA130FF, odd
-    /// addresses). Returns `true` if `addr` was a bank register (and was
-    /// consumed), `false` otherwise. A no-op on a `Flat` mapper.
-    const fn write_bank_register(&mut self, addr: u32, val: u8) -> bool {
-        // Windows 1..=7 live at 0xA130F3, F5, F7, F9, FB, FD, FF.
-        if addr <= SSF2_BANK_BASE || addr > SSF2_BANK_BASE + 14 || (addr & 1) == 0 {
-            return false;
-        }
-        let window = ((addr - SSF2_BANK_BASE) / 2) as usize; // 1..=7
-        if let Self::Ssf2 { banks } = self {
-            banks[window] = val;
-        }
-        true
-    }
-
-    /// Restores default (power-on) bank assignments.
-    const fn reset(&mut self) {
-        if let Self::Ssf2 { banks } = self {
-            *banks = Self::SSF2_DEFAULT_BANKS;
-        }
-    }
-}
-
-/// Reads a single ROM byte through the active mapper, matching the flat path's
-/// out-of-range behavior (reads past the end of ROM return 0).
-fn rom_read_byte(rom: &[u8], mapper: &Mapper, addr: u32) -> u8 {
-    rom.get(mapper.rom_offset(addr)).copied().unwrap_or(0)
 }
 
 /// A complete, serializable snapshot of the deterministic emulation state.
@@ -1353,14 +1275,18 @@ pub struct GenesisCoreSnapshot {
     pub port1: ControllerPort,
     /// Controller port 2.
     pub port2: ControllerPort,
+    /// Controller state both ports share. Defaults for save states written
+    /// before multitaps existed.
+    #[serde(default)]
+    pub io: SharedIo,
     /// Frame counter.
     pub frame_count: u64,
     /// Emulation speed in permille.
     pub speed_permille: u16,
     /// Whether emulation is paused.
     pub paused: bool,
-    /// Cartridge address mapper (bank state). Defaults to `Flat` for old save
-    /// states written before the mapper field existed.
+    /// Cartridge bank state. Defaults to the power-on banks for old save
+    /// states written before the field existed.
     #[serde(default)]
     pub mapper: Mapper,
     /// Effective console region. Defaults to NTSC for save states written
@@ -1722,24 +1648,19 @@ pub struct GenesisCore {
     vdp: Vdp,
     /// Cycle scheduler.
     scheduler: Scheduler,
-    /// Controller port 1.
-    port1: ControllerPort,
-    /// Controller port 2.
-    port2: ControllerPort,
-    /// Cartridge ROM data: an owned copy ([`Command::LoadRom`]) or a borrowed
-    /// image ([`Command::LoadStaticRom`]). Read-only either way.
-    rom: Cow<'static, [u8]>,
-    /// CRC-32 of `rom`, computed at load. Save states record it so a state is
+    /// Controller I/O chip and everything plugged into it.
+    io: Controllers,
+    /// Each player's chosen pad type (`None` = the ROM header's).
+    pad_types: [Option<PadType>; MAX_PLAYERS as usize],
+    /// The loaded cartridge.
+    cart: Cartridge,
+    /// Checksum computed over the ROM.
+    rom_checksum: u16,
+    /// CRC-32 of the ROM, computed at load. Save states record it so a state is
     /// only ever loaded into the game it was taken from.
     rom_crc: u32,
-    /// Cartridge address mapper (flat or SSF2 >4MB banker).
-    mapper: Mapper,
     /// Parsed ROM header (if loaded).
     rom_header: Option<RomHeader>,
-    /// Cartridge backup RAM (battery save) state.
-    sram: CartSram,
-    /// Serial EEPROM (I2C 24Cxx) save state, if the cart uses one.
-    eeprom: Eeprom,
     /// 64KB work RAM.
     work_ram: Box<[u8; 0x10000]>,
     /// Z80 CPU.
@@ -2041,14 +1962,12 @@ impl GenesisCore {
             cpu: Cpu::new(),
             vdp: Vdp::with_rgba_output(options.rgba_framebuffer),
             scheduler: Scheduler::new(),
-            port1: ControllerPort::new(),
-            port2: ControllerPort::new(),
-            rom: Cow::Borrowed(&[]),
+            io: Controllers::new(),
+            pad_types: [None; MAX_PLAYERS as usize],
+            cart: Cartridge::empty(),
+            rom_checksum: 0,
             rom_crc: 0,
-            mapper: Mapper::Flat,
             rom_header: None,
-            sram: CartSram::empty(),
-            eeprom: Eeprom::empty(),
             work_ram: zeroed_box(),
             z80: z80::Z80::new(),
             z80_ram: zeroed_box(),
@@ -2150,22 +2069,27 @@ impl GenesisCore {
             Command::StepScanline => self.step_scanline(),
             Command::StepFrame => self.step_frame(),
             Command::SetControllerState { port, buttons } => {
-                self.controller_port_mut(port).set_buttons(buttons);
+                self.io.set_buttons(port, self.cart.has_jcart(), buttons);
             }
             Command::PressButton { port, button } => {
-                self.controller_port_mut(port).press(button);
+                self.io
+                    .set_button(port, self.cart.has_jcart(), button, true);
             }
             Command::ReleaseButton { port, button } => {
-                self.controller_port_mut(port).release(button);
+                self.io
+                    .set_button(port, self.cart.has_jcart(), button, false);
             }
-            Command::SetPadType { port, six_button } => {
-                let pad_type = if six_button {
-                    PadType::SixButton
-                } else {
-                    PadType::ThreeButton
-                };
-                self.controller_port_mut(port).set_pad_type(pad_type);
+            Command::SetPadType { port, pad_type } => {
+                if let Some(choice) = self.pad_types.get_mut(usize::from(port)) {
+                    *choice = pad_type;
+                    self.apply_pad_types();
+                }
             }
+            Command::ConnectDevice { port, device } => {
+                self.io.connect(port, device);
+                self.apply_pad_types();
+            }
+            Command::MoveMouse { port, dx, dy } => self.io.move_mouse(port, dx, dy),
             Command::SetRegionOverride(region) => {
                 self.region_override = region;
                 self.apply_region();
@@ -2271,31 +2195,31 @@ impl GenesisCore {
     /// header-less cart until the game enables or writes its SRAM window.
     #[must_use]
     pub fn sram(&self) -> &[u8] {
-        &self.sram.data
+        &self.cart.sram.data
     }
 
     /// Returns true if the loaded ROM declares battery-backed SRAM.
     #[must_use]
     pub const fn has_battery_sram(&self) -> bool {
-        self.sram.has_battery
+        self.cart.sram.has_battery
     }
 
     /// Returns true if the SRAM should be persisted to disk (battery-backed,
     /// or a header-less buffer that has actually been written).
     #[must_use]
     pub const fn sram_worth_saving(&self) -> bool {
-        self.sram.worth_saving()
+        self.cart.sram.worth_saving()
     }
 
     /// Returns true if SRAM has been written since the last `clear_sram_dirty`.
     #[must_use]
     pub const fn sram_is_dirty(&self) -> bool {
-        self.sram.dirty
+        self.cart.sram.dirty
     }
 
     /// Clears the SRAM dirty flag (call after flushing the save to disk).
     pub const fn clear_sram_dirty(&mut self) {
-        self.sram.dirty = false;
+        self.cart.sram.dirty = false;
     }
 
     /// Loads persisted SRAM bytes into the cartridge backup RAM.
@@ -2304,41 +2228,41 @@ impl GenesisCore {
     /// short buffer leaves the remaining bytes zeroed. Does not mark the SRAM
     /// dirty (the on-disk copy is already current).
     pub fn load_sram(&mut self, bytes: &[u8]) {
-        self.sram.load(bytes);
+        self.cart.sram.load(bytes);
     }
 
     /// Returns the serial-EEPROM contents (empty when the cart has no EEPROM).
     #[must_use]
     pub fn eeprom_data(&self) -> &[u8] {
-        self.eeprom.data()
+        self.cart.eeprom.data()
     }
 
     /// Returns true if the loaded ROM uses a serial EEPROM.
     #[must_use]
     pub const fn has_eeprom(&self) -> bool {
-        self.eeprom.is_present()
+        self.cart.eeprom.is_present()
     }
 
     /// Returns true if the EEPROM should be persisted to disk.
     #[must_use]
     pub const fn eeprom_worth_saving(&self) -> bool {
-        self.eeprom.worth_saving()
+        self.cart.eeprom.worth_saving()
     }
 
     /// Returns true if the EEPROM has been written since the last clear.
     #[must_use]
     pub const fn eeprom_is_dirty(&self) -> bool {
-        self.eeprom.is_dirty()
+        self.cart.eeprom.is_dirty()
     }
 
     /// Clears the EEPROM dirty flag (call after flushing the save to disk).
     pub const fn clear_eeprom_dirty(&mut self) {
-        self.eeprom.clear_dirty();
+        self.cart.eeprom.clear_dirty();
     }
 
     /// Loads persisted EEPROM bytes into the cartridge. Does not mark dirty.
     pub fn load_eeprom(&mut self, bytes: &[u8]) {
-        self.eeprom.load(bytes);
+        self.cart.eeprom.load(bytes);
     }
 
     /// Returns the CPU program counter (debug).
@@ -2482,8 +2406,8 @@ impl GenesisCore {
             z80: self.z80.snapshot(),
             work_ram: self.work_ram.to_vec(),
             z80_ram: self.z80_ram.to_vec(),
-            sram: self.sram.clone(),
-            eeprom: self.eeprom.clone(),
+            sram: self.cart.sram.clone(),
+            eeprom: self.cart.eeprom.clone(),
             z80_bank: self.z80_bank,
             z80_bus_requested: self.z80_arbiter.bus_requested(),
             z80_reset: self.z80_arbiter.in_reset(),
@@ -2495,12 +2419,13 @@ impl GenesisCore {
             irq_delay: self.irq_delay,
             psg: self.psg.clone(),
             ym2612: self.ym2612.clone(),
-            port1: self.port1.clone(),
-            port2: self.port2.clone(),
+            port1: self.io.port1.clone(),
+            port2: self.io.port2.clone(),
+            io: self.io.shared.clone(),
             frame_count: self.frame_count,
             speed_permille: self.speed_permille,
             paused: self.paused,
-            mapper: self.mapper.clone(),
+            mapper: self.cart.mapper(),
             region: self.region,
             overseas: self.overseas,
             region_override: self.region_override,
@@ -2526,8 +2451,7 @@ impl GenesisCore {
         self.z80.restore(&snap.z80);
         self.work_ram.copy_from_slice(&snap.work_ram);
         self.z80_ram.copy_from_slice(&snap.z80_ram);
-        self.sram = snap.sram.clone();
-        self.eeprom = snap.eeprom.clone();
+        self.cart.restore(&snap.mapper, &snap.sram, &snap.eeprom);
         self.z80_bank = snap.z80_bank;
         self.z80_arbiter = Z80Arbiter::from_parts(
             snap.z80_bus_requested,
@@ -2540,12 +2464,14 @@ impl GenesisCore {
         self.irq_delay = snap.irq_delay;
         self.psg = snap.psg.clone();
         self.ym2612 = snap.ym2612.clone();
-        self.port1 = snap.port1.clone();
-        self.port2 = snap.port2.clone();
+        self.io = Controllers {
+            port1: snap.port1.clone(),
+            port2: snap.port2.clone(),
+            shared: snap.io.clone(),
+        };
         self.frame_count = snap.frame_count;
         self.speed_permille = snap.speed_permille;
         self.paused = snap.paused;
-        self.mapper = snap.mapper.clone();
         self.region = snap.region;
         self.overseas = snap.overseas;
         self.region_override = snap.region_override;
@@ -2573,7 +2499,7 @@ impl GenesisCore {
     /// [`SaveStateError::NoRom`] if no ROM is loaded;
     /// [`SaveStateError::Encode`] if the snapshot does not encode.
     pub fn save_state(&self) -> Result<Vec<u8>, SaveStateError> {
-        if self.rom.is_empty() {
+        if self.cart.rom().is_empty() {
             return Err(SaveStateError::NoRom);
         }
         save_state::encode(&self.snapshot(), self.rom_crc)
@@ -2595,12 +2521,22 @@ impl GenesisCore {
     /// [`SaveStateError::Format`] if the file is not a valid state for this
     /// ROM, [`SaveStateError::Decode`] if its payload does not decode.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), SaveStateError> {
-        if self.rom.is_empty() {
+        if self.cart.rom().is_empty() {
             return Err(SaveStateError::NoRom);
         }
         let snap: GenesisCoreSnapshot = save_state::decode(bytes, self.rom_crc)?;
         save_state::check_shape(snap.shape())?;
+        let devices = [self.io.port1.device(), self.io.port2.device()];
         self.restore(&snap);
+        // What is plugged in is the player's choice, not the file's. A device
+        // that matches keeps its saved state.
+        for (port, device) in (0u8..).zip(devices) {
+            let restored = [&self.io.port1, &self.io.port2][usize::from(port)].device();
+            if restored != device {
+                self.io.connect(port, device);
+            }
+        }
+        self.apply_pad_types();
         self.rewind = rewind::RewindBuffer::new(self.rewind.config.clone());
         Ok(())
     }
@@ -2645,20 +2581,20 @@ impl GenesisCore {
     /// The loaded ROM image (empty when none is loaded).
     #[must_use]
     pub fn rom(&self) -> &[u8] {
-        &self.rom
+        self.cart.rom()
     }
 
     /// Whether the ROM is borrowed ([`Command::LoadStaticRom`]) rather than
     /// an owned heap copy ([`Command::LoadRom`]).
     #[must_use]
     pub const fn rom_is_borrowed(&self) -> bool {
-        matches!(self.rom, Cow::Borrowed(_))
+        self.cart.rom_is_borrowed()
     }
 
     /// Read a byte from the ROM at an absolute offset (for debugging).
     #[must_use]
     pub fn rom_byte(&self, offset: usize) -> u8 {
-        self.rom.get(offset).copied().unwrap_or(0xFF)
+        self.cart.rom().get(offset).copied().unwrap_or(0xFF)
     }
 
     /// Returns 68K writes to Z80 RAM[$1FFF] (sound command byte): (frame, value).
@@ -2678,30 +2614,38 @@ impl GenesisCore {
 
     // --- Internal ---
 
-    const fn controller_port_mut(&mut self, port: u8) -> &mut ControllerPort {
-        if port == 0 {
-            &mut self.port1
+    /// Gives every connected pad its chosen or default type.
+    fn apply_pad_types(&mut self) {
+        let supports_six_buttons = self
+            .rom_header
+            .as_ref()
+            .is_some_and(|h| h.devices.contains('6'));
+        let default = if supports_six_buttons {
+            PadType::SixButton
         } else {
-            &mut self.port2
+            PadType::ThreeButton
+        };
+        for (player, choice) in (0u8..).zip(self.pad_types) {
+            self.io
+                .set_pad_type(player, self.cart.has_jcart(), choice.unwrap_or(default));
         }
     }
 
+    /// Plugs in a ROM. A borrowed image must already be a plain dump: turning
+    /// another format into one would need a copy of it.
     fn load_rom(&mut self, data: Cow<'static, [u8]>) {
+        let data = match data {
+            Cow::Owned(data) => Cow::Owned(rom::normalize_dump(data)),
+            borrowed @ Cow::Borrowed(_) => borrowed,
+        };
         self.rom_header = rom::parse_header(&data).ok();
-        // Allocate/size cartridge SRAM from the header (or a header-less
-        // default). A newly loaded ROM starts with a fresh, empty save; the
-        // host may repopulate it afterwards via `load_sram`.
-        self.sram = CartSram::from_header(self.rom_header.as_ref());
-        // Serial EEPROM is matched from the ROM serial (mutually exclusive with
-        // SRAM per cart, but harmless if both are constructed — absent ones
-        // never claim a bus access).
-        self.eeprom = self
-            .rom_header
-            .as_ref()
-            .map_or_else(Eeprom::empty, Eeprom::for_rom);
-        self.mapper = Mapper::for_rom(data.len());
         self.rom_crc = save_state::crc32(&data);
-        self.rom = data;
+        // The new cartridge starts with erased backup memory; the host may
+        // fill it afterwards via `load_sram` / `load_eeprom`.
+        let (cart, info) = Cartridge::new(data);
+        self.cart = cart;
+        self.rom_checksum = info.computed;
+        self.apply_pad_types();
         // Derive the effective region (header, unless overridden) before the
         // power cycle so the VDP starts the first frame in the right mode.
         self.apply_region();
@@ -2716,7 +2660,7 @@ impl GenesisCore {
     /// forced true for PAL, since PAL hardware is always an overseas unit.
     fn apply_region(&mut self) {
         let (header_region, header_overseas) =
-            region_and_overseas_from_header(self.rom_header.as_ref());
+            region::for_header(self.rom_header.as_ref(), self.rom_checksum);
         self.region = self.region_override.unwrap_or(header_region);
         self.overseas = header_overseas || self.region.is_pal();
         self.vdp.set_region(self.region);
@@ -2783,7 +2727,8 @@ impl GenesisCore {
         self.work_ram.fill(0);
         self.z80 = z80::Z80::new();
         self.z80_ram.fill(0);
-        self.mapper.reset();
+        self.cart.power_cycle();
+        self.io.power_cycle();
         self.z80_bank = 0;
         self.z80_arbiter = Z80Arbiter::power_on();
         self.z80_tick = 0;
@@ -2805,7 +2750,7 @@ impl GenesisCore {
         self.rewind = rewind::RewindBuffer::new(self.rewind.config.clone());
 
         // 68000 boot: read SSP from 0x000000, PC from 0x000004
-        if self.rom.len() >= 8 {
+        if self.cart.rom().len() >= 8 {
             self.cpu.ssp = self.read_long(0x000000);
             self.cpu.pc = self.read_long(0x000004);
         }
@@ -2813,7 +2758,8 @@ impl GenesisCore {
 
     fn reset(&mut self) {
         // Soft reset: re-read vectors, keep RAM
-        if self.rom.len() >= 8 {
+        self.cart.soft_reset();
+        if self.cart.rom().len() >= 8 {
             self.cpu.ssp = self.read_long(0x000000);
             self.cpu.pc = self.read_long(0x000004);
         }
@@ -2849,14 +2795,10 @@ impl GenesisCore {
         let version_reg = self.version_register_byte();
         let interrupt_mask = self.cpu.sr.interrupt_mask();
         let mut bus = CoreBus {
-            rom: &self.rom,
-            mapper: &mut self.mapper,
-            sram: &mut self.sram,
-            eeprom: &mut self.eeprom,
+            cart: &mut self.cart,
             work_ram: &mut self.work_ram,
             vdp: &mut self.vdp,
-            port1: &mut self.port1,
-            port2: &mut self.port2,
+            io: &mut self.io,
             z80_ram: &mut self.z80_ram,
             z80_bank: &mut self.z80_bank,
             z80_arbiter: &mut self.z80_arbiter,
@@ -2903,10 +2845,8 @@ impl GenesisCore {
             self.scheduler.advance_cpu(u64::from(stall));
             self.vdp.advance_fifo(stall, blanking);
         }
-        // Advance the controllers' 6-button idle timers so a stalled TH poll
-        // resets its phase counter after ~1.5 ms of no TH activity.
-        self.port1.advance_cycles(cycles);
-        self.port2.advance_cycles(cycles);
+        // Let the pads' idle and TH-release timers run.
+        self.io.advance(cycles);
     }
 
     /// The 68000 cycles lost to a RAM refresh at this instruction: 2 every
@@ -2930,14 +2870,10 @@ impl GenesisCore {
         }
         let version_reg = self.version_register_byte();
         let mut bus = CoreBus {
-            rom: &self.rom,
-            mapper: &mut self.mapper,
-            sram: &mut self.sram,
-            eeprom: &mut self.eeprom,
+            cart: &mut self.cart,
             work_ram: &mut self.work_ram,
             vdp: &mut self.vdp,
-            port1: &mut self.port1,
-            port2: &mut self.port2,
+            io: &mut self.io,
             z80_ram: &mut self.z80_ram,
             z80_bank: &mut self.z80_bank,
             z80_arbiter: &mut self.z80_arbiter,
@@ -3222,8 +3158,7 @@ impl GenesisCore {
         }
 
         self.vdp.end_frame();
-        self.port1.reset_th_counter();
-        self.port2.reset_th_counter();
+        self.io.sync();
         self.frame_count += 1;
 
         // Record this frame into the rewind timeline. record() is a no-op when
@@ -3233,8 +3168,9 @@ impl GenesisCore {
         if self.rewind.config.enabled {
             let snapshot = self.snapshot();
             let input = rewind::FrameInput {
-                port1_buttons: self.port1.buttons(),
-                port2_buttons: self.port2.buttons(),
+                buttons: core::array::from_fn(|player| {
+                    self.io.buttons(player as u8, self.cart.has_jcart())
+                }),
             };
             self.rewind.record(self.frame_count, snapshot, input);
         }
@@ -3281,14 +3217,10 @@ impl GenesisCore {
             }
             let mut bus = Z80Bus {
                 z80_ram: &mut self.z80_ram,
-                rom: &self.rom,
-                mapper: &mut self.mapper,
-                sram: &mut self.sram,
-                eeprom: &mut self.eeprom,
+                cart: &mut self.cart,
                 work_ram: &mut self.work_ram,
                 vdp: &mut self.vdp,
-                port1: &mut self.port1,
-                port2: &mut self.port2,
+                io: &mut self.io,
                 z80_bank: &mut self.z80_bank,
                 z80_arbiter: &mut self.z80_arbiter,
                 arbitration_waits: 0,
@@ -3559,18 +3491,13 @@ impl GenesisCore {
 
     /// Executes a pending VDP DMA transfer by providing a bus read callback.
     fn execute_vdp_dma(&mut self) {
-        // We need to read from the 68K bus, so we build a closure that
-        // accesses ROM and work RAM.
-        let rom = &self.rom;
-        let mapper = &self.mapper;
+        let cart = &self.cart;
+        let io = &self.io;
         let work_ram = &self.work_ram;
         let mut read_word = |addr: u32| -> u16 {
             match bus::map_region(addr) {
-                bus::BusRegion::CartridgeRom => {
-                    // Compose per byte so window boundaries map correctly.
-                    let hi = u16::from(rom_read_byte(rom, mapper, addr));
-                    let lo = u16::from(rom_read_byte(rom, mapper, addr.wrapping_add(1)));
-                    (hi << 8) | lo
+                bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+                    cart.read_word(addr, io).unwrap_or(0)
                 }
                 bus::BusRegion::WorkRam => {
                     let offset = bus::work_ram_offset(addr);
@@ -3593,6 +3520,12 @@ impl GenesisCore {
 
     /// Reads a big-endian u16 from the bus.
     fn read_word(&self, addr: u32) -> u16 {
+        // Instruction fetches come through here: serve ROM in one access.
+        if bus::map_region(addr) == bus::BusRegion::CartridgeRom
+            && let Some(word) = self.cart.read_word(addr, &self.io)
+        {
+            return word;
+        }
         let hi = u16::from(self.read_byte(addr));
         let lo = u16::from(self.read_byte(addr.wrapping_add(1)));
         (hi << 8) | lo
@@ -3601,30 +3534,21 @@ impl GenesisCore {
     /// Reads a byte from the bus.
     fn read_byte(&self, addr: u32) -> u8 {
         match bus::map_region(addr) {
-            bus::BusRegion::CartridgeRom => {
-                if let Some(b) = self.eeprom.read(addr) {
-                    return b;
-                }
-                if let Some(b) = self.sram.read(addr) {
-                    return b;
-                }
-                rom_read_byte(&self.rom, &self.mapper, addr)
-            }
+            bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => self
+                .cart
+                .read_byte(addr, &self.io)
+                .unwrap_or_else(|| self.open_bus().byte(addr)),
+            bus::BusRegion::CartridgeTime => self
+                .cart
+                .peek_time(addr)
+                .map_or_else(|| self.open_bus().byte(addr), |w| byte_lane(w, addr)),
             bus::BusRegion::WorkRam => {
                 let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset]
             }
-            bus::BusRegion::IoRegisters => {
-                let reg = (addr & 0x1F) as u8;
-                match reg {
-                    0x00 | 0x01 => self.version_register_byte(), // Version (region-aware)
-                    0x02 | 0x03 => self.port1.read_data(),
-                    0x04 | 0x05 => self.port2.read_data(),
-                    0x08 | 0x09 => self.port1.read_ctrl(),
-                    0x0A | 0x0B => self.port2.read_ctrl(),
-                    _ => 0,
-                }
-            }
+            bus::BusRegion::IoRegisters => self
+                .io
+                .peek_register(io_register(addr), self.version_register_byte()),
             bus::BusRegion::ControlRegisters => {
                 // Z80 BUSREQ status at 0xA11100/0xA11101: bit 0 = 0 means the bus
                 // has been granted to the 68000, bit 0 = 1 means the Z80 still owns
@@ -3656,9 +3580,7 @@ impl GenesisCore {
                     _ => 0,
                 }
             }
-            bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => {
-                self.open_bus().byte(addr)
-            }
+            bus::BusRegion::Unmapped => self.open_bus().byte(addr),
             bus::BusRegion::Z80Area => 0,
         }
     }
@@ -3666,41 +3588,24 @@ impl GenesisCore {
     /// The value floating on an undriven data bus: the word the 68000
     /// prefetched from its current program counter.
     fn open_bus(&self) -> OpenBus {
-        prefetched_word(
-            self.cpu.pc,
-            &self.rom,
-            &self.mapper,
-            &self.sram,
-            &self.eeprom,
-            &self.work_ram,
-        )
+        prefetched_word(self.cpu.pc, &self.cart, &self.io, &self.work_ram)
     }
 
     /// Writes a byte to the bus.
     #[allow(dead_code)]
     fn write_byte_bus(&mut self, addr: u32, val: u8) {
-        if addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.set_enabled(val & 0x01 != 0);
-            return;
-        }
         match bus::map_region(addr) {
-            bus::BusRegion::CartridgeRom => {
-                if !self.eeprom.write(addr, val) {
-                    let _ = self.sram.write(addr, val);
-                }
+            bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+                self.cart.write_byte(addr, val, &mut self.io);
             }
+            bus::BusRegion::CartridgeTime => self.cart.write_time(addr, val),
             bus::BusRegion::WorkRam => {
                 let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = val;
             }
             bus::BusRegion::IoRegisters => {
-                let reg = (addr & 0x1F) as u8;
-                match reg {
-                    0x02 | 0x03 => self.port1.write_data(val),
-                    0x04 | 0x05 => self.port2.write_data(val),
-                    0x08 | 0x09 => self.port1.write_ctrl(val),
-                    0x0A | 0x0B => self.port2.write_ctrl(val),
-                    _ => {}
+                if addr & 1 == 1 {
+                    self.io.write_register(io_register(addr), val);
                 }
             }
             bus::BusRegion::ControlRegisters => match addr & 0xFFFF {
@@ -3720,37 +3625,18 @@ impl GenesisCore {
     /// Writes a big-endian u16 to the bus.
     #[allow(dead_code)]
     fn write_word_bus(&mut self, addr: u32, val: u16) {
-        if addr == SSF_SRAM_ENABLE_ADDR & !1 || addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.set_enabled((val as u8) & 0x01 != 0);
-            return;
-        }
-        if self.mapper.write_bank_register(addr | 1, val as u8) {
-            return;
-        }
         match bus::map_region(addr) {
-            bus::BusRegion::CartridgeRom => {
-                if !self.eeprom.write(addr, (val >> 8) as u8) {
-                    let _ = self.sram.write(addr, (val >> 8) as u8);
-                }
-                if !self.eeprom.write(addr.wrapping_add(1), val as u8) {
-                    let _ = self.sram.write(addr.wrapping_add(1), val as u8);
-                }
+            bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+                self.cart.write_word(addr, val, &mut self.io);
             }
+            bus::BusRegion::CartridgeTime => self.cart.write_time(addr & !1, val as u8),
             bus::BusRegion::WorkRam => {
                 let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = (val >> 8) as u8;
                 self.work_ram[offset | 1] = val as u8;
             }
             bus::BusRegion::IoRegisters => {
-                let reg = (addr & 0x1F) as u8;
-                let lo = val as u8;
-                match reg {
-                    0x02 | 0x03 => self.port1.write_data(lo),
-                    0x04 | 0x05 => self.port2.write_data(lo),
-                    0x08 | 0x09 => self.port1.write_ctrl(lo),
-                    0x0A | 0x0B => self.port2.write_ctrl(lo),
-                    _ => {}
-                }
+                self.io.write_register(io_register(addr), val as u8);
             }
             bus::BusRegion::ControlRegisters => match addr & 0xFFFF {
                 // Word writes carry the control bit in the high byte (bit 8).
@@ -3818,61 +3704,6 @@ impl AudioTraceCtx<'_> {
     }
 }
 
-/// Derives `(region, overseas)` from a parsed ROM header's region field.
-///
-/// The Genesis header stores the region at offset 0x1F0 in one of two forms:
-///
-/// * The classic 3-letter ASCII set — any combination of `J` (Japan), `U`
-///   (USA / Americas) and `E` (Europe), e.g. `"JUE"`, `"E"`, `"U"`.
-/// * The modern single hex-digit bitfield, where bit 0 = Japan (NTSC),
-///   bit 2 = Americas (NTSC) and bit 3 = Europe (PAL), e.g. `"F"` = all regions,
-///   `"8"` = Europe only, `"4"` = Americas only.
-///
-/// Rule: a machine that can run NTSC (Japan or Americas present) is treated as
-/// NTSC; a Europe-only cartridge is treated as PAL. `overseas` is true for any
-/// non-Japan machine (it drives the version register's bit 7). A headerless or
-/// unrecognized ROM defaults to overseas NTSC, matching the legacy 0xA0 value.
-fn region_and_overseas_from_header(header: Option<&RomHeader>) -> (Region, bool) {
-    let Some(h) = header else {
-        return (Region::Ntsc, true);
-    };
-    let code = h.region.trim().to_ascii_uppercase();
-    if code.is_empty() {
-        return (Region::Ntsc, true);
-    }
-
-    // Shared rule: a machine that can run NTSC (Japan or Americas present) is
-    // NTSC and overseas unless Japan-only; a Europe-only cart is PAL; anything
-    // else defaults to overseas NTSC.
-    let classify = |japan: bool, americas: bool, europe: bool| -> (Region, bool) {
-        if japan || americas {
-            (Region::Ntsc, !(japan && !americas && !europe))
-        } else if europe {
-            (Region::Pal, true)
-        } else {
-            (Region::Ntsc, true)
-        }
-    };
-
-    // A lone hex digit that is not one of the J/U/E region letters is the modern
-    // bitfield form.
-    if code.len() == 1 {
-        let c = code.as_bytes()[0] as char;
-        if !matches!(c, 'J' | 'U' | 'E')
-            && let Some(bits) = c.to_digit(16)
-        {
-            return classify(bits & 0b0001 != 0, bits & 0b0100 != 0, bits & 0b1000 != 0);
-        }
-    }
-
-    // Letter-set form (possibly combined).
-    classify(
-        code.contains('J'),
-        code.contains('U') || code.contains('A'),
-        code.contains('E'),
-    )
-}
-
 /// Reads one byte of the 68000's 24-bit address space.
 ///
 /// This is the single source of truth for 68000 byte-level memory mapping.
@@ -3884,14 +3715,10 @@ fn region_and_overseas_from_header(header: Option<&RomHeader>) -> (Region, bool)
 #[allow(clippy::too_many_arguments)]
 fn read_68k_byte(
     addr: u32,
-    rom: &[u8],
-    mapper: &Mapper,
-    sram: &CartSram,
-    eeprom: &Eeprom,
+    cart: &mut Cartridge,
     work_ram: &[u8; 0x10000],
     vdp: &mut Vdp,
-    port1: &ControllerPort,
-    port2: &ControllerPort,
+    io: &mut Controllers,
     z80_ram: &[u8; 0x2000],
     ym2612: &ym2612::Ym2612,
     z80_busreq_status: u8,
@@ -3902,40 +3729,24 @@ fn read_68k_byte(
     // Undriven data lines float to the 68000's last prefetched word (see
     // `open_bus`). The Z80's banked window has no prefetch to see, so its
     // undriven reads float high (0xFF), as on hardware.
-    let open_bus = || {
+    let open_bus = |cart: &Cartridge, io: &Controllers| {
         prefetch_addr.map_or_else(
             || OpenBus::new(0xFFFF),
-            |pc| prefetched_word(pc, rom, mapper, sram, eeprom, work_ram),
+            |pc| prefetched_word(pc, cart, io, work_ram),
         )
     };
     match bus::map_region(addr) {
-        bus::BusRegion::CartridgeRom => {
-            // A serial EEPROM's SDA-out line overlaps the cartridge-ROM region;
-            // when the address decodes to it, the EEPROM wins.
-            if let Some(b) = eeprom.read(addr) {
-                return b;
-            }
-            // SRAM overlaps the cartridge-ROM region; when mapped in, it wins.
-            if let Some(b) = sram.read(addr) {
-                return b;
-            }
-            rom_read_byte(rom, mapper, addr)
-        }
+        bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => cart
+            .read_byte(addr, io)
+            .unwrap_or_else(|| open_bus(cart, io).byte(addr)),
+        bus::BusRegion::CartridgeTime => cart
+            .read_time(addr)
+            .map_or_else(|| open_bus(cart, io).byte(addr), |w| byte_lane(w, addr)),
         bus::BusRegion::WorkRam => {
             let offset = bus::work_ram_offset(addr);
             work_ram[offset]
         }
-        bus::BusRegion::IoRegisters => {
-            let reg = (addr & 0x1F) as u8;
-            match reg {
-                0x00 | 0x01 => version_reg, // Version register (region-aware)
-                0x02 | 0x03 => port1.read_data(),
-                0x04 | 0x05 => port2.read_data(),
-                0x08 | 0x09 => port1.read_ctrl(),
-                0x0A | 0x0B => port2.read_ctrl(),
-                _ => 0,
-            }
-        }
+        bus::BusRegion::IoRegisters => io.read_register(io_register(addr), version_reg),
         bus::BusRegion::Z80Area => {
             let z80_addr = bus::m68k_z80_addr(addr);
             match z80_addr {
@@ -3956,17 +3767,32 @@ fn read_68k_byte(
                 // BUSREQ status (bit 0): 0 = bus granted to the 68000, 1 = Z80
                 // still owns the bus (including the BUSACK latency window).
                 // Only that bit is driven; the rest is open bus (Time Killers).
-                0x1100..=0x11FF => open_bus().busack_byte(addr, z80_busreq_status),
-                _ => open_bus().byte(addr),
+                0x1100..=0x11FF => open_bus(cart, io).busack_byte(addr, z80_busreq_status),
+                _ => open_bus(cart, io).byte(addr),
             }
         }
         bus::BusRegion::Vdp => read_vdp_byte(
             vdp,
             addr,
             master_tick % MASTER_TICKS_PER_LINE_H40,
-            open_bus(),
+            open_bus(cart, io),
         ),
-        bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => open_bus().byte(addr),
+        bus::BusRegion::Unmapped => open_bus(cart, io).byte(addr),
+    }
+}
+
+/// Number of the I/O register at `addr`. The chip is on the low half of the
+/// data bus and ignores A0, so both bytes of a word name the same register.
+const fn io_register(addr: u32) -> u8 {
+    ((addr >> 1) & 0x0F) as u8
+}
+
+/// The byte a word puts on the lane of `addr`.
+const fn byte_lane(word: u16, addr: u32) -> u8 {
+    if addr & 1 == 0 {
+        (word >> 8) as u8
+    } else {
+        word as u8
     }
 }
 
@@ -3998,21 +3824,15 @@ const fn vdp_status_word(vdp: &mut Vdp, floating: OpenBus) -> u16 {
 /// modelled.
 fn prefetched_word(
     pc: u32,
-    rom: &[u8],
-    mapper: &Mapper,
-    sram: &CartSram,
-    eeprom: &Eeprom,
+    cart: &Cartridge,
+    io: &Controllers,
     work_ram: &[u8; 0x10000],
 ) -> OpenBus {
     let pc = pc & 0x00FF_FFFE;
-    let cart_byte = |a: u32| {
-        eeprom
-            .read(a)
-            .or_else(|| sram.read(a))
-            .unwrap_or_else(|| rom_read_byte(rom, mapper, a))
-    };
     let word = match bus::map_region(pc) {
-        bus::BusRegion::CartridgeRom => u16::from_be_bytes([cart_byte(pc), cart_byte(pc | 1)]),
+        bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+            cart.read_word(pc, io).unwrap_or(0)
+        }
         bus::BusRegion::WorkRam => {
             let offset = bus::work_ram_offset(pc);
             u16::from_be_bytes([work_ram[offset], work_ram[offset | 1]])
@@ -4033,12 +3853,9 @@ fn prefetched_word(
 fn write_68k_byte(
     addr: u32,
     val: u8,
-    mapper: &mut Mapper,
-    sram: &mut CartSram,
-    eeprom: &mut Eeprom,
+    cart: &mut Cartridge,
     work_ram: &mut [u8; 0x10000],
-    port1: &mut ControllerPort,
-    port2: &mut ControllerPort,
+    io: &mut Controllers,
     z80_ram: &mut [u8; 0x2000],
     ym2612: &mut ym2612::Ym2612,
     psg: &mut psg::Psg,
@@ -4051,40 +3868,19 @@ fn write_68k_byte(
     z80_driver_last_write_frame: &mut u64,
     trace: &mut AudioTraceCtx,
 ) {
-    // SSF SRAM-enable register at 0xA130F1 (bit 0). Maps to `Unmapped` in
-    // `bus::map_region`, so special-case it before the region match.
-    if addr == SSF_SRAM_ENABLE_ADDR {
-        sram.set_enabled(val & 0x01 != 0);
-        return;
-    }
-    // SSF2 (Sega) bank-select registers at 0xA130F3..0xA130FF (odd). Also
-    // `Unmapped`, so handle before the region match, exactly like the SRAM
-    // toggle above.
-    if mapper.write_bank_register(addr, val) {
-        return;
-    }
     match bus::map_region(addr) {
-        bus::BusRegion::CartridgeRom => {
-            // A serial-EEPROM write (I2C bit-bang) takes priority when the
-            // address decodes to an EEPROM line; otherwise route into SRAM.
-            // Anything else in the cartridge-ROM region is a dropped ROM write.
-            if eeprom.write(addr, val) {
-                return;
-            }
-            let _ = sram.write(addr, val);
+        bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+            cart.write_byte(addr, val, io);
         }
+        bus::BusRegion::CartridgeTime => cart.write_time(addr, val),
         bus::BusRegion::WorkRam => {
             let offset = bus::work_ram_offset(addr);
             work_ram[offset] = val;
         }
         bus::BusRegion::IoRegisters => {
-            let reg = (addr & 0x1F) as u8;
-            match reg {
-                0x02 | 0x03 => port1.write_data(val),
-                0x04 | 0x05 => port2.write_data(val),
-                0x08 | 0x09 => port1.write_ctrl(val),
-                0x0A | 0x0B => port2.write_ctrl(val),
-                _ => {}
+            // The chip only sees the low byte strobe.
+            if addr & 1 == 1 {
+                io.write_register(io_register(addr), val);
             }
         }
         bus::BusRegion::Z80Area => {
@@ -4131,7 +3927,7 @@ fn write_68k_byte(
                 _ => {}
             }
         }
-        _ => {}
+        bus::BusRegion::Unmapped => {}
     }
 }
 
@@ -4139,14 +3935,10 @@ fn write_68k_byte(
 /// allowing the CPU executor to access memory without conflicting
 /// with the mutable borrow of the CPU.
 struct CoreBus<'a> {
-    rom: &'a [u8],
-    mapper: &'a mut Mapper,
-    sram: &'a mut CartSram,
-    eeprom: &'a mut Eeprom,
+    cart: &'a mut Cartridge,
     work_ram: &'a mut Box<[u8; 0x10000]>,
     vdp: &'a mut Vdp,
-    port1: &'a mut ControllerPort,
-    port2: &'a mut ControllerPort,
+    io: &'a mut Controllers,
     z80_ram: &'a mut Box<[u8; 0x2000]>,
     z80_bank: &'a mut u32,
     /// 68000 ⇄ Z80 bus arbitration state.
@@ -4191,14 +3983,7 @@ impl CoreBus<'_> {
     /// The value floating on the data bus for a read no device drives: the
     /// word the 68000 prefetched from [`CoreBus::prefetch_addr`].
     fn open_bus(&self) -> OpenBus {
-        prefetched_word(
-            self.prefetch_addr,
-            self.rom,
-            self.mapper,
-            self.sram,
-            self.eeprom,
-            self.work_ram,
-        )
+        prefetched_word(self.prefetch_addr, self.cart, self.io, self.work_ram)
     }
 
     /// Starts an access that may fall in Z80 space (`0xA00000..=0xA0FFFF`).
@@ -4253,14 +4038,10 @@ impl Bus for CoreBus<'_> {
         }
         read_68k_byte(
             addr,
-            self.rom,
-            self.mapper,
-            self.sram,
-            self.eeprom,
+            self.cart,
             self.work_ram,
             self.vdp,
-            self.port1,
-            self.port2,
+            self.io,
             self.z80_ram,
             self.ym2612,
             self.z80_arbiter.busreq_status_bit(self.master_tick),
@@ -4281,21 +4062,14 @@ impl Bus for CoreBus<'_> {
             return self.open_bus().word();
         }
         match bus::map_region(addr) {
-            bus::BusRegion::CartridgeRom => {
-                // Each byte lane may be backed by the EEPROM SDA-out line, SRAM
-                // (when mapped in), or ROM.
-                let hi = self
-                    .eeprom
-                    .read(addr)
-                    .or_else(|| self.sram.read(addr))
-                    .unwrap_or_else(|| rom_read_byte(self.rom, self.mapper, addr));
-                let lo = self
-                    .eeprom
-                    .read(addr.wrapping_add(1))
-                    .or_else(|| self.sram.read(addr.wrapping_add(1)))
-                    .unwrap_or_else(|| rom_read_byte(self.rom, self.mapper, addr.wrapping_add(1)));
-                (u16::from(hi) << 8) | u16::from(lo)
-            }
+            bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => self
+                .cart
+                .read_word(addr, self.io)
+                .unwrap_or_else(|| self.open_bus().word()),
+            bus::BusRegion::CartridgeTime => self
+                .cart
+                .read_time(addr & !1)
+                .unwrap_or_else(|| self.open_bus().word()),
             bus::BusRegion::WorkRam => {
                 let offset = bus::work_ram_offset(addr);
                 let hi = u16::from(self.work_ram[offset]);
@@ -4303,16 +4077,9 @@ impl Bus for CoreBus<'_> {
                 (hi << 8) | lo
             }
             bus::BusRegion::IoRegisters => {
-                let reg = (addr & 0x1F) as u8;
-                let val = match reg {
-                    0x00 | 0x01 => self.version_reg, // Version register (region-aware)
-                    0x02 | 0x03 => self.port1.read_data(),
-                    0x04 | 0x05 => self.port2.read_data(),
-                    0x08 | 0x09 => self.port1.read_ctrl(),
-                    0x0A | 0x0B => self.port2.read_ctrl(),
-                    _ => 0,
-                };
-                u16::from(val)
+                // Both halves of the bus carry the register's byte.
+                let val = self.io.read_register(io_register(addr), self.version_reg);
+                u16::from_be_bytes([val, val])
             }
             bus::BusRegion::Z80Area => {
                 let z80_addr = bus::m68k_z80_addr(addr);
@@ -4369,7 +4136,7 @@ impl Bus for CoreBus<'_> {
                     _ => self.open_bus().word(),
                 }
             }
-            bus::BusRegion::CartridgeExtended | bus::BusRegion::Unmapped => self.open_bus().word(),
+            bus::BusRegion::Unmapped => self.open_bus().word(),
         }
     }
 
@@ -4393,12 +4160,9 @@ impl Bus for CoreBus<'_> {
         write_68k_byte(
             addr,
             val,
-            self.mapper,
-            self.sram,
-            self.eeprom,
+            self.cart,
             self.work_ram,
-            self.port1,
-            self.port2,
+            self.io,
             self.z80_ram,
             self.ym2612,
             self.psg,
@@ -4417,31 +4181,11 @@ impl Bus for CoreBus<'_> {
         if !self.begin_z80_area_access(addr) {
             return;
         }
-        // SSF SRAM-enable register: a word write to 0xA130F0 delivers the
-        // control bit in its low byte (0xA130F1). Handle before the region match.
-        if addr == SSF_SRAM_ENABLE_ADDR & !1 || addr == SSF_SRAM_ENABLE_ADDR {
-            self.sram.set_enabled((val as u8) & 0x01 != 0);
-            return;
-        }
-        // SSF2 bank-select word write: a word to the even base 0xA130F2/F4/...
-        // (or the odd register itself) carries the bank index in its low byte,
-        // targeting the odd register. Handle before the region match.
-        if self.mapper.write_bank_register(addr | 1, val as u8) {
-            return;
-        }
         match bus::map_region(addr) {
-            bus::BusRegion::CartridgeRom => {
-                // Route word writes to the EEPROM (I2C bit-bang) when the lane
-                // decodes to it, else into SRAM (per byte lane).
-                let hi = (val >> 8) as u8;
-                let lo = val as u8;
-                if !self.eeprom.write(addr, hi) {
-                    let _ = self.sram.write(addr, hi);
-                }
-                if !self.eeprom.write(addr.wrapping_add(1), lo) {
-                    let _ = self.sram.write(addr.wrapping_add(1), lo);
-                }
+            bus::BusRegion::CartridgeRom | bus::BusRegion::CartridgeExtended => {
+                self.cart.write_word(addr, val, self.io);
             }
+            bus::BusRegion::CartridgeTime => self.cart.write_time(addr & !1, val as u8),
             bus::BusRegion::WorkRam => {
                 let offset = bus::work_ram_offset(addr);
                 self.work_ram[offset] = (val >> 8) as u8;
@@ -4480,15 +4224,7 @@ impl Bus for CoreBus<'_> {
                 }
             }
             bus::BusRegion::IoRegisters => {
-                let reg = (addr & 0x1F) as u8;
-                let lo = val as u8;
-                match reg {
-                    0x02 | 0x03 => self.port1.write_data(lo),
-                    0x04 | 0x05 => self.port2.write_data(lo),
-                    0x08 | 0x09 => self.port1.write_ctrl(lo),
-                    0x0A | 0x0B => self.port2.write_ctrl(lo),
-                    _ => {}
-                }
+                self.io.write_register(io_register(addr), val as u8);
             }
             bus::BusRegion::Z80Area => {
                 let z80_addr = bus::m68k_z80_addr(addr);
@@ -4533,7 +4269,7 @@ impl Bus for CoreBus<'_> {
                     _ => {}
                 }
             }
-            _ => {}
+            bus::BusRegion::Unmapped => {}
         }
     }
 }
@@ -4544,17 +4280,13 @@ impl Bus for CoreBus<'_> {
 /// to its RAM, banked 68K ROM, YM2612, and PSG.
 struct Z80Bus<'a> {
     z80_ram: &'a mut Box<[u8; 0x2000]>,
-    rom: &'a [u8],
-    mapper: &'a mut Mapper,
-    sram: &'a mut CartSram,
-    eeprom: &'a mut Eeprom,
+    cart: &'a mut Cartridge,
     // Fields backing the banked 0x8000-0xFFFF window's view of full 68000 space.
     work_ram: &'a mut Box<[u8; 0x10000]>,
     // `&mut` so a status read through the banked window applies the hardware
     // read-to-clear side effect (sprite overflow/collision flags).
     vdp: &'a mut Vdp,
-    port1: &'a mut ControllerPort,
-    port2: &'a mut ControllerPort,
+    io: &'a mut Controllers,
     z80_bank: &'a mut u32,
     /// 68000 ⇄ Z80 bus arbitration state.
     z80_arbiter: &'a mut Z80Arbiter,
@@ -4655,14 +4387,10 @@ impl z80::execute::Bus for Z80Bus<'_> {
                 }
                 read_68k_byte(
                     bus_addr,
-                    self.rom,
-                    self.mapper,
-                    self.sram,
-                    self.eeprom,
+                    self.cart,
                     self.work_ram,
                     self.vdp,
-                    self.port1,
-                    self.port2,
+                    self.io,
                     self.z80_ram,
                     self.ym2612,
                     self.z80_arbiter.busreq_status_bit(self.master_tick),
@@ -4715,12 +4443,9 @@ impl z80::execute::Bus for Z80Bus<'_> {
                 write_68k_byte(
                     bus_addr,
                     val,
-                    self.mapper,
-                    self.sram,
-                    self.eeprom,
+                    self.cart,
                     self.work_ram,
-                    self.port1,
-                    self.port2,
+                    self.io,
                     self.z80_ram,
                     self.ym2612,
                     self.psg,
@@ -4758,6 +4483,8 @@ impl Default for GenesisCore {
 mod tests {
     mod arbitration;
     mod bus_access;
+    mod cartridge;
+    mod controllers;
     mod device_memory;
     mod interrupts;
     mod open_bus;
@@ -4778,14 +4505,10 @@ mod tests {
         let scanline = core.vdp.scanline();
         let version_reg = core.version_register_byte();
         CoreBus {
-            rom: &core.rom,
-            mapper: &mut core.mapper,
-            sram: &mut core.sram,
-            eeprom: &mut core.eeprom,
+            cart: &mut core.cart,
             work_ram: &mut core.work_ram,
             vdp: &mut core.vdp,
-            port1: &mut core.port1,
-            port2: &mut core.port2,
+            io: &mut core.io,
             z80_ram: &mut core.z80_ram,
             z80_bank: &mut core.z80_bank,
             z80_arbiter: &mut core.z80_arbiter,
@@ -4812,14 +4535,10 @@ mod tests {
         let version_reg = core.version_register_byte();
         Z80Bus {
             z80_ram: &mut core.z80_ram,
-            rom: &core.rom,
-            mapper: &mut core.mapper,
-            sram: &mut core.sram,
-            eeprom: &mut core.eeprom,
+            cart: &mut core.cart,
             work_ram: &mut core.work_ram,
             vdp: &mut core.vdp,
-            port1: &mut core.port1,
-            port2: &mut core.port2,
+            io: &mut core.io,
             z80_bank: &mut core.z80_bank,
             z80_arbiter: &mut core.z80_arbiter,
             arbitration_waits: 0,
@@ -5925,27 +5644,29 @@ mod tests {
     fn sram_odd_only_layout_masks_even_lane() {
         use crate::cpu::execute::Bus as _;
         let mut core = GenesisCore::new();
-        // 0xB0 = backup-RAM pattern + bit4 (odd-only).
-        core.execute(Command::LoadRom(rom_with_sram(0xB0, 0x200000, 0x20FFFF)));
+        // Bits 4-3 = 11: odd lane only.
+        core.execute(Command::LoadRom(rom_with_sram(0xB8, 0x200000, 0x20FFFF)));
         let mut bus = core_bus_with_master_tick(&mut core, 0);
         bus.write_byte(0x200001, 0xAB); // odd address → backed by SRAM
         bus.write_byte(0x200000, 0xCD); // even address → not backed (dropped)
         assert_eq!(bus.read_byte(0x200001), 0xAB);
-        assert_eq!(bus.read_byte(0x200000), 0x00); // even lane reads ROM (0)
+        assert_eq!(bus.read_byte(0x200000), 0xFF); // even lane floats high
     }
 
     #[test]
     fn sram_a130f1_banking_toggle() {
         use crate::cpu::execute::Bus as _;
         let mut core = GenesisCore::new();
-        core.execute(Command::LoadRom(rom_with_sram(0xA0, 0x200000, 0x20FFFF)));
+        let mut rom = rom_with_sram(0xA0, 0x200000, 0x20FFFF);
+        rom.resize(0x1_0000, 0);
+        core.execute(Command::LoadRom(rom));
         let mut bus = core_bus_with_master_tick(&mut core, 0);
-        bus.write_byte(0x200001, 0xAB);
-        assert_eq!(bus.read_byte(0x200001), 0xAB); // enabled by default (header)
+        bus.write_byte(0x201001, 0xAB);
+        assert_eq!(bus.read_byte(0x201001), 0xAB); // enabled by default (header)
         bus.write_byte(0xA130F1, 0x00); // disable SRAM banking
-        assert_eq!(bus.read_byte(0x200001), 0x00); // now sees ROM (zeros)
+        assert_eq!(bus.read_byte(0x201001), 0x00); // sees the ROM's mirror
         bus.write_byte(0xA130F1, 0x01); // re-enable
-        assert_eq!(bus.read_byte(0x200001), 0xAB); // SRAM contents preserved
+        assert_eq!(bus.read_byte(0x201001), 0xAB); // SRAM contents preserved
     }
 
     #[test]
@@ -7500,180 +7221,5 @@ mod tests {
             core.vdp.dma_busy_cpu_cycles() < cycles_charged,
             "advance_dma_busy must decrement the countdown as the stall consumes cycles"
         );
-    }
-
-    // ---- SSF2 (Sega) >4MB bank mapper ----
-
-    /// Builds a synthetic ROM of `banks` physical 512KB banks, where every byte
-    /// of bank K equals K. Reading any address therefore reveals which physical
-    /// bank the mapper resolved it to.
-    fn ssf2_marker_rom(banks: usize) -> Vec<u8> {
-        let mut rom = vec![0u8; banks * SSF2_BANK_SIZE];
-        for b in 0..banks {
-            let start = b * SSF2_BANK_SIZE;
-            rom[start..start + SSF2_BANK_SIZE].fill(b as u8);
-        }
-        rom
-    }
-
-    #[test]
-    fn mapper_for_rom_selects_by_size() {
-        assert_eq!(Mapper::for_rom(1024), Mapper::Flat);
-        assert_eq!(Mapper::for_rom(0x40_0000), Mapper::Flat); // exactly 4MB
-        assert_eq!(
-            Mapper::for_rom(0x40_0001),
-            Mapper::Ssf2 {
-                banks: [0, 1, 2, 3, 4, 5, 6, 7]
-            }
-        );
-        assert_eq!(
-            Mapper::for_rom(0x80_0000), // 8MB
-            Mapper::Ssf2 {
-                banks: [0, 1, 2, 3, 4, 5, 6, 7]
-            }
-        );
-    }
-
-    #[test]
-    fn mapper_ssf2_rom_offset_identity_and_switch() {
-        let mut m = Mapper::Ssf2 {
-            banks: [0, 1, 2, 3, 4, 5, 6, 7],
-        };
-        // Default banks map address 1:1 to offset.
-        assert_eq!(m.rom_offset(0x00_0000), 0);
-        assert_eq!(m.rom_offset(0x08_00AB), 0x08_00AB);
-        assert_eq!(m.rom_offset(0x38_0000), 0x38_0000);
-        // Switch window 1 (0x080000-0x0FFFFF) to physical bank N.
-        assert!(m.write_bank_register(0xA1_30F3, 5));
-        assert_eq!(m.rom_offset(0x08_0000), 5 * SSF2_BANK_SIZE);
-        assert_eq!(m.rom_offset(0x08_00AB), 5 * SSF2_BANK_SIZE + 0xAB);
-        // Window 0 stays fixed to bank 0 regardless.
-        assert_eq!(m.rom_offset(0x00_0010), 0x10);
-    }
-
-    #[test]
-    fn mapper_bank_register_address_decoding() {
-        let mut m = Mapper::Ssf2 {
-            banks: [0, 1, 2, 3, 4, 5, 6, 7],
-        };
-        // 0xA130F1 is the SRAM-enable register, NOT a bank register.
-        assert!(!m.write_bank_register(0xA1_30F1, 3));
-        assert_eq!(
-            m,
-            Mapper::Ssf2 {
-                banks: [0, 1, 2, 3, 4, 5, 6, 7]
-            }
-        );
-        // Even addresses in the block are not bank registers either.
-        assert!(!m.write_bank_register(0xA1_30F4, 3));
-        // The seven odd registers 0xA130F3..0xA130FF steer windows 1..=7.
-        let regs = [
-            0xA1_30F3u32,
-            0xA1_30F5,
-            0xA1_30F7,
-            0xA1_30F9,
-            0xA1_30FB,
-            0xA1_30FD,
-            0xA1_30FF,
-        ];
-        for (i, &addr) in regs.iter().enumerate() {
-            assert!(m.write_bank_register(addr, 0x20 + i as u8));
-        }
-        if let Mapper::Ssf2 { banks } = m {
-            assert_eq!(banks, [0, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26]);
-        } else {
-            panic!("expected Ssf2");
-        }
-        // Just past the last register is out of range.
-        assert!(!m.write_bank_register(0xA1_3101, 3));
-    }
-
-    #[test]
-    fn mapper_ssf2_bank_switch_read_through() {
-        use crate::cpu::execute::Bus as _;
-        let mut core = GenesisCore::new();
-        core.execute(Command::LoadRom(ssf2_marker_rom(10))); // 5MB, banks 0..9
-        assert!(matches!(core.mapper, Mapper::Ssf2 { .. }));
-        let mut bus = core_bus_with_master_tick(&mut core, 0);
-        // Default (identity) mapping: each window reads its like-numbered bank.
-        assert_eq!(bus.read_byte(0x00_0000), 0); // window 0 -> bank 0
-        assert_eq!(bus.read_byte(0x08_0000), 1); // window 1 -> bank 1
-        assert_eq!(bus.read_byte(0x10_0000), 2); // window 2 -> bank 2
-        // Switch window 1 to physical bank 7 via the 68k write path.
-        bus.write_byte(0xA1_30F3, 7);
-        assert_eq!(bus.read_byte(0x08_0000), 7);
-        assert_eq!(bus.read_byte(0x0F_FFFF), 7); // still within window 1
-        // Window 0 is always fixed to bank 0, regardless of switches.
-        assert_eq!(bus.read_byte(0x00_0000), 0);
-        // Other windows are unaffected by the window-1 switch.
-        assert_eq!(bus.read_byte(0x10_0000), 2);
-    }
-
-    #[test]
-    fn mapper_ssf2_upper_banks_reachable() {
-        use crate::cpu::execute::Bus as _;
-        let mut core = GenesisCore::new();
-        core.execute(Command::LoadRom(ssf2_marker_rom(10))); // banks 0..9
-        // Window 7 near the top of the 4MB window resolves to bank 7's region,
-        // i.e. ROM offset >= 0x380000 -- NOT masked down below 4MB.
-        assert_eq!(core.mapper.rom_offset(0x38_0000), 0x38_0000);
-        assert_eq!(core.mapper.rom_offset(0x3F_FFFF), 0x3F_FFFF);
-        let mut bus = core_bus_with_master_tick(&mut core, 0);
-        assert_eq!(bus.read_byte(0x38_0000), 7);
-        assert_eq!(bus.read_byte(0x3F_FFFF), 7);
-    }
-
-    #[test]
-    fn mapper_snapshot_round_trip() {
-        use crate::cpu::execute::Bus as _;
-        let mut core = GenesisCore::new();
-        core.execute(Command::LoadRom(ssf2_marker_rom(10)));
-        {
-            let mut bus = core_bus_with_master_tick(&mut core, 0);
-            bus.write_byte(0xA1_30F3, 9); // window 1 -> bank 9
-            assert_eq!(bus.read_byte(0x08_0000), 9);
-        }
-        let snap = core.snapshot();
-        // Restore into a fresh core (ROM is not serialized, so reload it).
-        let mut core2 = GenesisCore::new();
-        core2.execute(Command::LoadRom(ssf2_marker_rom(10)));
-        core2.restore(&snap);
-        assert_eq!(
-            core2.mapper,
-            Mapper::Ssf2 {
-                banks: [0, 9, 2, 3, 4, 5, 6, 7]
-            }
-        );
-        let mut bus = core_bus_with_master_tick(&mut core2, 0);
-        assert_eq!(bus.read_byte(0x08_0000), 9); // switched bank survived snapshot
-    }
-
-    #[test]
-    fn mapper_snapshot_default_for_old_saves() {
-        // A snapshot deserialized without the `mapper` field must default to Flat
-        // (serde default), so pre-mapper save states still load.
-        let core = GenesisCore::new();
-        let snap = core.snapshot();
-        let mut json = serde_json::to_value(&snap).unwrap();
-        json.as_object_mut().unwrap().remove("mapper");
-        let restored: GenesisCoreSnapshot = serde_json::from_value(json).unwrap();
-        assert_eq!(restored.mapper, Mapper::Flat);
-    }
-
-    #[test]
-    fn mapper_flat_rom_ignores_bank_writes() {
-        use crate::cpu::execute::Bus as _;
-        let mut core = GenesisCore::new();
-        // A small (<=4MB) ROM stays flat.
-        core.execute(Command::LoadRom(rom_with_sram(0x00, 0x20_0000, 0x20_FFFF)));
-        assert_eq!(core.mapper, Mapper::Flat);
-        {
-            let mut bus = core_bus_with_master_tick(&mut core, 0);
-            bus.write_byte(0xA1_30F3, 7); // no-op on a flat mapper
-        }
-        assert_eq!(core.mapper, Mapper::Flat); // unchanged
-        // Flat mapping masks addresses down to the 4MB window (identity below it).
-        assert_eq!(core.mapper.rom_offset(0x00_00AB), 0xAB);
-        assert_eq!(core.mapper.rom_offset(0x48_0000), 0x08_0000);
     }
 }

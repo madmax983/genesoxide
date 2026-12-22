@@ -50,6 +50,9 @@ follow-up 2 and rewind as follow-up 4.
    allocated buffer, are proved in `verus/cart_sram.rs` and property-tested
    against an eager twin. `GenesisCore::sram()` is empty until then, which the
    desktop already treats as nothing to save (`sram_worth_saving`).
+   *Amended by ADR 0020:* the code is now `cartridge/sram.rs`, unwritten bytes
+   read 0xFF, and the buffer grows in 8 KB steps as it is written instead of
+   being allocated when mapped.
 6. **RAM arrays built on the heap.** Work RAM and Z80 RAM are allocated with
    `vec!` instead of `Box::new([0; N])`, which builds the 64 KB array on the
    stack first, a risk on a device task stack.

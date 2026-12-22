@@ -8,13 +8,16 @@
 pub enum BusRegion {
     /// Cartridge ROM (0x000000..=0x3FFFFF). Up to 4MB.
     CartridgeRom,
-    /// Extended cartridge space (0x400000..=0x7FFFFF). Used by some mappers;
-    /// with no device there, reads return open bus.
+    /// Extended cartridge space (0x400000..=0x9FFFFF). Used by large ROMs and
+    /// some boards; with no device there, reads return open bus.
     CartridgeExtended,
     /// Z80 address space window (0xA00000..=0xA0FFFF). 64KB banked.
     Z80Area,
     /// I/O registers (0xA10000..=0xA1001F). Controllers, region, TMSS.
     IoRegisters,
+    /// The cartridge's register area (0xA13000..=0xA130FF, the `/TIME` select
+    /// line): bank and SRAM control.
+    CartridgeTime,
     /// Control registers (0xA11100..=0xA112FF). Z80 bus request (0xA111xx) and
     /// reset (0xA112xx); A1-A7 are not decoded.
     ControlRegisters,
@@ -61,7 +64,7 @@ pub const fn map_region(addr: u32) -> BusRegion {
     // An if-chain rather than range patterns so `verus/bus.rs` can mirror it.
     if a <= 0x3F_FFFF {
         BusRegion::CartridgeRom
-    } else if a <= 0x7F_FFFF {
+    } else if a <= 0x9F_FFFF {
         BusRegion::CartridgeExtended
     } else if a >= 0xA0_0000 && a <= 0xA0_FFFF {
         BusRegion::Z80Area
@@ -69,6 +72,8 @@ pub const fn map_region(addr: u32) -> BusRegion {
         BusRegion::IoRegisters
     } else if a >= 0xA1_1100 && a <= 0xA1_12FF {
         BusRegion::ControlRegisters
+    } else if a >= 0xA1_3000 && a <= 0xA1_30FF {
+        BusRegion::CartridgeTime
     } else if a & VDP_DECODE_MASK == 0xC0_0000 {
         BusRegion::Vdp
     } else if a >= 0xE0_0000 {
@@ -229,7 +234,7 @@ mod tests {
 
     #[test]
     fn unmapped_returns_unmapped() {
-        assert_eq!(map_region(0x800000), BusRegion::Unmapped);
+        assert_eq!(map_region(0xB00000), BusRegion::Unmapped);
         assert_eq!(map_region(0xC10000), BusRegion::Unmapped);
         assert_eq!(map_region(0xC00020), BusRegion::Unmapped);
         assert_eq!(map_region(0xDFFFFF), BusRegion::Unmapped);
@@ -244,8 +249,7 @@ mod tests {
     #[test]
     fn region_boundaries() {
         assert_eq!(map_region(0x40_0000), BusRegion::CartridgeExtended);
-        assert_eq!(map_region(0x7F_FFFF), BusRegion::CartridgeExtended);
-        assert_eq!(map_region(0x9F_FFFF), BusRegion::Unmapped);
+        assert_eq!(map_region(0x9F_FFFF), BusRegion::CartridgeExtended);
         assert_eq!(map_region(0xA0_0000), BusRegion::Z80Area);
         assert_eq!(map_region(0xA0_FFFF), BusRegion::Z80Area);
         assert_eq!(map_region(0xA1_0020), BusRegion::Unmapped);
@@ -253,6 +257,10 @@ mod tests {
         assert_eq!(map_region(0xA1_1100), BusRegion::ControlRegisters);
         assert_eq!(map_region(0xA1_12FF), BusRegion::ControlRegisters);
         assert_eq!(map_region(0xA1_1300), BusRegion::Unmapped);
+        assert_eq!(map_region(0xA1_2FFF), BusRegion::Unmapped);
+        assert_eq!(map_region(0xA1_3000), BusRegion::CartridgeTime);
+        assert_eq!(map_region(0xA1_30FF), BusRegion::CartridgeTime);
+        assert_eq!(map_region(0xA1_3100), BusRegion::Unmapped);
         assert_eq!(map_region(0xC0_001F), BusRegion::Vdp);
         assert_eq!(map_region(0xC0_0020), BusRegion::Unmapped);
     }
@@ -330,12 +338,13 @@ mod tests {
         }
     }
 
-    const MAP: [(u32, u32, BusRegion); 7] = [
+    const MAP: [(u32, u32, BusRegion); 8] = [
         (0x00_0000, 0x3F_FFFF, BusRegion::CartridgeRom),
-        (0x40_0000, 0x7F_FFFF, BusRegion::CartridgeExtended),
+        (0x40_0000, 0x9F_FFFF, BusRegion::CartridgeExtended),
         (0xA0_0000, 0xA0_FFFF, BusRegion::Z80Area),
         (0xA1_0000, 0xA1_001F, BusRegion::IoRegisters),
         (0xA1_1100, 0xA1_12FF, BusRegion::ControlRegisters),
+        (0xA1_3000, 0xA1_30FF, BusRegion::CartridgeTime),
         (0xC0_0000, 0xC0_001F, BusRegion::Vdp),
         (0xE0_0000, 0xFF_FFFF, BusRegion::WorkRam),
     ];

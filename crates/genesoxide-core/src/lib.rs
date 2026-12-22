@@ -14,14 +14,14 @@ extern crate alloc;
 
 pub mod api;
 pub mod bus;
-pub mod cart_sram;
+pub mod cartridge;
 pub mod cpu;
-pub mod eeprom;
 pub mod io;
 mod math;
 pub mod open_bus;
 mod prelude;
 pub mod psg;
+pub mod region;
 pub mod rewind;
 pub mod rom;
 pub mod save_state;
@@ -40,12 +40,13 @@ pub mod z80_arbiter;
 
 pub use api::{
     AudioEqKind, AudioEqStage, AudioOutputConfig, AudioOutputProfile, Button, Command, CoreOptions,
-    CoreQuery, GenesisCore, GenesisCoreSnapshot, PadType,
+    CoreQuery, GenesisCore, GenesisCoreSnapshot, PadType, PortDevice,
 };
 pub use api::{
     FRAME_HEIGHT, FRAME_PERIOD_NS, FRAME_PERIOD_NS_PAL, FRAME_RGBA_BYTES, FRAME_RGBA_BYTES_MAX,
     FRAME_WIDTH, MAX_FRAME_HEIGHT, MAX_FRAME_HEIGHT_INTERLACED,
 };
+pub use io::MAX_PLAYERS;
 pub use rewind::{
     ArrayDelta, CompressedTimeline, FrameDelta, FrameInput, KeyframePolicy, RewindBuffer,
     RewindConfig, RewindStatus,

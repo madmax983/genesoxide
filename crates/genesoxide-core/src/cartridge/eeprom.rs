@@ -9,13 +9,16 @@
 //! This module re-implements the I2C protocol as an original Rust state machine
 //! and holds the factual per-title hardware tables (chip sizes, mapper line
 //! wiring, and the ROM-serial database) needed to drive it. The bus-facing API
-//! deliberately mirrors [`crate::api::CartSram`]: [`Eeprom::read`] returns
+//! is byte-wise: [`Eeprom::read`] returns
 //! `Option<u8>` (so a miss falls through to ROM) and [`Eeprom::write`] returns
 //! whether it consumed the access.
 
+use super::info::RomInfo;
 use crate::prelude::*;
-use crate::rom::RomHeader;
 use serde::{Deserialize, Serialize};
+
+use EepromMapper::{AcclaimNew, AcclaimOld, Codemasters, Ea, Sega};
+use EepromType::{C24C02, C24C65, X24C01, X24C02, X24C04, X24C08, X24C16};
 
 /// A supported serial EEPROM chip. Each variant carries the chip's addressable
 /// size, the number of significant address bits, and the page-write wrap mask.
@@ -31,6 +34,8 @@ pub enum EepromType {
     X24C01,
     /// 256 bytes, 8-bit word address (mode 2), 4-byte page.
     X24C02,
+    /// 256 bytes, 8-bit word address (mode 2), 8-byte page.
+    C24C02,
     /// 512 bytes, 8-bit word address + 1 device-address block bit, 16-byte page.
     X24C04,
     /// 1024 bytes, 8-bit word address + 2 block bits, 16-byte page.
@@ -39,6 +44,8 @@ pub enum EepromType {
     X24C16,
     /// 8192 bytes, 16-bit word address (mode 3), 32-byte page.
     X24C64,
+    /// 8192 bytes, 16-bit word address (mode 3), 64-byte page.
+    C24C65,
 }
 
 impl EepromType {
@@ -47,11 +54,11 @@ impl EepromType {
     pub const fn size(self) -> usize {
         match self {
             Self::X24C01 => 128,
-            Self::X24C02 => 256,
+            Self::X24C02 | Self::C24C02 => 256,
             Self::X24C04 => 512,
             Self::X24C08 => 1024,
             Self::X24C16 => 2048,
-            Self::X24C64 => 8192,
+            Self::X24C64 | Self::C24C65 => 8192,
         }
     }
 
@@ -61,8 +68,8 @@ impl EepromType {
     pub const fn address_bits(self) -> u8 {
         match self {
             Self::X24C01 => 7,
-            Self::X24C02 | Self::X24C04 | Self::X24C08 | Self::X24C16 => 8,
-            Self::X24C64 => 16,
+            Self::X24C02 | Self::C24C02 | Self::X24C04 | Self::X24C08 | Self::X24C16 => 8,
+            Self::X24C64 | Self::C24C65 => 16,
         }
     }
 
@@ -79,8 +86,10 @@ impl EepromType {
     pub const fn pagewrite_mask(self) -> u16 {
         match self {
             Self::X24C01 | Self::X24C02 => 0x03,
+            Self::C24C02 => 0x07,
             Self::X24C04 | Self::X24C08 | Self::X24C16 => 0x0F,
             Self::X24C64 => 0x1F,
+            Self::C24C65 => 0x3F,
         }
     }
 }
@@ -158,165 +167,114 @@ pub struct LineConfig {
     pub scl: LinePin,
 }
 
-/// One serial-EEPROM database entry: a ROM-serial fragment to match, plus the
-/// chip and mapper that title uses. Serial fragments are matched by substring
-/// against the header serial (matching Genesis Plus GX's `strstr` behaviour),
-/// so leading/trailing framing (e.g. "GM ", trailing region digits) does not
-/// defeat the lookup.
+/// One database entry: how to recognise the title, and the chip and board it
+/// uses.
 struct DbEntry {
-    /// ROM-serial fragment (as printed in the header product code).
-    serial: &'static str,
-    /// EEPROM chip fitted.
-    chip: EepromType,
-    /// Cartridge mapper wiring.
+    /// Fragment of the product code. A leading space marks titles that also
+    /// circulate patched to use SRAM: those keep the code but declare an SRAM.
+    product: &'static str,
+    /// Initial stack pointer, for titles without a real product code.
+    initial_sp: Option<u32>,
+    /// Header checksum, for titles without a real product code.
+    checksum: Option<u16>,
+    /// Chip fitted; `None` for a J-Cart without one.
+    chip: Option<EepromType>,
+    /// Board wiring.
     mapper: EepromMapper,
 }
 
-/// Serial-EEPROM game database. Serials and chip/mapper assignments are
-/// hardware facts taken from the Genesis Plus GX `i2c_database` table.
-///
-/// Note on chip mapping: this core exposes one [`EepromType`] per capacity, so
-/// GPGX's mode-1 vs mode-2 24C02 split and its 24C65 both fold onto the nearest
-/// capacity variant (24C02 -> `X24C02`, 24C65 -> `X24C64`). This preserves
-/// size/address-mode behaviour; only the page-write granularity of those few
-/// titles differs slightly from silicon.
+const fn entry(product: &'static str, chip: Option<EepromType>, mapper: EepromMapper) -> DbEntry {
+    DbEntry {
+        product,
+        initial_sp: None,
+        checksum: None,
+        chip,
+        mapper,
+    }
+}
+
+/// A Codemasters title whose product code is a placeholder.
+const fn unnumbered(
+    product: &'static str,
+    initial_sp: Option<u32>,
+    checksum: u16,
+    chip: Option<EepromType>,
+) -> DbEntry {
+    DbEntry {
+        product,
+        initial_sp,
+        checksum: Some(checksum),
+        chip,
+        mapper: EepromMapper::Codemasters,
+    }
+}
+
+/// Codemasters put "DNLD" where the initial stack pointer goes.
+const DNLD: u32 = u32::from_be_bytes(*b"DNLD");
+
+/// Titles with a serial EEPROM or a J-Cart. Codes, chips and wiring are
+/// hardware facts, cross-checked with Genesis Plus GX.
+#[rustfmt::skip]
 const GAME_DB: &[DbEntry] = &[
-    // --- EA mapper (X24C01) ---
-    DbEntry {
-        serial: "T-50176",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Ea,
-    }, // Rings of Power
-    DbEntry {
-        serial: "T-50396",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Ea,
-    }, // NHLPA Hockey 93
-    DbEntry {
-        serial: "T-50446",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Ea,
-    }, // John Madden Football 93
-    DbEntry {
-        serial: "T-50516",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Ea,
-    }, // Madden 93 Championship
-    DbEntry {
-        serial: "T-50606",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Ea,
-    }, // Bill Walsh College Football
-    // --- SEGA mapper (X24C01) ---
-    DbEntry {
-        serial: "T-12046",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Megaman - The Wily Wars
-    DbEntry {
-        serial: "T-12053",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Rockman Mega World
-    DbEntry {
-        serial: "MK-1215",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Evander Holyfield's Boxing
-    DbEntry {
-        serial: "MK-1228",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Greatest Heavyweights (U/E)
-    DbEntry {
-        serial: "G-5538",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Greatest Heavyweights (J)
-    DbEntry {
-        serial: "PR-1993",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Greatest Heavyweights (Proto)
-    DbEntry {
-        serial: "G-4060",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Wonder Boy in Monster World
-    DbEntry {
-        serial: "00001211",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Sports Talk Baseball
-    DbEntry {
-        serial: "00004076",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Honoo no Toukyuuji Dodge Danpei
-    DbEntry {
-        serial: "G-4524",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Ninja Burai Densetsu
-    DbEntry {
-        serial: "00054503",
-        chip: EepromType::X24C01,
-        mapper: EepromMapper::Sega,
-    }, // Game Toshokan
-    // --- Acclaim 16M mapper (X24C02) ---
-    DbEntry {
-        serial: "T-81033",
-        chip: EepromType::X24C02,
-        mapper: EepromMapper::AcclaimOld,
-    }, // NBA Jam (J)
-    DbEntry {
-        serial: "T-081326",
-        chip: EepromType::X24C02,
-        mapper: EepromMapper::AcclaimOld,
-    }, // NBA Jam (UE)
-    // --- Acclaim 32M mapper ---
-    DbEntry {
-        serial: "T-081276",
-        chip: EepromType::X24C02,
-        mapper: EepromMapper::AcclaimNew,
-    }, // NFL Quarterback Club (24C02)
-    DbEntry {
-        serial: "T-81406",
-        chip: EepromType::X24C04,
-        mapper: EepromMapper::AcclaimNew,
-    }, // NBA Jam TE (24C04)
-    DbEntry {
-        serial: "T-081586",
-        chip: EepromType::X24C16,
-        mapper: EepromMapper::AcclaimNew,
-    }, // NFL QB Club '96 (24C16)
-    DbEntry {
-        serial: "T-81476",
-        chip: EepromType::X24C64,
-        mapper: EepromMapper::AcclaimNew,
-    }, // Frank Thomas Big Hurt (24C65)
-    DbEntry {
-        serial: "T-81576",
-        chip: EepromType::X24C64,
-        mapper: EepromMapper::AcclaimNew,
-    }, // College Slam (24C65)
-    // --- Codemasters J-CART mapper ---
-    DbEntry {
-        serial: "T-120106",
-        chip: EepromType::X24C08,
-        mapper: EepromMapper::Codemasters,
-    }, // Brian Lara Cricket (24C08)
-    DbEntry {
-        serial: "T-120096",
-        chip: EepromType::X24C16,
-        mapper: EepromMapper::Codemasters,
-    }, // Micro Machines 2 (24C16)
-    DbEntry {
-        serial: "T-120146",
-        chip: EepromType::X24C64,
-        mapper: EepromMapper::Codemasters,
-    }, // Brian Lara Cricket 96 (24C65)
+    entry("T-50176", Some(X24C01), Ea), // Rings of Power
+    entry("T-50396", Some(X24C01), Ea), // NHLPA Hockey 93
+    entry("T-50446", Some(X24C01), Ea), // John Madden Football 93
+    entry("T-50516", Some(X24C01), Ea), // Madden 93 Championship
+    entry("T-50606", Some(X24C01), Ea), // Bill Walsh College Football
+    entry(" T-12046", Some(X24C01), Sega), // Megaman - The Wily Wars
+    entry(" T-12053", Some(X24C01), Sega), // Rockman Mega World
+    entry("MK-1215", Some(X24C01), Sega), // Evander Holyfield's Boxing
+    entry("MK-1228", Some(X24C01), Sega), // Greatest Heavyweights (U/E)
+    entry("G-5538", Some(X24C01), Sega), // Greatest Heavyweights (J)
+    entry("PR-1993", Some(X24C01), Sega), // Greatest Heavyweights (Proto)
+    entry(" G-4060", Some(X24C01), Sega), // Wonder Boy in Monster World
+    entry("00001211", Some(X24C01), Sega), // Sports Talk Baseball
+    entry("00004076", Some(X24C01), Sega), // Honoo no Toukyuuji Dodge Danpei
+    entry("G-4524", Some(X24C01), Sega), // Ninja Burai Densetsu
+    entry("00054503", Some(X24C01), Sega), // Game Toshokan
+    entry("T-81033", Some(X24C02), AcclaimOld), // NBA Jam (J)
+    entry("T-081326", Some(X24C02), AcclaimOld), // NBA Jam (UE)
+    entry("T-081276", Some(C24C02), AcclaimNew), // NFL Quarterback Club
+    entry("T-81406", Some(X24C04), AcclaimNew), // NBA Jam TE
+    entry("T-081586", Some(X24C16), AcclaimNew), // NFL QB Club '96
+    entry("T-81476", Some(C24C65), AcclaimNew), // Frank Thomas Big Hurt
+    entry("T-81576", Some(C24C65), AcclaimNew), // College Slam
+    entry("T-120106", Some(X24C08), Codemasters), // Brian Lara Cricket
+    entry("T-120096", Some(X24C16), Codemasters), // Micro Machines 2
+    entry("T-120146", Some(C24C65), Codemasters), // Brian Lara Cricket 96
+    entry("T-120066", None, Codemasters), // Pete Sampras Tennis
+    entry("T-123456", None, Codemasters), // Pete Sampras Tennis 96
+    unnumbered("XXXXXXXX", None, 0xDF39, None), // Pete Sampras Tennis 96 (prototype)
+    unnumbered("00000000", Some(DNLD), 0x168B, Some(X24C08)), // Micro Machines Military
+    unnumbered("00000000", Some(DNLD), 0x165E, Some(X24C16)), // Micro Machines Turbo Tournament 96
+    unnumbered("00000000", Some(0xFFFF_FFFC), 0x168B, None), // Super Skidmarks
+    unnumbered("00000000", Some(0xFFFF_FFFC), 0x165E, None), // Pete Sampras Tennis (prototype)
 ];
+
+impl DbEntry {
+    fn matches(&self, info: &RomInfo) -> bool {
+        let (start, end) = info.backup_window();
+        let sram_patched =
+            self.product.starts_with(' ') && info.declares_ram() && end.saturating_sub(start) > 2;
+        info.product.contains(self.product)
+            && self.initial_sp.is_none_or(|sp| sp == info.initial_sp)
+            && self.checksum.is_none_or(|sum| sum == info.checksum)
+            && !sram_patched
+    }
+}
+
+/// True for the Codemasters boards with two controller sockets.
+#[must_use]
+pub fn has_jcart(info: &RomInfo) -> bool {
+    // The Brian Lara boards have the EEPROM but not the sockets.
+    let sockets = !["T-120106", "T-120146"]
+        .iter()
+        .any(|code| info.product.contains(code));
+    sockets
+        && GAME_DB
+            .iter()
+            .any(|e| e.mapper == EepromMapper::Codemasters && e.matches(info))
+}
 
 impl EepromMapper {
     /// Standard SEGA-style whole-cartridge EEPROM window.
@@ -393,7 +351,8 @@ impl EepromMapper {
                 },
             },
             // Acclaim 32M: /LWR (odd) carries SDA=D0, /UWR (even) carries SCL=D0,
-            // read SDA-out=D0 odd. Window $200000-$2FFFFF (ROM bankshift NYI).
+            // read SDA-out=D0 odd. Window $200000-$2FFFFF; word
+            // writes switch it between chip and ROM (`Eeprom::write_word`).
             Self::AcclaimNew => LineConfig {
                 sda_in: LinePin {
                     start: Self::CART_LO,
@@ -497,6 +456,9 @@ pub struct Eeprom {
     state: I2cState,
     /// Set whenever `mem` is modified; cleared by the host after a flush.
     dirty: bool,
+    /// Acclaim 32M boards: the window shows ROM instead of the chip.
+    #[serde(default)]
+    rom_visible: bool,
 }
 
 impl Eeprom {
@@ -518,39 +480,62 @@ impl Eeprom {
             buffer: 0,
             state: I2cState::Standby,
             dirty: false,
+            rom_visible: false,
         }
     }
 
-    /// Builds EEPROM state for a freshly loaded ROM by matching its header
-    /// serial against the game database. Returns [`Eeprom::empty`] on no match.
+    /// Builds the EEPROM of a freshly loaded ROM: from the database, or a Sega
+    /// board with an X24C01 when the header describes a serial EEPROM.
     #[must_use]
-    pub fn for_rom(header: &RomHeader) -> Self {
-        match Self::lookup(&header.serial) {
-            Some((chip, mapper)) => Self::new(chip, mapper),
-            None => Self::empty(),
+    pub fn for_rom(info: &RomInfo) -> Self {
+        if let Some(entry) = GAME_DB.iter().find(|e| e.matches(info)) {
+            return entry
+                .chip
+                .map_or_else(Self::empty, |chip| Self::new(chip, entry.mapper));
+        }
+        let (start, end) = info.backup_window();
+        let serial = info.backup[2] == 0xE8 || (start <= end && end - start < 2);
+        if info.declares_ram() && serial {
+            Self::new(X24C01, Sega)
+        } else {
+            Self::empty()
         }
     }
 
-    /// Constructs a present EEPROM of the given chip and mapper (zero-filled).
+    /// Constructs a present EEPROM of the given chip and mapper (erased).
     #[must_use]
     pub fn new(chip: EepromType, mapper: EepromMapper) -> Self {
         Self {
             chip: Some(chip),
             mapper,
-            mem: vec![0; chip.size()],
+            // Erased cells read 1; Micro Machines 2 checks for it.
+            mem: vec![0xFF; chip.size()],
             ..Self::empty()
         }
     }
 
-    /// Tolerant database lookup: succeeds if any database serial fragment is a
-    /// substring of the (whitespace/NUL-trimmed) header serial, mirroring the
-    /// reference emulator's substring match.
-    fn lookup(serial: &str) -> Option<(EepromType, EepromMapper)> {
-        let needle = serial.trim().trim_matches('\0').trim();
-        GAME_DB
-            .iter()
-            .find(|e| needle.contains(e.serial))
-            .map(|e| (e.chip, e.mapper))
+    /// Takes the state of `saved`, which belongs to the same ROM. Chip and
+    /// wiring stay as detected, so a state written before a detection fix
+    /// cannot bring the wrong ones back.
+    pub fn restore(&mut self, saved: &Self) {
+        if self.mem.len() == saved.mem.len() {
+            *self = Self {
+                chip: self.chip,
+                mapper: self.mapper,
+                ..saved.clone()
+            };
+        }
+    }
+
+    /// Returns the chip's interface to its power-on state; the contents stay.
+    pub fn power_cycle(&mut self) {
+        *self = Self {
+            chip: self.chip,
+            mapper: self.mapper,
+            mem: core::mem::take(&mut self.mem),
+            dirty: self.dirty,
+            ..Self::empty()
+        };
     }
 
     /// True if a serial EEPROM is fitted.
@@ -585,9 +570,10 @@ impl Eeprom {
     /// `None` so the bus falls through to ROM.
     #[must_use]
     pub fn read(&self, addr: u32) -> Option<u8> {
-        let chip = self.chip?;
+        if self.chip.is_none() || self.rom_visible {
+            return None;
+        }
         let cfg = self.mapper.line_config();
-        let _ = chip;
         if cfg.sda_out.matches(addr) {
             Some(self.sda_out() << cfg.sda_out.bit)
         } else {
@@ -616,6 +602,20 @@ impl Eeprom {
             self.update();
         }
         hit
+    }
+
+    /// A 68000 word write at even address `addr`. The boards that ignore the
+    /// byte strobes see one write with the low byte; the Acclaim 32M board
+    /// takes it as its bank switch (bit 0 set = ROM).
+    pub fn write_word(&mut self, addr: u32, val: u16) -> bool {
+        if self.mapper == AcclaimNew {
+            let hit = self.chip.is_some() && self.mapper.line_config().scl.matches(addr);
+            if hit {
+                self.rom_visible = val & 1 != 0;
+            }
+            return hit;
+        }
+        self.write(addr | 1, val as u8)
     }
 
     /// The chip's backing bytes (empty when absent).
@@ -1066,7 +1066,7 @@ mod tests {
         assert_eq!(e.data()[0x02], 0xA0);
         assert_eq!(e.data()[0x03], 0xA1);
         assert_eq!(e.data()[0x00], 0xA2, "page write wrapped to page base");
-        assert_eq!(e.data()[0x04], 0x00, "did not spill past the page");
+        assert_eq!(e.data()[0x04], 0xFF, "did not spill past the page");
     }
 
     #[test]
@@ -1080,7 +1080,7 @@ mod tests {
         send_data(&mut e, 0x77);
         stop(&mut e);
         assert_eq!(e.data()[0x05], 0x77);
-        assert_eq!(e.data()[0x40], 0x00, "abandoned address was never written");
+        assert_eq!(e.data()[0x40], 0xFF, "abandoned address was never written");
     }
 
     #[test]
@@ -1102,31 +1102,17 @@ mod tests {
         assert!(!e.is_dirty());
     }
 
-    fn header_with_serial(serial: &str) -> RomHeader {
-        RomHeader {
-            system_type: "SEGA GENESIS".to_string(),
-            copyright: String::new(),
-            title_domestic: String::new(),
-            title_overseas: String::new(),
-            serial: serial.to_string(),
-            rom_start: 0,
-            rom_end: 0,
-            ram_start: 0,
-            ram_end: 0,
-            checksum: 0,
-            region: "JUE".to_string(),
-            has_sram: false,
-            sram_start: 0,
-            sram_end: 0,
-            sram_type: 0,
-            sram_layout: crate::rom::SramLayout::Both,
+    fn header_with_serial(product: &str) -> RomInfo {
+        RomInfo {
+            product: product.to_string(),
+            ..RomInfo::new(&[])
         }
     }
 
     #[test]
     fn for_rom_matches_known_serials() {
         // Wonder Boy in Monster World (SEGA / X24C01).
-        let e = Eeprom::for_rom(&header_with_serial("GM G-4060 -00"));
+        let e = Eeprom::for_rom(&header_with_serial(" G-4060 -00"));
         assert!(e.is_present());
         assert_eq!(e.chip, Some(EepromType::X24C01));
         assert_eq!(e.mapper, EepromMapper::Sega);
@@ -1162,5 +1148,70 @@ mod tests {
         assert_eq!(EepromType::X24C64.address_bits(), 16);
         assert_eq!(EepromType::X24C64.size_mask(), 0x1FFF);
         assert_eq!(EepromType::X24C16.pagewrite_mask(), 0x0F);
+    }
+
+    #[test]
+    fn placeholder_codes_need_checksum_and_stack_pointer() {
+        let mut info = header_with_serial(" 00000000-00");
+        assert!(!has_jcart(&info));
+        info.initial_sp = DNLD;
+        info.checksum = 0x168B;
+        assert_eq!(Eeprom::for_rom(&info).chip, Some(X24C08));
+        info.checksum = 0x165E;
+        assert_eq!(Eeprom::for_rom(&info).chip, Some(X24C16));
+        assert!(has_jcart(&info));
+        // Super Skidmarks: sockets, no chip.
+        info.initial_sp = 0xFFFF_FFFC;
+        info.checksum = 0x168B;
+        assert!(has_jcart(&info));
+        assert!(!Eeprom::for_rom(&info).is_present());
+    }
+
+    #[test]
+    fn brian_lara_has_the_chip_but_no_sockets() {
+        let info = header_with_serial(" T-120106-00");
+        assert!(Eeprom::for_rom(&info).is_present());
+        assert!(!has_jcart(&info));
+    }
+
+    #[test]
+    fn sram_patched_titles_have_no_eeprom() {
+        let mut info = header_with_serial(" T-12046 -00");
+        assert!(Eeprom::for_rom(&info).is_present());
+        info.backup = *b"RA\xF8\x20\x00\x20\x00\x01\x00\x20\x3F\xFF";
+        assert!(!Eeprom::for_rom(&info).is_present());
+    }
+
+    #[test]
+    fn header_declared_eeprom_gets_the_sega_board() {
+        let mut info = header_with_serial(" T-99999 -00");
+        info.backup = *b"RA\xE8\x40\x00\x20\x00\x01\x00\x20\x00\x01";
+        let e = Eeprom::for_rom(&info);
+        assert_eq!((e.chip, e.mapper), (Some(X24C01), Sega));
+        info.backup = *b"RA\xF8\x20\x00\x20\x00\x01\x00\x20\x3F\xFF";
+        assert!(!Eeprom::for_rom(&info).is_present());
+    }
+
+    #[test]
+    fn acclaim_32m_word_write_switches_the_window() {
+        let mut e = Eeprom::new(X24C04, AcclaimNew);
+        assert!(e.read(0x20_0001).is_some());
+        assert!(e.write_word(0x20_0000, 1));
+        assert_eq!(e.read(0x20_0001), None, "ROM is visible");
+        e.write_word(0x20_0000, 0);
+        assert!(e.read(0x20_0001).is_some());
+        assert_eq!((e.sda, e.scl), (true, true), "lines are untouched");
+    }
+
+    #[test]
+    fn word_write_on_strobe_less_boards_is_one_edge() {
+        // SCL=D1 and SDA=D0 from the low byte only; the high byte must not
+        // reach the lines first.
+        for (mapper, addr) in [(AcclaimOld, 0x20_0000), (Codemasters, 0x30_0000)] {
+            let mut e = Eeprom::new(X24C02, mapper);
+            e.write_word(addr, 0x0002);
+            assert_eq!((e.scl, e.sda), (true, false));
+            assert_eq!(e.state, I2cState::GetDeviceAddr, "START seen");
+        }
     }
 }

@@ -40,6 +40,7 @@ pub enum BusRegion {
     Z80Area,
     IoRegisters,
     ControlRegisters,
+    CartridgeTime,
     Vdp,
     WorkRam,
     Unmapped,
@@ -54,15 +55,16 @@ pub open spec fn a24(addr: u32) -> u32 {
 pub open spec fn in_region(r: BusRegion, a: u32) -> bool {
     match r {
         BusRegion::CartridgeRom => a <= 0x3F_FFFF,
-        BusRegion::CartridgeExtended => 0x40_0000 <= a <= 0x7F_FFFF,
+        BusRegion::CartridgeExtended => 0x40_0000 <= a <= 0x9F_FFFF,
         BusRegion::Z80Area => 0xA0_0000 <= a <= 0xA0_FFFF,
         BusRegion::IoRegisters => 0xA1_0000 <= a <= 0xA1_001F,
         BusRegion::ControlRegisters => 0xA1_1100 <= a <= 0xA1_12FF,
+        BusRegion::CartridgeTime => 0xA1_3000 <= a <= 0xA1_30FF,
         BusRegion::Vdp => a & 0xE7_00E0u32 == 0xC0_0000u32,
         BusRegion::WorkRam => 0xE0_0000 <= a <= 0xFF_FFFF,
-        BusRegion::Unmapped => !(a <= 0x7F_FFFF || 0xA0_0000 <= a <= 0xA0_FFFF || 0xA1_0000 <= a
-            <= 0xA1_001F || 0xA1_1100 <= a <= 0xA1_12FF || a & 0xE7_00E0u32 == 0xC0_0000u32
-            || 0xE0_0000 <= a),
+        BusRegion::Unmapped => !(a <= 0x9F_FFFF || 0xA0_0000 <= a <= 0xA0_FFFF || 0xA1_0000 <= a
+            <= 0xA1_001F || 0xA1_1100 <= a <= 0xA1_12FF || 0xA1_3000 <= a <= 0xA1_30FF || a
+            & 0xE7_00E0u32 == 0xC0_0000u32 || 0xE0_0000 <= a),
     }
 }
 
@@ -75,6 +77,7 @@ pub fn map_region(addr: u32) -> (r: BusRegion)
         (r == BusRegion::Z80Area) <==> in_region(BusRegion::Z80Area, a24(addr)),
         (r == BusRegion::IoRegisters) <==> in_region(BusRegion::IoRegisters, a24(addr)),
         (r == BusRegion::ControlRegisters) <==> in_region(BusRegion::ControlRegisters, a24(addr)),
+        (r == BusRegion::CartridgeTime) <==> in_region(BusRegion::CartridgeTime, a24(addr)),
         (r == BusRegion::Vdp) <==> in_region(BusRegion::Vdp, a24(addr)),
         (r == BusRegion::WorkRam) <==> in_region(BusRegion::WorkRam, a24(addr)),
         (r == BusRegion::Unmapped) <==> in_region(BusRegion::Unmapped, a24(addr)),
@@ -90,7 +93,7 @@ pub fn map_region(addr: u32) -> (r: BusRegion)
     ;
     if a <= 0x3F_FFFF {
         BusRegion::CartridgeRom
-    } else if a <= 0x7F_FFFF {
+    } else if a <= 0x9F_FFFF {
         BusRegion::CartridgeExtended
     } else if a >= 0xA0_0000 && a <= 0xA0_FFFF {
         BusRegion::Z80Area
@@ -98,6 +101,8 @@ pub fn map_region(addr: u32) -> (r: BusRegion)
         BusRegion::IoRegisters
     } else if a >= 0xA1_1100 && a <= 0xA1_12FF {
         BusRegion::ControlRegisters
+    } else if a >= 0xA1_3000 && a <= 0xA1_30FF {
+        BusRegion::CartridgeTime
     } else if a & VDP_DECODE_MASK == 0xC0_0000 {
         BusRegion::Vdp
     } else if a >= 0xE0_0000 {

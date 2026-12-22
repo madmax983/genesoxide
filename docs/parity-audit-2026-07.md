@@ -231,6 +231,12 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F35 | VDP and Z80 control mirrors, VDP byte access, undriven status bits | **FIXED (2026-12-22)** | Decode proved in `verus/bus.rs`; ADR 0019. |
 | F36 | Z80 banked window reads work RAM and cannot reach the VDP | **FIXED (2026-12-22)** | Work RAM and the control area read 0xFF, the VDP ports answer, and accesses wait for a 68000-stalling DMA; ADR 0019. |
 | F37 | No 68000 RAM-refresh delay | **FIXED (2026-12-22)** | 2 cycles every 126, as in GPGX; ADR 0019. |
+| F38 | Header flags `0xF8` read as even-lane SRAM: most retail battery saves dropped | **FIXED (2026-12-22)** | `rom::SramLayout::from_header`, `cartridge/sram.rs` + `verus/cart_sram.rs`; ADR 0020. |
+| F39 | 6-button extras one step early in the poll; I/O direction register ignored | **FIXED (2026-12-22)** | Completes F19's 6-button fix. `io/pad.rs`, `verus/controller_io.rs`; ADR 0020. |
+| F40 | Only the flat and Sega mappers; no unlicensed boards or protection registers | **FIXED (2026-12-22)** | `cartridge/` with a checksum-keyed board table, `verus/cartridge.rs`; boards left out are listed in ADR 0020. |
+| F41 | Serial EEPROM word writes made false clock edges; missing titles; no J-Cart pads | **FIXED (2026-12-22)** | `cartridge/eeprom.rs`; ADR 0020. |
+| F42 | No multitaps or mouse; pad type ignores the header | **FIXED (2026-12-22)** | Team Player, 4-Way Play, Mega Mouse; ADR 0020. |
+| F43 | SMD, byte-swapped and MDX dumps unreadable; region from the header letters only | **FIXED (2026-12-22)** | `rom::normalize_dump`, `region.rs`; ADR 0020. |
 
 **Reconciliation notes.** The coordinator verdict set explicitly graded 26 findings (13 fixed, 2 partial, 1 unverifiable, 10 backlog). Three findings not named in that set were reconciled here from doc + test-map evidence: **F3** (H32 centring) is marked VERIFIED FIXED on the strength of the `h32_centered` + `mode_switch_sequence` goldens; **F8** (VRAM→VRAM copy) is marked OPEN as no test or code change addresses it; **F9** (composite status-register bits) is marked PARTIAL because its 0x80/0x01 sub-bits closed via F17/F23 while its 0x20/0x100 sub-bits stay open under F4/F15. Tally: 14 VERIFIED (incl. F10 informational), 3 PARTIAL (F4, F9, F13), 1 UNVERIFIABLE (F1), 11 OPEN.
 

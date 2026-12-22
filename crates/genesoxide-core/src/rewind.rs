@@ -29,9 +29,9 @@ use alloc::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::{GenesisCoreSnapshot, Mapper};
-use crate::eeprom::Eeprom;
-use crate::rom::SramLayout;
+use crate::api::GenesisCoreSnapshot;
+use crate::cartridge::{CartSram, Eeprom, Mapper};
+use crate::io::MAX_PLAYERS;
 use crate::scheduler::Region;
 use crate::vdp::{AccessType, ControlState, VdpSnapshot};
 use crate::vdp_interlace::InterlaceMode;
@@ -243,15 +243,8 @@ pub struct ScalarState {
     pub region: Region,
     pub overseas: bool,
     pub region_override: Option<Region>,
-    // Cartridge SRAM scalar flags (the `data` buffer is byte-diffed separately).
-    pub sram_enabled: bool,
-    pub sram_has_battery: bool,
-    pub sram_header_declared: bool,
-    pub sram_touched: bool,
-    pub sram_dirty: bool,
-    pub sram_start: u32,
-    pub sram_end: u32,
-    pub sram_layout: SramLayout,
+    /// Cartridge SRAM without its contents (those are byte-diffed separately).
+    pub sram: CartSram,
     /// Serial-EEPROM scalar state (chip, mapper, dirty flag, and the full I2C
     /// machine registers). The backing store (`mem`) is byte-diffed separately,
     /// so this header clone carries an emptied buffer.
@@ -276,14 +269,7 @@ impl ScalarState {
             region: s.region,
             overseas: s.overseas,
             region_override: s.region_override,
-            sram_enabled: s.sram.enabled,
-            sram_has_battery: s.sram.has_battery,
-            sram_header_declared: s.sram.header_declared,
-            sram_touched: s.sram.touched,
-            sram_dirty: s.sram.dirty,
-            sram_start: s.sram.start,
-            sram_end: s.sram.end,
-            sram_layout: s.sram.layout,
+            sram: s.sram.header_clone(),
             eeprom: s.eeprom.header_clone(),
         }
     }
@@ -304,14 +290,7 @@ impl ScalarState {
         s.region = self.region;
         s.overseas = self.overseas;
         s.region_override = self.region_override;
-        s.sram.enabled = self.sram_enabled;
-        s.sram.has_battery = self.sram_has_battery;
-        s.sram.header_declared = self.sram_header_declared;
-        s.sram.touched = self.sram_touched;
-        s.sram.dirty = self.sram_dirty;
-        s.sram.start = self.sram_start;
-        s.sram.end = self.sram_end;
-        s.sram.layout = self.sram_layout;
+        s.sram.restore_header(&self.sram);
         s.eeprom.restore_header(&self.eeprom);
     }
 }
@@ -329,6 +308,8 @@ pub struct FieldDelta {
     pub ym2612: Option<crate::ym2612::Ym2612>,
     pub port1: Option<crate::io::ControllerPort>,
     pub port2: Option<crate::io::ControllerPort>,
+    #[serde(default)]
+    pub io: Option<crate::io::SharedIo>,
     pub vdp_meta: Option<VdpMeta>,
     pub scalars: Option<ScalarState>,
     pub mapper: Option<Mapper>,
@@ -345,6 +326,7 @@ impl FieldDelta {
             ym2612: (before.ym2612 != after.ym2612).then(|| after.ym2612.clone()),
             port1: (before.port1 != after.port1).then(|| after.port1.clone()),
             port2: (before.port2 != after.port2).then(|| after.port2.clone()),
+            io: (before.io != after.io).then(|| after.io.clone()),
             vdp_meta: {
                 let b = VdpMeta::from_snapshot(&before.vdp);
                 let a = VdpMeta::from_snapshot(&after.vdp);
@@ -383,6 +365,9 @@ impl FieldDelta {
         if let Some(v) = &self.port2 {
             target.port2 = v.clone();
         }
+        if let Some(v) = &self.io {
+            target.io = v.clone();
+        }
         if let Some(v) = &self.vdp_meta {
             v.apply_to(&mut target.vdp);
         }
@@ -397,7 +382,7 @@ impl FieldDelta {
             n += 64;
         }
         if self.mapper.is_some() {
-            n += 16;
+            n += 96;
         }
         if self.scheduler.is_some() {
             n += 24;
@@ -412,10 +397,13 @@ impl FieldDelta {
             n += 1024;
         }
         if self.port1.is_some() {
-            n += 8;
+            n += size_of::<crate::io::ControllerPort>();
         }
         if self.port2.is_some() {
-            n += 8;
+            n += size_of::<crate::io::ControllerPort>();
+        }
+        if self.io.is_some() {
+            n += size_of::<crate::io::SharedIo>();
         }
         if let Some(v) = &self.vdp_meta {
             n += v.estimated_bytes();
@@ -432,8 +420,8 @@ impl FieldDelta {
 /// Controller input recorded for a frame, enabling deterministic replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FrameInput {
-    pub port1_buttons: u16,
-    pub port2_buttons: u16,
+    /// Buttons each player holds, in player order.
+    pub buttons: [u16; MAX_PLAYERS as usize],
 }
 
 // ── Frame delta ─────────────────────────────────────────────────────────────
@@ -1045,7 +1033,7 @@ mod tests {
         };
         // SRAM: enable the header-less buffer (allocating it, so the delta
         // also resizes), flip the scalar flags and mutate a backing byte.
-        target.sram.set_enabled(true);
+        target.sram.write(0x20_0000, 0);
         assert!(
             !target.sram.data.is_empty(),
             "enabling allocates the SRAM buffer",
@@ -1089,7 +1077,6 @@ mod tests {
         assert_eq!(recon.overseas, target.overseas);
         assert_eq!(recon.region_override, target.region_override);
         assert_eq!(recon.mapper, target.mapper);
-        assert_eq!(recon.sram.enabled, target.sram.enabled);
         assert_eq!(recon.sram.touched, target.sram.touched);
         assert_eq!(recon.sram.dirty, target.sram.dirty);
         assert_eq!(recon.sram.data, target.sram.data);
@@ -1104,7 +1091,7 @@ mod tests {
     /// keyframe's absent-EEPROM state.
     #[test]
     fn delta_carries_eeprom_state() {
-        use crate::eeprom::{Eeprom, EepromMapper, EepromType};
+        use crate::cartridge::eeprom::{Eeprom, EepromMapper, EepromType};
 
         let seq = snapshot_sequence(1);
         let keyframe = seq[0].1.clone();
