@@ -397,9 +397,11 @@ fn stereo_panning() {
     eprintln!("  Left pan: L={l_rms:.6}, R={r_rms:.6}");
 
     assert!(l_rms > 0.001, "Left channel should have signal");
+    // The discrete chip's DAC steps by 8 of 256 levels on a muted side whenever
+    // the channel is negative (the "ladder effect"), about 3% of a full tone.
     assert!(
-        r_rms < l_rms * 0.01,
-        "Right channel should be silent with left-only panning"
+        r_rms < l_rms * 0.04,
+        "Right channel should be nearly silent with left-only panning"
     );
 }
 

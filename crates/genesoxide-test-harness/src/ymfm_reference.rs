@@ -70,6 +70,7 @@ impl Ymfm2612Renderer {
                     self.ym.write(1, reg, val);
                 }
                 VgmCommand::Psg { .. } => {}
+                VgmCommand::Ym2612Reset => self.ym.reset(),
                 VgmCommand::DacWrite { offset, wait } => {
                     if let Some(&byte) = vgm.dac_data.get(offset as usize) {
                         self.ym.write(0, 0x2A, byte);
@@ -206,6 +207,7 @@ mod tests {
     use super::*;
     use crate::vgm::VgmBuilder;
     use crate::vgm::{estimate_frequency, save_wav, zero_crossings};
+    use genesoxide_core::ym2612::Ym2612;
     use std::path::Path;
 
     fn steady_window(samples: &[f32]) -> &[f32] {
@@ -373,9 +375,269 @@ mod tests {
             .build()
     }
 
+    /// Runs both chips sample by sample under a random register stream and
+    /// returns the first difference. `setup` is written before the first
+    /// sample; `writes` makes one random access.
+    ///
+    /// Outputs are compared as ymfm computes them from the summed 9-bit
+    /// channel values, so they are equal only if every channel is.
+    fn first_divergence(
+        rng: &mut Lcg,
+        setup: Vec<Write>,
+        writes: &dyn Fn(&mut Lcg) -> Vec<Write>,
+    ) -> Option<String> {
+        // Raw units of `Ym2612::output_sample`: 1/32 DAC step.
+        const STEP: f64 = 1.0 / (1536.0 * 0.9937);
+        // The envelope counter skips 0 when it wraps after 4096 envelope
+        // clocks (12288 samples), which ymfm does not model.
+        const MAX_SAMPLES: u32 = 12_000;
+        let mut ours = Ym2612::new();
+        let mut theirs = Ymfm2612::new();
+        theirs.reset();
+        for (bank, reg, val) in setup {
+            ours.write_address(bank, reg);
+            ours.write_data(val);
+            theirs.write(bank, reg, val);
+        }
+        let mut log = Vec::new();
+        let mut elapsed = 0;
+        while elapsed < MAX_SAMPLES {
+            for _ in 0..=rng.below(5) {
+                let mut key_change = false;
+                for (bank, reg, val) in writes(rng) {
+                    ours.write_address(bank, reg);
+                    ours.write_data(val);
+                    theirs.write(bank, reg, val);
+                    log.push(format!("{bank}:{reg:02X}={val:02X}"));
+                    key_change |= reg == 0x28;
+                }
+                // ymfm takes key changes at the next sample.
+                if key_change {
+                    break;
+                }
+            }
+            let samples = if rng.below(10) == 0 {
+                2000
+            } else {
+                rng.below(150) + 1
+            }
+            .min(MAX_SAMPLES - elapsed);
+            elapsed += samples;
+            for sample in 0..samples {
+                // ymfm advances the chip before it computes a sample and ours
+                // after, so compare with the sample ours would make next.
+                ours.output_sample();
+                let (l, r) = ours.clone().output_sample();
+                // ymfm keeps the constant part of the DAC offset (4 steps per
+                // channel) that ours leaves out.
+                let scale = |v: f32| {
+                    let steps = (f64::from(v) / STEP).round() as i32 + 24;
+                    steps * 128 * 64 / (6 * 65)
+                };
+                let got = (scale(l), scale(r));
+                let want = theirs.generate_sample();
+                if got != want {
+                    let tail = &log[log.len().saturating_sub(14)..];
+                    return Some(format!(
+                        "time {elapsed} sample {sample}: {got:?} vs {want:?} after {tail:?}"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Bank, register, value.
+    type Write = (u8, u8, u8);
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as u32) % n
+        }
+    }
+
+    /// A random write to one of the registers in `kinds`.
+    ///
+    /// Frequencies are written as latch/commit pairs: ymfm has one latch per
+    /// bank and ignores a commit without a latch write. Three settings stay
+    /// fixed because the order of ymfm's steps shows in them:
+    /// - Both speakers are on: ymfm leaves the DAC offset of negative samples
+    ///   off a muted side.
+    /// - No feedback: ymfm takes a write after operator 1's previous sample,
+    ///   ours before it (`feedback_matches_ymfm_exactly` covers feedback).
+    /// - No LFO pitch: ymfm steps the LFO before the phases and ours after, as
+    ///   Genesis Plus GX (`lfo_pm_depth_matches_ymfm` covers it).
+    fn random_write(rng: &mut Lcg, kinds: &[u8], algorithms: &[u8]) -> Vec<Write> {
+        let bank = rng.below(2) as u8;
+        let ch = rng.below(3) as u8;
+        let slot = rng.below(4) as u8 * 4;
+        let val = rng.below(256) as u8;
+        let kind = kinds[rng.below(kinds.len() as u32) as usize];
+        let write = match kind {
+            0x22 => (0, 0x22, val & 0x07),
+            0x27 => (0, 0x27, val & 0x7F),
+            0x28 | 0x2A | 0x2B => (0, kind, val),
+            // Keep the sum of four carriers below the clipping point.
+            0x40 => (bank, 0x40 + ch + slot, 24 + (val & 0x1F)),
+            // Effective rates 2-7 step in a pattern ymfm rounds differently
+            // from Genesis Plus GX, so keep the rates 0 or well above them.
+            0x50..=0x7F if val & 0x1F != 0 => (bank, kind + ch + slot, val | 0x04),
+            0x80 => (bank, kind + ch + slot, val | 0x02),
+            0x30..=0x8F => (bank, kind + ch + slot, val),
+            0xA0 => {
+                let high = rng.below(64) as u8;
+                return vec![(bank, 0xA4 + ch, high), (bank, 0xA0 + ch, val)];
+            }
+            0xA8 => {
+                let high = rng.below(64) as u8;
+                return vec![(0, 0xAC + ch, high), (0, 0xA8 + ch, val)];
+            }
+            0xB0 => {
+                let algorithm = algorithms[(val & 0x3F) as usize % algorithms.len()];
+                (bank, 0xB0 + ch, algorithm)
+            }
+            0xB4 => (bank, 0xB4 + ch, 0xC0 | (val & 0x30)),
+            _ => unreachable!("no generator for register {kind:02X}"),
+        };
+        vec![write]
+    }
+
+    /// Runs 60 random streams, each starting with the writes of `setup`.
+    fn assert_matches_ymfm(
+        setup: &dyn Fn(&mut Lcg) -> Vec<Write>,
+        writes: &dyn Fn(&mut Lcg) -> Vec<Write>,
+    ) {
+        let failures: Vec<_> = (1..=60)
+            .filter_map(|seed| {
+                let mut rng = Lcg(seed);
+                let setup = setup(&mut rng);
+                first_divergence(&mut rng, setup, writes).map(|at| format!("seed {seed} {at}"))
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "{} of 60 streams diverge from ymfm; first: {}",
+            failures.len(),
+            failures[0]
+        );
+    }
+
+    /// Bank and register offset of all 24 operators.
+    fn operators() -> impl Iterator<Item = (u8, u8)> {
+        (0..2).flat_map(|bank| {
+            (0..3).flat_map(move |ch| (0..4).map(move |slot| (bank, ch + 4 * slot)))
+        })
+    }
+
+    /// A quiet algorithm 7 patch on every channel: no modulation, which ours
+    /// delays and ymfm does not, and no clipping, whose limits differ by a step.
+    fn quiet_patch() -> Vec<Write> {
+        operators()
+            .map(|(bank, op)| (bank, 0x40 + op, 24))
+            .chain((0..6).map(|ch| (ch / 3, 0xB0 + ch % 3, 7)))
+            .collect()
+    }
+
+    /// Notes and every envelope and frequency register.
+    const NOTES: [u8; 12] = [
+        0x28, 0x28, 0x28, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0xA0, 0xA0, 0xB0,
+    ];
+
+    #[test]
+    fn random_notes_match_ymfm_exactly() {
+        assert_matches_ymfm(&|_| quiet_patch(), &|rng| {
+            random_write(rng, &NOTES, &[4, 6, 7])
+        });
+    }
+
+    #[test]
+    fn random_stopped_lfo_tremolo_matches_ymfm_exactly() {
+        // A stopped LFO attenuates every operator with tremolo on.
+        let kinds = [&NOTES[..], &[0x22, 0xB4, 0xB4]].concat();
+        assert_matches_ymfm(&|_| quiet_patch(), &|rng| {
+            random_write(rng, &kinds, &[4, 6, 7])
+        });
+    }
+
+    #[test]
+    fn running_lfo_tremolo_matches_ymfm() {
+        // ymfm's first LFO step is two samples late, so this is not exact.
+        for (ams, rate) in [(1, 7), (2, 7), (3, 7), (3, 6), (3, 0)] {
+            let vgm = VgmBuilder::new()
+                .ym_write(0, 0x22, 0x08 | rate)
+                .ym_write(0, 0xB0, 0x07)
+                .ym_write(0, 0xB4, 0xC0 | ams << 4)
+                .ym_write(0, 0x44, 127)
+                .ym_write(0, 0x48, 127)
+                .ym_write(0, 0x4C, 127)
+                .ym_write(0, 0x30, 0x01)
+                .ym_write(0, 0x50, 0x1F)
+                .ym_write(0, 0x60, 0x80)
+                .ym_write(0, 0xA4, 0x24)
+                .ym_write(0, 0xA0, 0x3B)
+                .ym_write(0, 0x28, 0x10)
+                .wait(44_100)
+                .build();
+            let m = Ymfm2612Renderer::compare_against_genesoxide(&vgm);
+            assert!(
+                m.correlation_left > 0.99 && (0.95..=1.05).contains(&m.rms_ratio_left),
+                "tremolo depth {ams} rate {rate}: corr={:.4} rms_ratio={:.4}",
+                m.correlation_left,
+                m.rms_ratio_left
+            );
+        }
+    }
+
+    #[test]
+    fn random_channel_3_mode_and_dac_match_ymfm_exactly() {
+        // The DAC stays on or off: ours stops channel 6's phases meanwhile, as
+        // Genesis Plus GX does, and ymfm does not.
+        let setup = |rng: &mut Lcg| {
+            let mut writes = quiet_patch();
+            writes.push((0, 0x2B, rng.below(2) as u8 * 0x80));
+            writes
+        };
+        let kinds = [&NOTES[..], &[0x27, 0xA8, 0xA8, 0x2A, 0xB4]].concat();
+        assert_matches_ymfm(&setup, &|rng| random_write(rng, &kinds, &[4, 6, 7]));
+    }
+
+    #[test]
+    fn feedback_matches_ymfm_exactly() {
+        // One note per channel, keyed after the patch is set. The attack is not
+        // instant, so operator 1 is silent when ymfm takes the key-on.
+        let setup = |rng: &mut Lcg| {
+            let mut writes = Vec::new();
+            for (bank, op) in operators() {
+                writes.push((bank, 0x30 + op, rng.below(128) as u8));
+                writes.push((bank, 0x40 + op, 24 + rng.below(32) as u8));
+                writes.push((bank, 0x50 + op, 10 + rng.below(15) as u8));
+                writes.push((bank, 0x60 + op, 4 + rng.below(28) as u8));
+                writes.push((bank, 0x80 + op, rng.below(256) as u8 | 0x02));
+            }
+            for bank in 0..2 {
+                for ch in 0..3 {
+                    let algorithm = [4, 6][rng.below(2) as usize];
+                    let feedback = rng.below(8) as u8;
+                    writes.push((bank, 0xB0 + ch, feedback << 3 | algorithm));
+                    writes.push((bank, 0xA4 + ch, rng.below(64) as u8));
+                    writes.push((bank, 0xA0 + ch, rng.below(256) as u8));
+                    writes.push((0, 0x28, 0xF0 | bank << 2 | ch));
+                }
+            }
+            writes
+        };
+        assert_matches_ymfm(&setup, &|_| vec![]);
+    }
+
     /// A 4-operator tone on a single algorithm with operator 1 feedback, used to
     /// exercise each algorithm's operator-connection topology against ymfm.
-    fn algorithm_vgm(algo: u8, feedback: u8) -> crate::vgm::Vgm {
+    fn algorithm_vgm(algo: u8, feedback: u8, modulator_tl: u8) -> crate::vgm::Vgm {
         let (fnum, block) = (1083u16, 4u8);
         let fnum_hi = ((block & 7) << 3) | ((fnum >> 8) & 0x07) as u8;
         let fnum_lo = (fnum & 0xFF) as u8;
@@ -383,10 +645,21 @@ mod tests {
             .ym_write(0, 0xB0, (feedback << 3) | (algo & 0x07))
             .ym_write(0, 0xB4, 0xC0);
         // register slot order: 0x00=op1, 0x08=op2, 0x04=op3, 0x0C=op4
+        let modulators: &[u8] = match algo {
+            0..=3 => &[0x00, 0x08, 0x04],
+            4 => &[0x00, 0x04],
+            // Operator 1 always modulates itself.
+            _ => &[0x00],
+        };
         for off in [0x00u8, 0x08, 0x04, 0x0C] {
+            let tl = if modulators.contains(&off) {
+                modulator_tl
+            } else {
+                0
+            };
             b = b
                 .ym_write(0, 0x30 + off, 0x01)
-                .ym_write(0, 0x40 + off, 0x00)
+                .ym_write(0, 0x40 + off, tl)
                 .ym_write(0, 0x50 + off, 0x1F)
                 .ym_write(0, 0x60 + off, 0x00)
                 .ym_write(0, 0x70 + off, 0x00)
@@ -406,8 +679,13 @@ mod tests {
         // driven hard (feedback or non-zero modulator TL): corr collapsed to ~0.05
         // while all other algorithms stayed > 0.99. Check every algorithm with op1
         // feedback so a topology error cannot hide behind silent modulators.
+        //
+        // Algorithms 0-3 and 5 have a modulation path that reaches its operator one
+        // sample late on the chip and in ours, which ymfm leaves out, and ymfm's
+        // output is one sample ahead of ours. At full modulator level feedback 6
+        // makes noise, where one sample hides everything else, so run it lower.
         for algo in 0u8..=7 {
-            let vgm = algorithm_vgm(algo, 6);
+            let vgm = algorithm_vgm(algo, 6, 40);
             let m = Ymfm2612Renderer::compare_against_genesoxide(&vgm);
             eprintln!(
                 "algorithm {algo} (fb=6): corr={:.4} rms_ratio={:.4}",

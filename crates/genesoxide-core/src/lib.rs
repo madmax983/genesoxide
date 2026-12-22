@@ -34,6 +34,7 @@ pub mod vdp_dma;
 pub mod vdp_interlace;
 pub mod vdp_pattern;
 pub mod ym2612;
+pub mod ym2612_timer;
 pub mod z80;
 pub mod z80_arbiter;
 
