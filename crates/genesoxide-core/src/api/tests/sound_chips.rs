@@ -72,8 +72,8 @@ fn program(ym: &[(u8, u8)], psg: &[u8]) -> GenesisCore {
     rom[0..4].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
     rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
     for (start, words) in [(0x200, code), (RESET_ROUTINE as usize, reset)] {
-        for (at, word) in rom[start..].chunks_exact_mut(2).zip(words) {
-            at.copy_from_slice(&word.to_be_bytes());
+        for (at, word) in rom[start..].as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            *at = word.to_be_bytes();
         }
     }
     let mut core = GenesisCore::new();
@@ -224,8 +224,8 @@ fn a_stepped_polling_loop_sees_the_busy_flag_clear() {
     rom[0..4].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
     rom[4..8].copy_from_slice(&0x0000_0200u32.to_be_bytes());
     let code: [u16; 5] = [0x4A39, 0x00A0, 0x4000, 0x6BF8, 0x60FE];
-    for (at, word) in rom[0x200..].chunks_exact_mut(2).zip(code) {
-        at.copy_from_slice(&word.to_be_bytes());
+    for (at, word) in rom[0x200..].as_chunks_mut::<2>().0.iter_mut().zip(code) {
+        *at = word.to_be_bytes();
     }
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
