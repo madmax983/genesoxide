@@ -96,9 +96,10 @@ pub const fn hscroll_offset(reg0b: u8, line: u16) -> u16 {
     (line & mask) << 2
 }
 
-/// The pixels `[start, end)` of display line `line` that the window covers in
-/// place of plane A, for registers 0x11 (horizontal) and 0x12 (vertical).
-/// Both ends are multiples of 16, and one of them is a screen edge.
+/// The pixels `[start, end)` that the window covers in place of plane A.
+///
+/// `reg11` is the horizontal split, `reg12` the vertical one, `line` the
+/// display line. Both ends are multiples of 16, and one of them is a screen edge.
 #[inline]
 #[must_use]
 pub const fn window_range(reg11: u8, reg12: u8, line: u16, width: u16) -> (u16, u16) {

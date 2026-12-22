@@ -108,9 +108,12 @@ pub const fn slots_per_line(h40: bool, blank: bool, access: SlotUse) -> i32 {
     }
 }
 
-/// The part of a transfer of `remaining` units that fits in `ticks` more
-/// master ticks of a line, at `slots` units per line: its units, and the ticks
-/// it takes. A transfer that does not end in this line takes all of them.
+/// The part of a transfer that fits in the rest of a line: its units, and the
+/// master ticks it takes.
+///
+/// `remaining` units are left, `ticks` is the rest of the line, and `slots` the
+/// units per whole line. A transfer that does not end in this line takes all
+/// of `ticks`.
 #[must_use]
 pub const fn line_part(remaining: u32, ticks: i32, slots: i32) -> (u32, i32) {
     if ticks <= 0 {

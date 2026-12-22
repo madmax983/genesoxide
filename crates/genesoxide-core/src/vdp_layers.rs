@@ -116,7 +116,7 @@ mod tests {
 
     /// All plane pixels a line can hold.
     fn planes() -> impl Iterator<Item = u8> {
-        (0..=0xFFu8).filter(|&p| opaque(p) || p & 0x7F == 0)
+        (0..=0xFFu8).filter(|&p| opaque(p) || p & !HIGH_TILE == 0)
     }
 
     #[test]

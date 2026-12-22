@@ -114,8 +114,6 @@ sequenceDiagram
   instructions do not check for supervisor mode.
 - GPGX locks the 68000 up on some illegal addresses. We return open bus, and
   keep 68000 writes to the PSG through `0xA07Fxx` working.
-- An H-interrupt is delivered at the end of its line, so its handler's writes
-  show from the next line.
 - The TMSS register is ignored (F28, harmless).
 - YM2612 mirrors, status reads and word writes, and which DMA types stall the
   68000, are separate work.

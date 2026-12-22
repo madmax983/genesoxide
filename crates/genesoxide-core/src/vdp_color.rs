@@ -34,9 +34,9 @@
 //! The Verus proof of these functions is `verus/vdp_color.rs`: the pixel word
 //! round-trips its colour and intensity and is always a table index, the
 //! levels are strictly increasing with shadow below 128 and highlight from 128
-//! up, RGB565 holds the top bits of each channel, and the shadow/highlight
-//! operator rule is a saturating step. Keep the two in step: change the specs
-//! there first, then this code.
+//! up, and RGB565 holds the top bits of each channel. Keep the two in step:
+//! change the specs there first, then this code. Which intensity a pixel gets
+//! is decided in [`crate::vdp_layers`].
 
 /// A composited output pixel: three 3-bit colour levels plus an intensity.
 ///
@@ -60,13 +60,6 @@ pub const NORMAL: u8 = 0;
 pub const SHADOW: u8 = 1;
 /// Intensity: highlight (half brightness plus 128).
 pub const HIGHLIGHT: u8 = 2;
-
-/// Shadow/highlight operator sprite: none.
-pub const OP_NONE: u8 = 0;
-/// Shadow/highlight operator sprite: shadow (palette 3, colour 15).
-pub const OP_SHADOW: u8 = 1;
-/// Shadow/highlight operator sprite: highlight (palette 3, colour 14).
-pub const OP_HIGHLIGHT: u8 = 2;
 
 /// Number of table entries: four intensity codes by 512 colours.
 pub const TABLE_LEN: usize = 2048;
@@ -97,40 +90,6 @@ pub const fn intensity_of(p: Pixel) -> u8 {
 #[must_use]
 pub const fn with_intensity(p: Pixel, intensity: u8) -> Pixel {
     (p & 0x1FF) | (((intensity & 3) as u16) << 9)
-}
-
-/// The intensity of a shadow/highlight-mode pixel before operator sprites:
-/// a high-priority winner is normal, everything else (low priority, or the
-/// backdrop) is shadowed.
-#[must_use]
-pub const fn base_intensity(high_priority: bool) -> u8 {
-    if high_priority { NORMAL } else { SHADOW }
-}
-
-/// Applies an operator sprite `op` to a pixel of intensity `base`: a
-/// highlight operator brightens by one step (shadow to normal, normal to
-/// highlight), a shadow operator darkens by one step, both saturating.
-#[must_use]
-pub const fn apply_operator(base: u8, op: u8) -> u8 {
-    if op == OP_HIGHLIGHT {
-        if base == SHADOW {
-            NORMAL
-        } else if base == NORMAL || base == HIGHLIGHT {
-            HIGHLIGHT
-        } else {
-            base
-        }
-    } else if op == OP_SHADOW {
-        if base == HIGHLIGHT {
-            NORMAL
-        } else if base == NORMAL || base == SHADOW {
-            SHADOW
-        } else {
-            base
-        }
-    } else {
-        base
-    }
 }
 
 /// The 8-bit channel value of 3-bit level `level` (0-7) at `intensity`.
@@ -390,37 +349,6 @@ mod tests {
         assert_eq!(rgba(pixel(0x0EEE, SHADOW)), [127, 127, 127, 0xFF]);
         assert_eq!(rgba(pixel(0x0000, HIGHLIGHT)), [128, 128, 128, 0xFF]);
         assert_eq!(rgba(pixel(0x0EEE, HIGHLIGHT)), [255, 255, 255, 0xFF]);
-    }
-
-    #[test]
-    fn operator_rule_matches_the_old_writeback_table() {
-        // The renderer's old (base, op) table, with its own codes
-        // 0 = shadow, 1 = normal, 2 = highlight for `base`.
-        let old = |base: u8, op: u8| -> u8 {
-            match (base, op) {
-                (0, 2) => 1,
-                (1 | 2, 2) => 2,
-                (2, 1) => 1,
-                (1 | 0, 1) => 0,
-                _ => base,
-            }
-        };
-        let to_old = |i: u8| match i {
-            SHADOW => 0,
-            NORMAL => 1,
-            _ => 2,
-        };
-        for base in [NORMAL, SHADOW, HIGHLIGHT] {
-            for op in [OP_NONE, OP_SHADOW, OP_HIGHLIGHT] {
-                assert_eq!(
-                    to_old(apply_operator(base, op)),
-                    old(to_old(base), op),
-                    "base {base} op {op}"
-                );
-            }
-        }
-        assert_eq!(base_intensity(true), NORMAL);
-        assert_eq!(base_intensity(false), SHADOW);
     }
 
     #[test]

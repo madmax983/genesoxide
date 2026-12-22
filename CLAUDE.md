@@ -78,12 +78,16 @@ audio is generated, not silent.
   invariants, two-word decode, register writes, DMA trigger bits, data-port address decode,
   save-state replay), `verus/vdp_interlace.rs` (interlace field state, interlaced V counter,
   mode 2 pattern/sprite geometry; pattern rows 4-byte aligned inside VRAM), `verus/vdp_dma.rs` (DMA length, 128 KB source window,
-  end-of-DMA source registers, fill/copy `addr ^ 1`), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
+  end-of-DMA source registers, fill/copy `addr ^ 1`, slot rates and per-line split), `verus/cpu_alu.rs` (68000 ADD/SUB/CMP
   value and flags as integer arithmetic; condition codes after CMP mean their comparison),
   `verus/vdp_color.rs` (pixel word round-trip and table index, colour levels, RGB565 = top bits
-  of RGBA, shadow/highlight operator as a saturating step),
+  of RGBA),
   `verus/vdp_pattern.rs` (packed pattern rows: pixel extraction, horizontal flip mirrors and
   is an involution, a run's bits are zero exactly when the run is transparent),
+  `verus/vdp_timing.rs` (H counter values, beam position, FIFO entries leave on the first slot),
+  `verus/vdp_layers.rs` (layer priority and shadow/highlight), `verus/vdp_plane.rs` (nametable reads
+  stay inside 8 KB, window = either split), `verus/vdp_sprite.rs` (table address, pixel budget and
+  X = 0 masking),
   `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
   allocation behaves exactly like an eager buffer),
   `verus/frame_stats.rs` (firmware frame-time statistics: counters describe the recorded times,
@@ -99,6 +103,13 @@ audio is generated, not silent.
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
+- VDP line model: every VDP access carries its tick into the 3420-tick line (`vdp_timing.rs`). Per
+  line the core calls `begin_scanline`, `draw_scanline` (line start), `clock_h_interrupt`, runs the
+  68000, then `finish_scanline_to`. A write up to tick 860 (H-blank) changes the whole line, a later
+  one from the beam on (`vdp/render.rs`). Sprites are found one line ahead and resolved before they
+  meet the planes; DMA runs in per-line parts (`vdp/dma.rs`). Test ROMs must set the Mode 5 bit.
+  `vdp/line_tests.rs` checks the renderer against a per-dot model. See
+  `docs/adr/0021-vdp-line-model.md`.
 - Interlace: `vdp_interlace::FieldState` takes LSM1-LSM0 and the field at each frame boundary
   (`Vdp::end_frame`), as in GPGX; status bit 4, the HV counter and rendering read that latched
   state. Mode 2 output weaves both fields into one 448/480-line buffer. See
@@ -127,8 +138,7 @@ audio is generated, not silent.
   (`tests/frame_allocations.rs`): no per-line `to_vec`/`clone` of chips or traces. The timed
   YM/PSG write traces hold one frame unless `set_audio_trace_capture(true)`. Plane rendering works
   in cell-row runs on packed `u32` pattern rows (`vdp_pattern.rs`) and skips all-transparent runs
-  and sprite cells; the old per-pixel renderer is the proptest reference in `vdp.rs` tests (dense
-  and sparse VRAM). Release
+  and sprite cells; a per-dot model in `vdp/line_tests.rs` is the proptest reference. Release
   builds use fat LTO. See `docs/adr/0015-profiling-and-zero-allocation-frames.md` and
   `docs/perf/2026-12-profile.md`.
 - Video output: the renderer composites 16-bit pixel words (`vdp_color::Pixel`: 3-bit RGB levels +
@@ -146,7 +156,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cart_sram`, `save_state` and the firmware's `stats` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `vdp_timing`, `vdp_plane`, `vdp_sprite`, the line renderer, `cart_sram`, `save_state` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the

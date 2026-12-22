@@ -307,7 +307,7 @@ impl PlaneSource<'_> {
 /// Returns whether it hit one of them (the collision flag).
 fn draw_sprite(
     vram: &[u8; VRAM_SIZE],
-    sprite: &LineSprite,
+    sprite: LineSprite,
     cells: u16,
     width: u16,
     double: bool,
@@ -505,7 +505,7 @@ impl Vdp {
             row.clear_sprites();
             let mut collision = false;
             let mut budget = LineBudget::new(max_pixels, carried);
-            for sprite in self.line.list[field].sprites() {
+            for &sprite in self.line.list[field].sprites() {
                 if budget.spent() {
                     break;
                 }

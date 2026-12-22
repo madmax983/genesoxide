@@ -71,7 +71,7 @@ fn sprite(vdp: &mut Vdp, slot: u16, x: u16, y: u16, size: u16, link: u16, attr: 
 fn rows(vdp: &mut Vdp, line: u16) -> Vec<Vec<Pixel>> {
     let mut rows = Vec::new();
     vdp.render_scanline_to(line, &mut |row: &Scanline<'_>| {
-        rows.push(row.pixels().to_vec())
+        rows.push(row.pixels().to_vec());
     });
     rows
 }
@@ -241,10 +241,10 @@ fn sprite_dots(vdp: &Vdp, y: u16, double: bool) -> Vec<Option<Dot>> {
                 };
                 let name = attr + tile_x / 8 * h + tile_y / cell;
                 let plain = (attr & 0xE000) | (name & 0x07FF);
-                let d = tile_dot(vdp, plain, tile_x % 8, tile_y % cell, double);
+                let shown = tile_dot(vdp, plain, tile_x % 8, tile_y % cell, double);
                 let slot = &mut line[usize::from(sx)];
-                if d.opaque() && slot.is_none() {
-                    *slot = Some(d);
+                if shown.opaque() && slot.is_none() {
+                    *slot = Some(shown);
                 }
             }
         }
