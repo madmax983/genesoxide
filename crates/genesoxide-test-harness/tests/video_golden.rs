@@ -749,11 +749,10 @@ fn hint_raster_bands() {
     //
     // HINT delivery is line-granular: the handler for scanline L runs during
     // L's hblank and its reg 0x07 write takes effect on the NEXT rendered line.
-    // The net result is a one-line lag — band 0 covers lines 0..=16 (line 0 has
-    // no HINT, then the first 16 HINTs still select index 0), and band `b`
-    // (b >= 1) covers lines `16b+1..=16b+16`. So the band index is
-    // `(y - 1) / 16` for y >= 1, and 0 at y = 0.
-    let band_of = |y: usize| if y == 0 { 0 } else { (y - 1) / BAND_HEIGHT };
+    // The H-int counter is reloaded on the last line of the frame, so with
+    // reg 0x0A = 0 the first HINT belongs to line 0 (ADR 0019): `y` HINTs have
+    // been handled when line `y` is drawn, and its band index is `y / 16`.
+    let band_of = |y: usize| y / BAND_HEIGHT;
     let expected_at = |y: usize| normal_rgba(BAND_COLORS[band_of(y)]);
 
     // Sanity on a couple of band colors.
@@ -792,17 +791,16 @@ fn hint_raster_bands() {
         "band 2 (y=40) and band 12 (y=200) are different colors"
     );
 
-    // The band-0/band-1 boundary lands exactly at the 16-line HINT step (with
-    // the one-line delivery lag): the last line of band 0 (y=16) still shows
-    // band 0's color, the first line of band 1 (y=17) shows band 1's color.
-    assert_eq!(band_of(16), 0, "model: y=16 is band 0");
-    assert_eq!(band_of(17), 1, "model: y=17 is band 1");
-    assert_eq!(pixel(&fb, 160, 16), expected_at(16), "y=16 is still band 0");
-    assert_eq!(pixel(&fb, 160, 17), expected_at(17), "y=17 is band 1");
+    // The band-0/band-1 boundary lands exactly at the 16-line HINT step: the
+    // last line of band 0 is y=15 and the first line of band 1 is y=16.
+    assert_eq!(band_of(15), 0, "model: y=15 is band 0");
+    assert_eq!(band_of(16), 1, "model: y=16 is band 1");
+    assert_eq!(pixel(&fb, 160, 15), expected_at(15), "y=15 is still band 0");
+    assert_eq!(pixel(&fb, 160, 16), expected_at(16), "y=16 is band 1");
     assert_ne!(
+        pixel(&fb, 160, 15),
         pixel(&fb, 160, 16),
-        pixel(&fb, 160, 17),
-        "the band boundary falls between y=16 and y=17"
+        "the band boundary falls between y=15 and y=16"
     );
 
     check_golden("hint_raster_bands", &fb);
