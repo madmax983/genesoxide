@@ -7207,6 +7207,8 @@ mod tests {
         const WINDOW_FRAMES: u64 = 1800;
         let rom = vec![0u8; 0x8000];
         let mut core = GenesisCore::new();
+        // Rewind is off by default without the `std` feature.
+        core.execute(Command::SetRewindConfig(CoreOptions::desktop().rewind));
         core.execute(Command::LoadRom(rom));
 
         // Warm up to a representative state.
