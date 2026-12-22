@@ -23,6 +23,7 @@ pub use crate::vdp_command::AccessType;
 use crate::vdp_command::{self, CommandLatch, ControlWrite, DmaKind};
 use crate::vdp_dma;
 use crate::vdp_interlace::{self, FieldState, InterlaceMode};
+use crate::vdp_pattern::{self, PatternRow};
 
 /// Active display height in V28 mode (NTSC and PAL default).
 const ACTIVE_HEIGHT_V28: usize = 224;
@@ -255,9 +256,9 @@ struct CellRow {
     /// Masked nametable address and row in the cell this row was decoded
     /// for, or [`Self::INVALID`].
     key: u32,
-    /// Colour index (0-15, 0 = transparent) of each pixel, left to right on
-    /// screen (horizontal flip already applied).
-    pixels: [u8; 8],
+    /// The packed pattern row (see [`vdp_pattern`]), left to right on screen
+    /// (horizontal flip already applied).
+    pixels: PatternRow,
     /// First CRAM entry of the cell's palette (0, 16, 32 or 48).
     palette_base: u8,
     /// The nametable entry's priority bit.
@@ -270,7 +271,7 @@ impl CellRow {
     /// An empty cache.
     const EMPTY: Self = Self {
         key: Self::INVALID,
-        pixels: [0; 8],
+        pixels: 0,
         palette_base: 0,
         priority: false,
     };
@@ -285,6 +286,11 @@ impl CellRow {
 /// Draws pixels `col..col + run` of a decoded cell row at screen `x..x + run`
 /// over the layers below: a non-transparent pixel wins when its priority
 /// level (1 low, 2 high) is at least the level already there.
+///
+/// A run whose pixels are all transparent draws nothing and is skipped with
+/// one test (`run_bits` is zero exactly then, proved in
+/// `verus/vdp_pattern.rs`): on real games most of the foreground plane is
+/// transparent tile 0.
 #[inline]
 fn composite_cell_run(
     row: &CellRow,
@@ -295,12 +301,18 @@ fn composite_cell_run(
     pixel_color: &mut [Pixel; 320],
     pixel_priority: &mut [u8; 320],
 ) {
+    // `col < 8` and `1 <= run <= 8 - col` (a run never leaves its cell).
+    let mut bits = vdp_pattern::run_bits(row.pixels, col as u8, run as u8);
+    if bits == 0 {
+        return;
+    }
     let pri_level = if row.priority { 2 } else { 1 };
-    let (col, x, run) = (usize::from(col), usize::from(x), usize::from(run));
-    let pixels = &row.pixels[col..col + run];
+    let (x, run) = (usize::from(x), usize::from(run));
     let colors = &mut pixel_color[x..x + run];
     let priorities = &mut pixel_priority[x..x + run];
-    for ((&index, color), priority) in pixels.iter().zip(colors).zip(priorities) {
+    for (color, priority) in colors.iter_mut().zip(priorities) {
+        let index = vdp_pattern::top(bits);
+        bits = vdp_pattern::next(bits);
         if index != 0 && pri_level >= *priority {
             *color = palette[usize::from(row.palette_base + index)];
             *priority = pri_level;
@@ -1723,7 +1735,7 @@ impl Vdp {
     ///
     /// Returns the 4-bit palette index (0 = transparent).
     ///
-    /// The renderer decodes whole rows with [`Self::pattern_row_pixels`];
+    /// The renderer decodes whole rows with [`Self::pattern_row`];
     /// this per-pixel form is the tests' reference for it.
     #[cfg(test)]
     #[must_use]
@@ -1749,36 +1761,28 @@ impl Vdp {
         }
     }
 
-    /// The eight 4-bit colour indices (0 = transparent) of one pattern row,
-    /// in screen order: what [`Self::tile_pixel`] returns for columns 0-7.
+    /// The packed pattern row (see [`vdp_pattern`]) of tile `name`, row
+    /// `row`: what [`Self::tile_pixel`] returns for columns 0-7, in screen
+    /// order (horizontal flip applied).
     #[must_use]
-    fn pattern_row_pixels(
+    const fn pattern_row(
         &self,
         name: u16,
         row: u8,
         vflip: bool,
         hflip: bool,
         im2: bool,
-    ) -> [u8; 8] {
+    ) -> PatternRow {
         let row_addr = vdp_interlace::pattern_row_address(name, row, vflip, im2);
         // `row_addr` is a 4-byte-aligned row inside VRAM (proved in
         // verus/vdp_interlace.rs), so the four pattern bytes are in bounds.
-        // Eight 4-bit pixels, the leftmost in the top nibble.
-        let row = u32::from_be_bytes([
+        let row = vdp_pattern::row([
             self.vram[row_addr],
             self.vram[row_addr | 1],
             self.vram[row_addr | 2],
             self.vram[row_addr | 3],
         ]);
-        // Horizontal flip reverses the nibble order: reverse the bytes, then
-        // the two nibbles inside each byte.
-        let row = if hflip {
-            let row = row.swap_bytes();
-            ((row & 0x0F0F_0F0F) << 4) | ((row >> 4) & 0x0F0F_0F0F)
-        } else {
-            row
-        };
-        core::array::from_fn(|col| ((row >> (28 - 4 * col)) & 0x0F) as u8)
+        if hflip { vdp_pattern::hflip(row) } else { row }
     }
 
     /// Resolve a CRAM color from palette + index as RGBA (test reference for
@@ -1816,12 +1820,12 @@ impl Vdp {
     /// the palette's CRAM base, the priority bit, and the eight 4-bit colour
     /// indices in screen order (horizontal flip applied; 0 = transparent).
     #[must_use]
-    fn decode_cell_row(&self, entry: u16, row_in_cell: u8, im2: bool) -> CellRow {
+    const fn decode_cell_row(&self, entry: u16, row_in_cell: u8, im2: bool) -> CellRow {
         let vflip = entry & 0x1000 != 0;
         let hflip = entry & 0x0800 != 0;
         CellRow {
             key: CellRow::INVALID,
-            pixels: self.pattern_row_pixels(entry & 0x07FF, row_in_cell, vflip, hflip, im2),
+            pixels: self.pattern_row(entry & 0x07FF, row_in_cell, vflip, hflip, im2),
             palette_base: ((entry >> 13) & 0x03) as u8 * 16,
             priority: entry & 0x8000 != 0,
         }
@@ -2374,9 +2378,16 @@ impl Vdp {
                         + u16::from(actual_hcell) * u16::from(v_size)
                         + u16::from(tile_row);
                     // One pattern-row fetch per cell (horizontal flip applied).
-                    let pixels = self.pattern_row_pixels(tile_index, pixel_row, false, hflip, im2);
+                    let mut bits = self.pattern_row(tile_index, pixel_row, false, hflip, im2);
+                    // A transparent pixel draws, records and collides with
+                    // nothing, so a transparent cell row is skipped whole.
+                    if bits == 0 {
+                        continue;
+                    }
 
-                    for (pixel_col, &color_index) in (0u16..).zip(&pixels) {
+                    for pixel_col in 0u16..8 {
+                        let color_index = vdp_pattern::top(bits);
+                        bits = vdp_pattern::next(bits);
                         let screen_x = sprite_x.wrapping_add(u16::from(hcell) * 8 + pixel_col);
                         if screen_x >= width {
                             continue;
@@ -4917,7 +4928,19 @@ mod tests {
             im2 in proptest::bool::ANY,
             span in (0u16..330, 0u16..330),
             hscroll in (proptest::num::i16::ANY, proptest::num::i16::ANY),
+            sparse in proptest::bool::ANY,
         ) {
+            // Sparse VRAM clears about three 4-byte groups in four: whole
+            // transparent pattern rows (and tile-0 nametable entries), the
+            // runs the renderer skips, as on a real foreground plane.
+            let mut vram = vram;
+            if sparse {
+                for group in vram.as_chunks_mut::<4>().0 {
+                    if group[0] < 192 {
+                        group.fill(0);
+                    }
+                }
+            }
             let vdp = random_plane_vdp(&vram, &cram, &vsram, regs);
             let out_y = if im2 { line * 2 + u16::from(regs[5] >> 1 & 1) } else { line };
             let (x0, x1) = (span.0.min(span.1), span.0.max(span.1));
@@ -4935,7 +4958,7 @@ mod tests {
 
         /// A decoded pattern row is `tile_pixel` for columns 0-7.
         #[test]
-        fn pattern_row_pixels_match_tile_pixel(
+        fn pattern_row_matches_tile_pixel(
             vram in proptest::collection::vec(proptest::num::u8::ANY, VRAM_SIZE),
             name in proptest::num::u16::ANY,
             row in 0u8..16,
@@ -4945,10 +4968,10 @@ mod tests {
         ) {
             let mut vdp = Vdp::new();
             vdp.vram.copy_from_slice(&vram);
-            let pixels = vdp.pattern_row_pixels(name, row, vflip, hflip, im2);
+            let pixels = vdp.pattern_row(name, row, vflip, hflip, im2);
             for col in 0..8u8 {
                 proptest::prop_assert_eq!(
-                    pixels[usize::from(col)],
+                    vdp_pattern::pixel(pixels, col),
                     vdp.tile_pixel(name, row, col, hflip, vflip, im2)
                 );
             }
