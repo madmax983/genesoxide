@@ -1,6 +1,6 @@
 # ADR 0001: Lockstep Z80 execution and a timed bus arbiter
 
-- **Status:** Accepted (2026-12-07)
+- **Status:** Accepted (2026-12-07); amended by ADR 0019 (no grant in reset)
 - **Context:** parity audit findings F18 and F29 (`docs/parity-audit-2026-07.md`)
 
 ## Context
@@ -25,7 +25,7 @@ the BUSREQ/BUSACK handshake at `0xA11100`, and controls the Z80's /RESET at
    pure, CPU-agnostic, timed in absolute master ticks. It holds BUSREQ, RESET,
    the tick at which BUSACK asserts, and a latched reset release. BUSACK for a
    fresh request asserts when the Z80 finishes its current machine cycle,
-   bounded by 5 Z80 T-states; while the Z80 is in reset it asserts at once.
+   bounded by 5 Z80 T-states. A Z80 held in reset never grants (ADR 0019).
 2. **Lockstep Z80**: `GenesisCore::sync_z80_to(tick)` runs the Z80 to `tick`,
    executing only while `Z80Arbiter::z80_may_run` holds. It is called before
    every 68000 instruction (with that instruction's start tick) and at the end

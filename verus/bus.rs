@@ -7,6 +7,8 @@
 //! * `map_region` decodes exactly the documented 24-bit ranges, so the
 //!   regions are disjoint and cover the whole address space (an address is
 //!   in exactly one region; `Unmapped` is everything else);
+//! * the VDP ports repeat in every bank where A21-A23 are `110` and A16-A18
+//!   are 0, whatever A8-A15 hold, and never overlap another region;
 //! * address lines A24-A31 never change the decoded region;
 //! * work RAM decodes only A0-A15: every mirror in `0xE00000..=0xFFFFFF`
 //!   reaches the same byte as the canonical bank at `0xFF0000`, and the
@@ -29,6 +31,8 @@ use vstd::prelude::*;
 verus! {
 
 pub const ADDRESS_MASK: u32 = 0x00FF_FFFF;
+
+pub const VDP_DECODE_MASK: u32 = 0x00E7_00E0;
 
 pub enum BusRegion {
     CartridgeRom,
@@ -53,12 +57,12 @@ pub open spec fn in_region(r: BusRegion, a: u32) -> bool {
         BusRegion::CartridgeExtended => 0x40_0000 <= a <= 0x7F_FFFF,
         BusRegion::Z80Area => 0xA0_0000 <= a <= 0xA0_FFFF,
         BusRegion::IoRegisters => 0xA1_0000 <= a <= 0xA1_001F,
-        BusRegion::ControlRegisters => 0xA1_1100 <= a <= 0xA1_1201,
-        BusRegion::Vdp => 0xC0_0000 <= a <= 0xC0_001F,
+        BusRegion::ControlRegisters => 0xA1_1100 <= a <= 0xA1_12FF,
+        BusRegion::Vdp => a & 0xE7_00E0u32 == 0xC0_0000u32,
         BusRegion::WorkRam => 0xE0_0000 <= a <= 0xFF_FFFF,
         BusRegion::Unmapped => !(a <= 0x7F_FFFF || 0xA0_0000 <= a <= 0xA0_FFFF || 0xA1_0000 <= a
-            <= 0xA1_001F || 0xA1_1100 <= a <= 0xA1_1201 || 0xC0_0000 <= a <= 0xC0_001F || 0xE0_0000
-            <= a),
+            <= 0xA1_001F || 0xA1_1100 <= a <= 0xA1_12FF || a & 0xE7_00E0u32 == 0xC0_0000u32
+            || 0xE0_0000 <= a),
     }
 }
 
@@ -78,6 +82,12 @@ pub fn map_region(addr: u32) -> (r: BusRegion)
     let a = addr & ADDRESS_MASK;
     assert(a == a24(addr));
     assert(addr & 0xFF_FFFFu32 <= 0xFF_FFFFu32) by (bit_vector);
+    // The VDP mirrors stay between the I/O area and work RAM.
+    assert(a & 0xE7_00E0u32 == 0xC0_0000u32 ==> 0xC0_0000u32 <= a && a <= 0xDF_FFFFu32)
+        by (bit_vector)
+        requires
+            a <= 0xFF_FFFFu32,
+    ;
     if a <= 0x3F_FFFF {
         BusRegion::CartridgeRom
     } else if a <= 0x7F_FFFF {
@@ -86,9 +96,9 @@ pub fn map_region(addr: u32) -> (r: BusRegion)
         BusRegion::Z80Area
     } else if a >= 0xA1_0000 && a <= 0xA1_001F {
         BusRegion::IoRegisters
-    } else if a >= 0xA1_1100 && a <= 0xA1_1201 {
+    } else if a >= 0xA1_1100 && a <= 0xA1_12FF {
         BusRegion::ControlRegisters
-    } else if a >= 0xC0_0000 && a <= 0xC0_001F {
+    } else if a & VDP_DECODE_MASK == 0xC0_0000 {
         BusRegion::Vdp
     } else if a >= 0xE0_0000 {
         BusRegion::WorkRam

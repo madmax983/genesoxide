@@ -1774,6 +1774,169 @@ mod tests {
         );
     }
 
+    /// One operator at full volume that sustains: channel 1, algorithm 7.
+    fn sustained_tone(ym: &mut Ym2612) {
+        write_reg(ym, 0xB0, 0x07);
+        write_reg(ym, 0x30, 0x01);
+        write_reg(ym, 0x50, 0x1F);
+        write_reg(ym, 0xA4, 0x22);
+        write_reg(ym, 0xA0, 0x8D);
+        write_reg(ym, 0x28, 0x10);
+    }
+
+    /// Highest left output of channel 1 over the next `samples` samples, in
+    /// 14-bit units. (Negative samples carry the DAC offset.)
+    fn raw_peak(ym: &mut Ym2612, samples: usize) -> i32 {
+        (0..samples)
+            .map(|_| ym.output_sample_raw_per_channel()[0].0)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn data_writes_go_to_the_bank_of_the_last_address_write() {
+        let mut ym = Ym2612::new();
+        ym.write_address(0, 0xB0);
+        ym.write_address(1, 0xB1);
+        assert_eq!(ym.latched_register(), (1, 0xB1));
+        ym.write_data(0x05);
+        assert_eq!(ym.channels[4].algorithm, 5);
+        assert_eq!(ym.channels[0].algorithm, 0);
+    }
+
+    #[test]
+    fn one_frequency_latch_serves_every_channel() {
+        let mut ym = Ym2612::new();
+        write_reg(&mut ym, 0xA4, 0x22);
+        write_reg_bank1(&mut ym, 0xA1, 0x34);
+        assert_eq!((ym.channels[4].block, ym.channels[4].fnum), (4, 0x234));
+        assert_eq!(ym.channels[0].fnum, 0);
+        // Channel 3's own frequencies have a latch of their own.
+        write_reg(&mut ym, 0xA9, 0x56);
+        assert_eq!((ym.ch3_block[0], ym.ch3_fnum[0]), (0, 0x056));
+    }
+
+    #[test]
+    fn a_stopped_lfo_still_attenuates_tremolo_operators() {
+        let mut ym = Ym2612::new();
+        sustained_tone(&mut ym);
+        let plain = raw_peak(&mut ym, 500);
+        write_reg(&mut ym, 0x60, 0x80);
+        write_reg(&mut ym, 0xB4, 0xF0);
+        let tremolo = raw_peak(&mut ym, 500);
+        // 126 units of 6 dB / 64: 11.8 dB, a factor of 3.9.
+        let ratio = f64::from(plain) / f64::from(tremolo);
+        assert!((3.7..4.1).contains(&ratio), "ratio {ratio}");
+    }
+
+    #[test]
+    fn modulation_reaches_operator_3_one_sample_late() {
+        // Algorithm 5: operator 1 modulates 2 and 4 at once and 3 a sample later.
+        let mut ym = Ym2612::new();
+        let mut channel = ym.channels[0].clone();
+        channel.algorithm = 5;
+        for (op, silent) in channel.operators.iter_mut().zip([false, true, false, true]) {
+            op.envelope = if silent { MAX_ATTENUATION } else { 0 };
+            op.env_state = EnvState::Sustain;
+        }
+        channel.operators[0].phase = 0x100 << 10; // the peak of the sine
+        ym.channels[0] = channel;
+        let first = ym.channels[0].synthesize(0);
+        let second = ym.channels[0].synthesize(0);
+        assert_eq!(first, 0, "nothing modulates operator 3 yet");
+        assert_ne!(second, 0, "operator 1's last sample arrives");
+    }
+
+    #[test]
+    fn negative_samples_carry_the_dac_ladder_offset() {
+        assert_eq!(pan_with_ladder(0, true), 0);
+        assert_eq!(pan_with_ladder(320, true), 320);
+        assert_eq!(pan_with_ladder(320, false), 0);
+        assert_eq!(pan_with_ladder(-320, true), -320 - 7 * 32);
+        assert_eq!(pan_with_ladder(-320, false), -8 * 32);
+    }
+
+    #[test]
+    fn csm_keys_channel_3_for_one_sample_per_timer_a_expiry() {
+        let mut ym = Ym2612::new();
+        write_reg(&mut ym, 0x52, 0x1F);
+        write_reg(&mut ym, 0x82, 0x0F);
+        // Timer A: 4 samples.
+        write_reg(&mut ym, 0x24, 0xFF);
+        write_reg(&mut ym, 0x25, 0x00);
+        write_reg(&mut ym, 0x27, 0x81);
+        let mut keyed = Vec::new();
+        for _ in 0..12 {
+            ym.output_sample();
+            keyed.push(ym.csm_key_on);
+        }
+        let expected: Vec<bool> = (1..=12).map(|n| n % 4 == 0).collect();
+        assert_eq!(keyed, expected);
+        assert!(!ym.channels[2].operators[0].key_on);
+    }
+
+    #[test]
+    fn leaving_csm_mode_releases_its_keys() {
+        let mut ym = Ym2612::new();
+        write_reg(&mut ym, 0x52, 0x1F);
+        write_reg(&mut ym, 0x24, 0xFF);
+        write_reg(&mut ym, 0x25, 0x03);
+        write_reg(&mut ym, 0x27, 0x81);
+        ym.output_sample();
+        assert_ne!(ym.channels[2].operators[0].env_state, EnvState::Release);
+        write_reg(&mut ym, 0x27, 0x00);
+        assert_eq!(ym.channels[2].operators[0].env_state, EnvState::Release);
+    }
+
+    #[test]
+    fn status_shows_busy_and_timer_flags_at_the_time_of_the_read() {
+        let mut ym = Ym2612::new();
+        let sample = ym2612_timer::SAMPLE_TICKS;
+        let first = ym.next_sample();
+        // Timer A: 3 samples, with its flag enabled.
+        for (addr, val) in [(0x24, 0xFF), (0x25, 0x01), (0x27, 0x05)] {
+            ym.write_address(0, addr);
+            ym.write_data_at(val, 0);
+        }
+        assert_eq!(ym.status_at(0, 0), 0x80);
+        assert_eq!(ym.status_at(0, ym.busy_until - 1) & 0x80, 0x80);
+        assert_eq!(ym.status_at(0, ym.busy_until) & 0x80, 0);
+        let expiry = first + 2 * sample;
+        assert_eq!(ym.status_at(0, expiry), 0);
+        assert_eq!(ym.status_at(0, expiry + 1), 0x01);
+        for port in 1..4 {
+            assert_eq!(ym.status_at(port, expiry + 1), 0);
+        }
+        // Catching up changes nothing a CPU can see.
+        ym.run_timers_to(expiry + 1);
+        assert_eq!(ym.status_at(0, expiry + 1), 0x01);
+    }
+
+    #[test]
+    fn starting_a_timer_loads_it_and_a_running_one_keeps_counting() {
+        let mut ym = Ym2612::new();
+        write_reg(&mut ym, 0x26, 0xFF); // Timer B: 16 samples
+        write_reg(&mut ym, 0x27, 0x0A);
+        ym.advance_timers(10);
+        write_reg(&mut ym, 0x27, 0x0A);
+        ym.advance_timers(5);
+        assert_eq!(ym.read_status(), 0);
+        ym.advance_timers(1);
+        assert_eq!(ym.read_status(), 0x02);
+    }
+
+    #[test]
+    fn reset_silences_the_chip_and_keeps_its_clock() {
+        let mut ym = Ym2612::new();
+        sustained_tone(&mut ym);
+        ym.run_timers_to(10_000);
+        let next = ym.next_sample();
+        ym.reset();
+        assert_eq!(raw_peak(&mut ym, 200), 0);
+        assert_eq!(ym.next_sample(), next);
+        assert_eq!(ym.latched_register(), (0, 0x28));
+    }
+
     #[test]
     fn silent_on_init() {
         let mut ym = Ym2612::new();

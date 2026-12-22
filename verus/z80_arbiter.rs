@@ -6,7 +6,7 @@
 //! every tick:
 //!
 //! * mutual exclusion: the Z80 never runs while the 68000 holds its bus;
-//! * bounded BUSACK latency for a fresh request;
+//! * bounded BUSACK latency for a fresh request, and no grant while in reset;
 //! * a released bus is never reported as granted;
 //! * a grant, once given, stays given until the 68000 writes again;
 //! * a reset release is latched on exactly the asserted -> released edge and
@@ -38,7 +38,7 @@ pub struct Z80Arbiter {
 impl Z80Arbiter {
     /// BUSACK is asserted at `tick`: the 68000 owns the Z80 bus.
     pub open spec fn granted(self, tick: int) -> bool {
-        self.busreq && (self.reset || tick >= self.busack_tick as int)
+        self.busreq && !self.reset && tick >= self.busack_tick as int
     }
 
     /// The Z80 may start an instruction at `tick`.
@@ -61,7 +61,18 @@ impl Z80Arbiter {
         ensures
             r == self.granted(tick as int),
     {
-        self.busreq && (self.reset || tick >= self.busack_tick)
+        self.busreq && !self.reset && tick >= self.busack_tick
+    }
+
+    pub fn m68k_access_open(&self) -> (r: bool)
+        ensures
+            r == (self.busreq && !self.reset),
+            // A granted bus is always reachable, and once the latency has
+            // passed a reachable bus is granted.
+            forall|t: int| #![auto] self.granted(t) ==> r,
+            forall|t: int| #![auto] r && t >= self.busack_tick ==> self.granted(t),
+    {
+        self.busreq && !self.reset
     }
 
     pub fn z80_may_run(&self, tick: u64) -> (r: bool)
@@ -79,9 +90,11 @@ impl Z80Arbiter {
             // Bounded latency for a fresh request.
             request && !old(self).busreq ==> tick as int <= final(self).busack_tick as int
                 && final(self).busack_tick as int <= tick as int + BUSACK_MAX_LATENCY_TICKS as int,
-            request && !old(self).busreq ==> final(self).granted(
+            request && !old(self).busreq && !old(self).reset ==> final(self).granted(
                 tick as int + BUSACK_MAX_LATENCY_TICKS as int,
             ),
+            // No machine cycle to finish: acknowledged at once.
+            request && !old(self).busreq && z80_tick <= tick ==> final(self).busack_tick == tick,
             // Re-requesting never postpones the acknowledge.
             request && old(self).busreq ==> final(self).busack_tick == old(self).busack_tick,
             // A released bus is never reported as granted.
@@ -152,13 +165,12 @@ pub proof fn lemma_grant_is_monotone(a: Z80Arbiter, t1: int, t2: int)
 {
 }
 
-/// While the Z80 is in reset a request is acknowledged at once.
-pub proof fn lemma_reset_grants_immediately(a: Z80Arbiter, t: int)
+/// While the Z80 is in reset the 68000 never owns its bus.
+pub proof fn lemma_reset_never_grants(a: Z80Arbiter, t: int)
     requires
-        a.busreq,
         a.reset,
     ensures
-        a.granted(t),
+        !a.granted(t),
 {
 }
 
@@ -196,8 +208,9 @@ pub fn boot_handshake(tick: u64) -> (r: Z80Arbiter)
 {
     let mut a = Z80Arbiter::power_on();
     a.write_busreq(true, tick, tick);
-    assert(a.granted(tick as int));
+    assert(!a.granted(tick as int));
     a.write_reset(false);
+    assert(a.granted(tick as int));
     assert(a.reset_release_pending);
     a.write_busreq(false, tick, tick);
     let applied = a.take_reset_release();

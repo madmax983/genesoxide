@@ -36,6 +36,15 @@ pub trait Bus {
     fn fetch_word(&mut self, addr: u32) -> u16 {
         self.read_word(addr)
     }
+
+    /// Whether the write half of a TAS read-modify-write cycle reaches memory.
+    ///
+    /// The Genesis bus controller does not support that cycle, so its bus
+    /// returns `false` and memory keeps the old value. *Gargoyles* and
+    /// *Ex-Mutants* only work that way.
+    fn tas_writes_back(&self) -> bool {
+        true
+    }
 }
 
 // ── Size helpers ─────────────────────────────────────────────────────────
@@ -2904,7 +2913,8 @@ fn exec_chk(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
 // ── TAS ──────────────────────────────────────────────────────────────────
 
 /// TAS: Test and Set (atomic read-modify-write).
-/// Tests the byte, sets flags, then sets bit 7.
+/// Tests the byte, sets flags, then sets bit 7. The write is lost on buses
+/// where [`Bus::tas_writes_back`] is false.
 fn exec_tas(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
     let ea = src_ea(opcode);
     let (val, addr) = read_ea_with_addr(cpu, ea, InstructionSize::Byte, bus);
@@ -2922,7 +2932,9 @@ fn exec_tas(cpu: &mut Cpu, opcode: u16, bus: &mut dyn Bus) -> u32 {
         cpu.d[reg as usize] = (cpu.d[reg as usize] & 0xFFFF_FF00) | u32::from(result);
         4
     } else {
-        bus.write_byte(addr & 0x00FF_FFFF, result);
+        if bus.tas_writes_back() {
+            bus.write_byte(addr & 0x00FF_FFFF, result);
+        }
         // TAS memory (MC68000UM): byte RMW = 10 + ea. e.g. TAS (An) = 14.
         10 + ea_calc_cycles(ea, InstructionSize::Byte)
     }

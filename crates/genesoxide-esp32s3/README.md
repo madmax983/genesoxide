@@ -5,7 +5,7 @@ core's device path (`CoreOptions::device()`, ROM read from flash, RGB565
 scanlines) and prints frame-time statistics over serial every 60 frames.
 
 ```text
-window 1: frames 60: mean 41.2 ms, min 40.1 ms, max 45.0 ms, 40% of real time, 60 over 16.6 ms, rows 20160, checksum c61816d5
+window 1: frames 60: mean 41.2 ms, min 40.1 ms, max 45.0 ms, 40% of real time, 60 over 16.6 ms, rows 20160, checksum ec209107
 ```
 
 Flash and monitor (board on USB):
