@@ -61,8 +61,13 @@ audio is generated, not silent.
   with `bus::z80_window_target`. 68000 word writes to the bank register / PSG deliver the
   high byte (8-bit Z80 bus). PSG writes must go through the timed trace (`write_psg` /
   `record_psg`); the audio renderer replays only that trace.
-- YM2612 FM synth and SN76489 PSG are present and wired (owned/tuned by a
-  separate audio workstream — avoid editing `ym2612.rs` / `psg.rs` blindly).
+- YM2612 FM synth and SN76489 PSG follow Genesis Plus GX (ADR 0022). Each exists twice: the
+  bus-side copy (`ym2612`/`psg`) takes CPU writes and answers status reads, and the sounding copy
+  (`audio_ym2612`/`audio_psg`) replays the timed trace. The bus-side timers are the closed form in
+  `ym2612_timer.rs`; Z80 /RESET edges travel in the trace as `TimedYm2612Write::reset`. Snapshots
+  merge both copies. After changing `ym2612.rs`, run the `ymfm_reference` tests: random register
+  streams must equal ymfm exactly, except for the cases named there. PSG channels are unipolar;
+  the output high-pass removes their DC.
 
 ## Patterns
 
@@ -93,7 +98,8 @@ audio is generated, not silent.
   min ≤ mean ≤ max, real-time percentage ≥ 100 exactly at full speed),
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
   their specs, so a load reaches `restore` only with correctly sized buffers; supported version
-  range and migration-chain start) and `verus/vdp_interrupt.rs` (interrupt level, acknowledge
+  range and migration-chain start), `verus/ym2612_timer.rs` (closed-form YM2612 timers equal
+  sample-by-sample stepping; busy window length) and `verus/vdp_interrupt.rs` (interrupt level, acknowledge
   clears exactly the driven interrupt, H-int counter).
 - Interrupts (`vdp_interrupt.rs`): events always latch; the enable bits only gate the level. The
   H counter reloads on the frame's last line (first H-int on line N = reg 0x0A). `TAS` does not
@@ -157,7 +163,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cartridge`, `cartridge::sram`, `io`, `save_state` and the firmware's `stats` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `cartridge`, `cartridge::sram`, `io`, `save_state`, `ym2612_timer`, `psg` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the

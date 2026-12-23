@@ -61,6 +61,8 @@ pub enum VgmCommand {
     Ym2612Port1 { reg: u8, val: u8 },
     /// Write to SN76489 (PSG).
     Psg { val: u8 },
+    /// YM2612 /RESET. Not part of the VGM format; only live captures have it.
+    Ym2612Reset,
     /// Wait `samples` samples (at 44100 Hz).
     Wait { samples: u16 },
     /// YM2612 DAC write from data bank + wait. `offset` is the byte position
@@ -212,6 +214,7 @@ pub fn vgm_from_timed_sound_writes(
             let write = ym_writes[ym_idx];
             ym_idx += 1;
             let command = match write.port {
+                _ if write.is_reset() => VgmCommand::Ym2612Reset,
                 0 => VgmCommand::Ym2612Port0 {
                     reg: write.addr,
                     val: write.value,
@@ -362,7 +365,8 @@ fn soundlog_document_from_vgm(vgm: &Vgm) -> Result<soundlog::VgmDocument, String
             VgmCommand::Wait { samples } => {
                 builder.add_vgm_command(WaitSamples(samples));
             }
-            VgmCommand::End => {}
+            // VGM files cannot express a chip reset.
+            VgmCommand::End | VgmCommand::Ym2612Reset => {}
             VgmCommand::DacWrite { .. } | VgmCommand::Unknown { .. } => {
                 return Err(format!(
                     "soundlog document conversion does not support command {command:?}"
@@ -852,20 +856,21 @@ impl VgmRenderer {
             match *cmd {
                 VgmCommand::Ym2612Port0 { reg, val } => {
                     self.ym.write_address(0, reg);
-                    self.ym.write_data(0, val);
+                    self.ym.write_data(val);
                 }
                 VgmCommand::Ym2612Port1 { reg, val } => {
                     self.ym.write_address(1, reg);
-                    self.ym.write_data(1, val);
+                    self.ym.write_data(val);
                 }
                 VgmCommand::Psg { val } => {
                     self.psg.write(val);
                 }
+                VgmCommand::Ym2612Reset => self.ym.reset(),
                 VgmCommand::DacWrite { offset, wait } => {
                     // Write DAC byte from data bank to register 0x2A
                     if let Some(&byte) = dac_data.get(offset as usize) {
                         self.ym.write_address(0, 0x2A);
-                        self.ym.write_data(0, byte);
+                        self.ym.write_data(byte);
                     }
                     if wait > 0 {
                         self.render_samples(u32::from(wait), &mut output);
@@ -1515,19 +1520,20 @@ impl CoreAudioRenderer {
             match *cmd {
                 VgmCommand::Ym2612Port0 { reg, val } => {
                     self.ym.write_address(0, reg);
-                    self.ym.write_data(0, val);
+                    self.ym.write_data(val);
                 }
                 VgmCommand::Ym2612Port1 { reg, val } => {
                     self.ym.write_address(1, reg);
-                    self.ym.write_data(1, val);
+                    self.ym.write_data(val);
                 }
                 VgmCommand::Psg { val } => {
                     self.psg.write(val);
                 }
+                VgmCommand::Ym2612Reset => self.ym.reset(),
                 VgmCommand::DacWrite { offset, wait } => {
                     if let Some(&byte) = dac_data.get(offset as usize) {
                         self.ym.write_address(0, 0x2A);
-                        self.ym.write_data(0, byte);
+                        self.ym.write_data(byte);
                     }
                     if wait > 0 {
                         self.render_samples(u32::from(wait), &mut output);
@@ -1572,9 +1578,7 @@ impl CoreAudioRenderer {
                 .first()
                 .is_some_and(|write| write.master_tick < scanline_end_tick)
             {
-                let write = self.pending_ym_key_writes.remove(0);
-                self.ym.write_address(write.port, write.addr);
-                self.ym.write_data(write.port, write.value);
+                self.pending_ym_key_writes.remove(0).apply(&mut self.ym);
             }
 
             while let Some(write) = ym_writes.get(ym_idx).copied() {
@@ -1586,7 +1590,6 @@ impl CoreAudioRenderer {
                     self.ym_channel_key_delay_ticks,
                     write,
                 ) {
-                    self.ym.write_address(write.port, write.addr);
                     trigger_ym_channel_pan_edge_persistence(
                         &self.ym_channel_side_memory,
                         &mut self.ym_channel_pan_edge_carry,
@@ -1596,7 +1599,7 @@ impl CoreAudioRenderer {
                         write.addr,
                         write.value,
                     );
-                    self.ym.write_data(write.port, write.value);
+                    write.apply(&mut self.ym);
                 }
                 ym_idx += 1;
             }
@@ -1690,9 +1693,7 @@ impl CoreAudioRenderer {
                     && write_tick <= next_chip_tick
                     && next_write_tick.is_none_or(|tick| write_tick <= tick)
                 {
-                    let write = self.pending_ym_key_writes.remove(0);
-                    self.ym.write_address(write.port, write.addr);
-                    self.ym.write_data(write.port, write.value);
+                    self.pending_ym_key_writes.remove(0).apply(&mut self.ym);
                     continue;
                 }
 
@@ -1708,7 +1709,6 @@ impl CoreAudioRenderer {
                             self.ym_channel_key_delay_ticks,
                             write,
                         ) {
-                            self.ym.write_address(write.port, write.addr);
                             trigger_ym_channel_pan_edge_persistence(
                                 &self.ym_channel_side_memory,
                                 &mut self.ym_channel_pan_edge_carry,
@@ -1718,7 +1718,7 @@ impl CoreAudioRenderer {
                                 write.addr,
                                 write.value,
                             );
-                            self.ym.write_data(write.port, write.value);
+                            write.apply(&mut self.ym);
                         }
                         ym_idx += 1;
                     } else {

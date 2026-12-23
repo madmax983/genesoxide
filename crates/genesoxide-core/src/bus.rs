@@ -104,10 +104,12 @@ pub const fn work_ram_offset(addr: u32) -> usize {
 pub enum Z80WindowTarget {
     /// Z80 RAM byte at this offset (8KB at `0x0000`, mirrored at `0x2000`).
     Ram(u16),
-    /// YM2612 address latch of this port (`0x4000` port 0, `0x4002` port 1).
+    /// YM2612 address port of this bank (`0x4000` bank 0, `0x4002` bank 1). The
+    /// chip repeats every 4 bytes through `0x5FFF`.
     YmAddress(u8),
-    /// YM2612 data register of this port (`0x4001` port 0, `0x4003` port 1).
-    YmData(u8),
+    /// YM2612 data port (odd addresses). Both data ports write the register the
+    /// last address write selected, bank included.
+    YmData,
     /// Sound-ROM bank shift register (`0x6000..=0x60FF`); see
     /// [`shift_z80_bank_bit`].
     BankRegister,
@@ -118,7 +120,7 @@ pub enum Z80WindowTarget {
     /// Z80 can use it: the 68000 does not drive the Z80's A15, so it decodes
     /// `0xA08000..=0xA0FFFF` as `0xA00000..=0xA07FFF` (see [`m68k_z80_addr`]).
     BankedWindow,
-    /// Nothing is decoded here (`0x4004..=0x5FFF`, `0x6100..=0x7EFF`).
+    /// Nothing is decoded here (`0x6100..=0x7EFF`).
     Unused,
 }
 
@@ -139,14 +141,14 @@ pub const fn z80_window_target(z80_addr: u16) -> Z80WindowTarget {
     // An if-chain rather than range patterns so `verus/bus.rs` can mirror it.
     if z80_addr <= 0x3FFF {
         Z80WindowTarget::Ram(z80_addr & 0x1FFF)
-    } else if z80_addr == 0x4000 {
-        Z80WindowTarget::YmAddress(0)
-    } else if z80_addr == 0x4001 {
-        Z80WindowTarget::YmData(0)
-    } else if z80_addr == 0x4002 {
-        Z80WindowTarget::YmAddress(1)
-    } else if z80_addr == 0x4003 {
-        Z80WindowTarget::YmData(1)
+    } else if z80_addr <= 0x5FFF {
+        if z80_addr & 1 == 1 {
+            Z80WindowTarget::YmData
+        } else if z80_addr & 2 == 0 {
+            Z80WindowTarget::YmAddress(0)
+        } else {
+            Z80WindowTarget::YmAddress(1)
+        }
     } else if z80_addr >= 0x6000 && z80_addr <= 0x60FF {
         Z80WindowTarget::BankRegister
     } else if z80_addr >= 0x7F00 && z80_addr <= 0x7FFF {
@@ -279,11 +281,11 @@ mod tests {
         assert_eq!(z80_window_target(0x1FFF), Z80WindowTarget::Ram(0x1FFF));
         assert_eq!(z80_window_target(0x3FFF), Z80WindowTarget::Ram(0x1FFF));
         assert_eq!(z80_window_target(0x4000), Z80WindowTarget::YmAddress(0));
-        assert_eq!(z80_window_target(0x4001), Z80WindowTarget::YmData(0));
+        assert_eq!(z80_window_target(0x4001), Z80WindowTarget::YmData);
         assert_eq!(z80_window_target(0x4002), Z80WindowTarget::YmAddress(1));
-        assert_eq!(z80_window_target(0x4003), Z80WindowTarget::YmData(1));
-        assert_eq!(z80_window_target(0x4004), Z80WindowTarget::Unused);
-        assert_eq!(z80_window_target(0x5FFF), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x4003), Z80WindowTarget::YmData);
+        assert_eq!(z80_window_target(0x4004), Z80WindowTarget::YmAddress(0));
+        assert_eq!(z80_window_target(0x5FFF), Z80WindowTarget::YmData);
         assert_eq!(z80_window_target(0x6000), Z80WindowTarget::BankRegister);
         assert_eq!(z80_window_target(0x60FF), Z80WindowTarget::BankRegister);
         assert_eq!(z80_window_target(0x6100), Z80WindowTarget::Unused);
@@ -316,14 +318,11 @@ mod tests {
     fn z80_reference(a: u16) -> Z80WindowTarget {
         match a {
             0x0000..=0x3FFF => Z80WindowTarget::Ram(a % 0x2000),
-            0x4000..=0x4003 => {
-                let port = u8::from(a >= 0x4002);
-                if a.is_multiple_of(2) {
-                    Z80WindowTarget::YmAddress(port)
-                } else {
-                    Z80WindowTarget::YmData(port)
-                }
-            }
+            0x4000..=0x5FFF => match a % 4 {
+                0 => Z80WindowTarget::YmAddress(0),
+                2 => Z80WindowTarget::YmAddress(1),
+                _ => Z80WindowTarget::YmData,
+            },
             0x6000..=0x60FF => Z80WindowTarget::BankRegister,
             0x7F00..=0x7FFF => Z80WindowTarget::Psg,
             0x8000..=0xFFFF => Z80WindowTarget::BankedWindow,

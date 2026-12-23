@@ -27,6 +27,7 @@ use crate::timing::{
 use crate::vdp::Vdp;
 use crate::vdp_color::{NoScanlines, ScanlineSink};
 use crate::ym2612;
+use crate::ym2612_timer;
 use crate::z80;
 use crate::z80_arbiter::{self, Z80Arbiter};
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,7 @@ const M68K_REFRESH_PERIOD: u64 = 126;
 /// 68000 cycles each RAM refresh costs.
 const M68K_REFRESH_DELAY: u32 = 2;
 /// YM2612 audio clock period in master-clock ticks.
-const YM_AUDIO_TICKS: u64 = 1008;
+const YM_AUDIO_TICKS: u64 = ym2612_timer::SAMPLE_TICKS;
 /// PSG audio clock period in master-clock ticks.
 const PSG_AUDIO_TICKS: u64 = 240;
 /// Model 1 VA0-VA2 style 3.39 kHz first-order low-pass, applied at YM native rate.
@@ -101,6 +102,9 @@ const PSG_LPF_B1: f32 = 0.045_473_456;
 const PSG_LPF_A1: f32 = -0.909_053_1;
 const LEGACY_YM_CUTOFF_HZ: f32 = 14_000.0;
 const DEFAULT_PSG_MIX: f32 = 0.22;
+/// Output coupling: removes the DC of the PSG's unipolar channels and the
+/// YM2612's DAC. The corner of the Genesis Plus GX resampler at 44.1 kHz.
+const DC_BLOCK_HZ: f32 = 13.7;
 const MAX_POST_DELAY_SAMPLES: usize = 4;
 
 pub use crate::cartridge::Mapper;
@@ -685,6 +689,7 @@ impl AudioOutputConfig {
             .with_gain(2.2)
             .with_ym_gain(1.1)
             .with_psg_gain(0.65)
+            .with_post_high_pass_hz(DC_BLOCK_HZ)
             .with_ym_channel_side_memory_amounts([0.20, 0.0, 0.0, 0.60, 0.0, 0.0])
             .with_ym_channel_side_decay_ms([0.01, 0.0, 0.0, 0.02, 0.02, 0.0])
             .with_stereo_crossfeed(0.25)
@@ -712,7 +717,9 @@ impl Default for AudioOutputConfig {
         // ~6x) while preserving a healthy loud RMS (~0.43) and peak < 1.0. Sparse
         // and moderate content stays fully linear. `ghz_colored()` retains the old
         // coloration for anyone who wants it.
-        Self::legacy().with_gain(1.10)
+        Self::legacy()
+            .with_gain(1.10)
+            .with_post_high_pass_hz(DC_BLOCK_HZ)
     }
 }
 
@@ -1332,12 +1339,48 @@ pub struct TimedYm2612Write {
     pub frame: u64,
     /// Scanline within the frame when the write occurred.
     pub scanline: u16,
-    /// YM2612 port number: 0 for channels 1-3/global, 1 for channels 4-6.
+    /// YM2612 register bank: 0 for channels 1-3/global, 1 for channels 4-6, or
+    /// [`Self::RESET_PORT`].
     pub port: u8,
     /// YM2612 register address latched for the write.
     pub addr: u8,
     /// Register value written on the data port.
     pub value: u8,
+}
+
+impl TimedYm2612Write {
+    /// `port` value of an entry that resets the chip instead of writing it.
+    pub const RESET_PORT: u8 = 0xFF;
+
+    /// A chip reset: the 68000 drove the /RESET line the YM2612 shares with
+    /// the Z80 (`0xA11200`).
+    #[must_use]
+    pub const fn reset(master_tick: u64, frame: u64, scanline: u16) -> Self {
+        Self {
+            master_tick,
+            frame,
+            scanline,
+            port: Self::RESET_PORT,
+            addr: 0,
+            value: 0,
+        }
+    }
+
+    /// Whether this entry is a chip [`reset`](Self::reset).
+    #[must_use]
+    pub const fn is_reset(&self) -> bool {
+        self.port == Self::RESET_PORT
+    }
+
+    /// Replays this entry on `ym`.
+    pub fn apply(&self, ym: &mut ym2612::Ym2612) {
+        if self.is_reset() {
+            ym.reset();
+        } else {
+            ym.write_address(self.port, self.addr);
+            ym.write_data(self.value);
+        }
+    }
 }
 
 /// A PSG register write observed on the live machine timeline.
@@ -1892,6 +1935,22 @@ impl GenesisCore {
         self.audio_master_gain = spec.master_gain;
     }
 
+    /// Brings the bus-side sound chips' generators up to date with the copies
+    /// making sound, so that rebuilding the audio pipeline from the former does
+    /// not cut the notes in progress.
+    fn adopt_sounding_generators(&mut self) {
+        self.ym2612.copy_generators_from(&self.audio_ym2612);
+        self.psg = self.sounding_psg();
+    }
+
+    /// The bus-side PSG's registers with the sounding copy's generators.
+    const fn sounding_psg(&self) -> psg::Psg {
+        self.psg.with_generators_of(
+            &self.audio_psg,
+            self.next_psg_tick.saturating_sub(self.audio_master_tick),
+        )
+    }
+
     fn reset_audio_resampler_state(&mut self) {
         // The master timeline restarts at 0 below; carry the Z80's position
         // and any pending BUSACK across so arbitration timing is unaffected.
@@ -1899,6 +1958,10 @@ impl GenesisCore {
         let busack_remaining = self.z80_arbiter.busack_remaining(self.audio_master_tick);
         self.z80_tick = z80_lead;
         self.z80_arbiter.rebase_busack(0, busack_remaining);
+        // Same for the YM2612's sample clock and busy window, which software
+        // can observe through the timer flags.
+        self.ym2612.run_timers_to(self.audio_master_tick);
+        self.ym2612.rebase(self.audio_master_tick, 0);
         self.audio_buffer.clear();
         self.audio_sample_phase = 0.0;
         self.ym_sample_phase = 0.0;
@@ -1931,8 +1994,8 @@ impl GenesisCore {
         self.bus_dma_end_tick = 0;
         self.audio_output_sample_count = 0;
         self.next_audio_output_tick = self.output_tick_for_sample(1);
-        self.next_ym_tick = YM_AUDIO_TICKS;
-        self.next_psg_tick = PSG_AUDIO_TICKS;
+        self.next_ym_tick = self.ym2612.next_sample();
+        self.next_psg_tick = self.psg.take_clock_due().unwrap_or(PSG_AUDIO_TICKS);
         self.audio_ym2612 = self.ym2612.clone();
         self.audio_psg = self.psg.clone();
         self.ym_window_left_acc = 0.0;
@@ -2097,10 +2160,12 @@ impl GenesisCore {
             Command::SetSpeed(s) => self.speed_permille = s,
             Command::SetAudioSampleRate(rate) => {
                 self.audio_sample_rate = f64::from(rate);
+                self.adopt_sounding_generators();
                 self.reset_audio_resampler_state();
             }
             Command::SetAudioOutputConfig(config) => {
                 self.audio_output_config = *config;
+                self.adopt_sounding_generators();
                 self.reset_audio_resampler_state();
             }
             Command::Pause => self.paused = true,
@@ -2399,6 +2464,12 @@ impl GenesisCore {
     /// audio-DSP/debug scratch state (see [`GenesisCoreSnapshot`]).
     #[must_use]
     pub fn snapshot(&self) -> GenesisCoreSnapshot {
+        // Registers and timers from the chip on the bus, notes in progress from
+        // the one making sound, on a timeline that starts at the snapshot.
+        let mut ym2612 = self.ym2612.clone();
+        ym2612.run_timers_to(self.audio_master_tick);
+        ym2612.rebase(self.audio_master_tick, 0);
+        ym2612.copy_generators_from(&self.audio_ym2612);
         GenesisCoreSnapshot {
             cpu: self.cpu.snapshot(),
             vdp: self.vdp.snapshot(),
@@ -2417,8 +2488,8 @@ impl GenesisCore {
             m68k_bus_stall: self.m68k_bus_stall,
             m68k_refresh_at: self.m68k_refresh_at,
             irq_delay: self.irq_delay,
-            psg: self.psg.clone(),
-            ym2612: self.ym2612.clone(),
+            psg: self.sounding_psg(),
+            ym2612,
             port1: self.io.port1.clone(),
             port2: self.io.port2.clone(),
             io: self.io.shared.clone(),
@@ -2463,7 +2534,10 @@ impl GenesisCore {
         self.m68k_refresh_at = snap.m68k_refresh_at;
         self.irq_delay = snap.irq_delay;
         self.psg = snap.psg.clone();
+        // The snapshot's timeline starts at 0; `reset_audio_resampler_state`
+        // below moves the running one there.
         self.ym2612 = snap.ym2612.clone();
+        self.ym2612.rebase(0, self.audio_master_tick);
         self.io = Controllers {
             port1: snap.port1.clone(),
             port2: snap.port2.clone(),
@@ -2779,6 +2853,10 @@ impl GenesisCore {
         self.z80.reset();
         self.z80_bank = 0;
         self.m68k_bus_stall = 0;
+        // The console's reset line also reaches the YM2612.
+        self.ym2612.reset();
+        self.audio_ym2612.reset();
+        self.audio_pending_ym_key_writes.clear();
     }
 
     fn step_cpu_at(&mut self, scanline: u16, master_tick: u64) {
@@ -2904,7 +2982,13 @@ impl GenesisCore {
 
     fn step_cpu(&mut self) {
         let tick = self.scheduler.master_ticks();
+        // Put the YM2612's clock on this timeline for the instruction, so its
+        // timers and busy flag advance under a stepped polling loop.
+        self.ym2612.rebase(self.audio_master_tick, tick);
         self.step_cpu_at(self.vdp.scanline(), tick);
+        let after = self.scheduler.master_ticks();
+        self.ym2612.run_timers_to(after);
+        self.ym2612.rebase(after, self.audio_master_tick);
         // Debug stepping does not run the Z80, and the scheduler's timeline can
         // differ from the Z80's: re-express any in-flight BUSACK latency
         // relative to the Z80's position so a later frame step sees it.
@@ -3415,9 +3499,7 @@ impl GenesisCore {
                 && write_tick <= self.next_psg_tick
                 && next_write_tick.is_none_or(|tick| write_tick <= tick)
             {
-                let write = self.audio_pending_ym_key_writes.remove(0);
-                ym.write_address(write.port, write.addr);
-                ym.write_data(write.port, write.value);
+                self.audio_pending_ym_key_writes.remove(0).apply(&mut ym);
                 continue;
             }
 
@@ -3429,12 +3511,14 @@ impl GenesisCore {
             {
                 if next_write_is_ym {
                     let write = ym_writes[ym_idx];
+                    if write.is_reset() {
+                        self.audio_pending_ym_key_writes.clear();
+                    }
                     if !maybe_delay_ym_key_write(
                         &mut self.audio_pending_ym_key_writes,
                         self.audio_ym_channel_key_delay_ticks,
                         write,
                     ) {
-                        ym.write_address(write.port, write.addr);
                         trigger_ym_channel_pan_edge_persistence(
                             &self.ym_channel_side_memory,
                             &mut self.ym_channel_pan_edge_carry,
@@ -3444,7 +3528,7 @@ impl GenesisCore {
                             write.addr,
                             write.value,
                         );
-                        ym.write_data(write.port, write.value);
+                        write.apply(&mut ym);
                     }
                     ym_idx += 1;
                 } else {
@@ -3680,8 +3764,8 @@ struct AudioTraceCtx<'a> {
 }
 
 impl AudioTraceCtx<'_> {
-    fn record_ym2612(&mut self, ym2612: &mut ym2612::Ym2612, port: u8, value: u8) {
-        let addr = ym2612.latched_address(port);
+    fn record_ym2612(&mut self, ym2612: &mut ym2612::Ym2612, value: u8) {
+        let (port, addr) = ym2612.latched_register();
         self.ym2612_timed_write_trace.push(TimedYm2612Write {
             master_tick: self.master_tick,
             frame: self.frame_count,
@@ -3690,7 +3774,27 @@ impl AudioTraceCtx<'_> {
             addr,
             value,
         });
-        ym2612.write_data(port, value);
+        ym2612.write_data_at(value, self.master_tick);
+    }
+
+    /// Resets the YM2612 if a Z80 /RESET write moves the line, which the two
+    /// chips share. It is reset on both edges, as in Genesis Plus GX.
+    fn drive_reset_line(
+        &mut self,
+        ym2612: &mut ym2612::Ym2612,
+        arbiter: &Z80Arbiter,
+        assert: bool,
+    ) {
+        if arbiter.in_reset() == assert {
+            return;
+        }
+        self.ym2612_timed_write_trace.push(TimedYm2612Write::reset(
+            self.master_tick,
+            self.frame_count,
+            self.scanline,
+        ));
+        ym2612.run_timers_to(self.master_tick);
+        ym2612.reset();
     }
 
     fn record_psg(&mut self, psg: &mut psg::Psg, value: u8) {
@@ -3751,7 +3855,7 @@ fn read_68k_byte(
             let z80_addr = bus::m68k_z80_addr(addr);
             match z80_addr {
                 0x0000..=0x3FFF => z80_ram[usize::from(z80_addr & 0x1FFF)],
-                0x4000..=0x4003 => ym2612.read_status(),
+                0x4000..=0x5FFF => ym2612.status_at((z80_addr & 3) as u8, master_tick),
                 _ => 0xFF,
             }
         }
@@ -3901,7 +4005,7 @@ fn write_68k_byte(
                     z80_ram[usize::from(offset)] = val;
                 }
                 bus::Z80WindowTarget::YmAddress(port) => ym2612.write_address(port, val),
-                bus::Z80WindowTarget::YmData(port) => trace.record_ym2612(ym2612, port, val),
+                bus::Z80WindowTarget::YmData => trace.record_ym2612(ym2612, val),
                 bus::Z80WindowTarget::BankRegister => {
                     *z80_bank = bus::shift_z80_bank_bit(*z80_bank, val);
                 }
@@ -3916,7 +4020,11 @@ fn write_68k_byte(
                 // write does not reach them.
                 _ if addr & 1 != 0 => {}
                 0x1100..=0x11FF => z80_arbiter.write_busreq(val & 0x01 != 0, arb_tick, z80_tick),
-                0x1200..=0x12FF => z80_arbiter.write_reset(val & 0x01 == 0),
+                0x1200..=0x12FF => {
+                    let assert = val & 0x01 == 0;
+                    trace.drive_reset_line(ym2612, z80_arbiter, assert);
+                    z80_arbiter.write_reset(assert);
+                }
                 _ => {}
             }
         }
@@ -4001,8 +4109,8 @@ impl CoreBus<'_> {
         open
     }
 
-    fn write_ym2612_data(&mut self, port: u8, value: u8) {
-        let addr = self.ym2612.latched_address(port);
+    fn write_ym2612_data(&mut self, value: u8) {
+        let (port, addr) = self.ym2612.latched_register();
         self.ym2612_timed_write_trace.push(TimedYm2612Write {
             master_tick: self.master_tick,
             frame: self.frame_count,
@@ -4011,7 +4119,7 @@ impl CoreBus<'_> {
             addr,
             value,
         });
-        self.ym2612.write_data(port, value);
+        self.ym2612.write_data_at(value, self.master_tick);
     }
 
     /// Writes the PSG and records it in the timed trace the audio renderer
@@ -4090,7 +4198,13 @@ impl Bus for CoreBus<'_> {
                         let byte = self.z80_ram[usize::from(z80_addr & 0x1FFF)];
                         u16::from_be_bytes([byte, byte])
                     }
-                    0x4000..=0x4003 => u16::from(self.ym2612.read_status()),
+                    // One 8-bit access: both halves carry the byte read.
+                    0x4000..=0x5FFF => {
+                        u16::from(
+                            self.ym2612
+                                .status_at((z80_addr & 3) as u8, self.master_tick),
+                        ) * 0x0101
+                    }
                     _ => 0xFFFF,
                 }
             }
@@ -4228,8 +4342,6 @@ impl Bus for CoreBus<'_> {
             }
             bus::BusRegion::Z80Area => {
                 let z80_addr = bus::m68k_z80_addr(addr);
-                let hi = (val >> 8) as u8;
-                let lo = val as u8;
                 match bus::z80_window_target(z80_addr) {
                     bus::Z80WindowTarget::Ram(offset) => {
                         if z80_addr <= 0x00FF {
@@ -4239,15 +4351,16 @@ impl Bus for CoreBus<'_> {
                         // The low byte never reaches the 8-bit Z80 bus.
                         self.z80_ram[usize::from(offset)] = bus::z80_window_word_byte(val);
                     }
+                    // The YM2612, bank register and PSG take one byte per
+                    // access: the even (high) byte that the 8-bit Z80 bus
+                    // carries (F27). An even address is always an address port.
                     bus::Z80WindowTarget::YmAddress(port) => {
-                        self.ym2612.write_address(port, hi);
-                        self.write_ym2612_data(port, lo);
+                        self.ym2612
+                            .write_address(port, bus::z80_window_word_byte(val));
                     }
-                    // Word writes are even-aligned, so 0x4001/0x4003 are never
-                    // the base of one; decode them as the 8-bit bus would.
-                    bus::Z80WindowTarget::YmData(port) => self.write_ym2612_data(port, hi),
-                    // The bank register and PSG take one byte per access: the
-                    // even (high) byte that the 8-bit Z80 bus carries (F27).
+                    bus::Z80WindowTarget::YmData => {
+                        self.write_ym2612_data(bus::z80_window_word_byte(val));
+                    }
                     bus::Z80WindowTarget::BankRegister => {
                         *self.z80_bank =
                             bus::shift_z80_bank_bit(*self.z80_bank, bus::z80_window_word_byte(val));
@@ -4265,7 +4378,22 @@ impl Bus for CoreBus<'_> {
                         self.master_tick,
                         self.z80_tick,
                     ),
-                    0x1200..=0x12FF => self.z80_arbiter.write_reset((val >> 8) & 0x01 == 0),
+                    0x1200..=0x12FF => {
+                        let assert = (val >> 8) & 0x01 == 0;
+                        AudioTraceCtx {
+                            ym2612_timed_write_trace: &mut *self.ym2612_timed_write_trace,
+                            psg_timed_write_trace: &mut *self.psg_timed_write_trace,
+                            frame_count: self.frame_count,
+                            scanline: self.scanline,
+                            master_tick: self.master_tick,
+                        }
+                        .drive_reset_line(
+                            self.ym2612,
+                            self.z80_arbiter,
+                            assert,
+                        );
+                        self.z80_arbiter.write_reset(assert);
+                    }
                     _ => {}
                 }
             }
@@ -4335,8 +4463,8 @@ impl Z80Bus<'_> {
         (*self.z80_bank | (addr & 0x7FFF) as u32) & bus::ADDRESS_MASK
     }
 
-    fn write_ym2612_data(&mut self, port: u8, value: u8) {
-        let addr = self.ym2612.latched_address(port);
+    fn write_ym2612_data(&mut self, value: u8) {
+        let (port, addr) = self.ym2612.latched_register();
         self.ym2612_timed_write_trace.push(TimedYm2612Write {
             master_tick: self.master_tick,
             frame: self.frame_count,
@@ -4345,7 +4473,7 @@ impl Z80Bus<'_> {
             addr,
             value,
         });
-        self.ym2612.write_data(port, value);
+        self.ym2612.write_data_at(value, self.master_tick);
     }
 
     fn write_psg(&mut self, value: u8) {
@@ -4364,7 +4492,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
         match addr {
             0x0000..=0x1FFF => self.z80_ram[addr as usize],
             0x2000..=0x3FFF => self.z80_ram[(addr & 0x1FFF) as usize],
-            0x4000..=0x4003 => self.ym2612.read_status(),
+            0x4000..=0x5FFF => self.ym2612.status_at((addr & 3) as u8, self.master_tick),
             0x7F00..=0x7F1F => {
                 self.arbitration_waits += 1;
                 self.read_vdp(u32::from(addr))
@@ -4407,7 +4535,7 @@ impl z80::execute::Bus for Z80Bus<'_> {
         match bus::z80_window_target(addr) {
             bus::Z80WindowTarget::Ram(offset) => self.z80_ram[usize::from(offset)] = val,
             bus::Z80WindowTarget::YmAddress(port) => self.ym2612.write_address(port, val),
-            bus::Z80WindowTarget::YmData(port) => self.write_ym2612_data(port, val),
+            bus::Z80WindowTarget::YmData => self.write_ym2612_data(val),
             bus::Z80WindowTarget::BankRegister => {
                 // Bank register: shift in one bit at a time (bit 0 of val),
                 // 9 bits forming bits 15-23 of the ROM address.
@@ -4490,6 +4618,7 @@ mod tests {
     mod open_bus;
     mod save_state;
     mod scanlines;
+    mod sound_chips;
     use super::*;
     use crate::scheduler::MASTER_CLOCK_PAL;
     use crate::z80::execute::Bus as _;
@@ -4558,7 +4687,7 @@ mod tests {
 
     fn write_ym_reg(ym: &mut ym2612::Ym2612, bank: u8, addr: u8, val: u8) {
         ym.write_address(bank, addr);
-        ym.write_data(bank, val);
+        ym.write_data(val);
     }
 
     fn configure_two_op_fm_tone(ym: &mut ym2612::Ym2612) {
