@@ -12,9 +12,11 @@
 //! Z80 resumes on the next cycle.
 //!
 //! Writing `0` to bit 0 of `0xA11200` asserts the Z80's `/RESET` (the Z80
-//! stops); writing `1` releases it and the Z80 restarts at `PC = 0`. While the
-//! Z80 is held in reset it is not using its bus, so a bus request is
-//! acknowledged immediately: there is no machine cycle to finish.
+//! stops); writing `1` releases it and the Z80 restarts at `PC = 0`. A Z80 held
+//! in reset does not answer `/BUSREQ`, so the bus reads as not granted, and the
+//! 68000 cannot reach Z80 space, until `/RESET` is released (as in Genesis Plus
+//! GX, where the grant needs both lines). A request already waiting is then
+//! granted at once.
 //!
 //! # Timing model
 //!
@@ -36,8 +38,9 @@
 //!   bus ([`Z80Arbiter::bus_granted`] and [`Z80Arbiter::z80_may_run`] are never
 //!   both true).
 //! * **Bounded latency**: a request made while the Z80 runs is granted no
-//!   later than `t + BUSACK_MAX_LATENCY_TICKS`; while the Z80 is in reset it is
-//!   granted at once.
+//!   later than `t + BUSACK_MAX_LATENCY_TICKS`.
+//! * **No grant in reset**: while `/RESET` is asserted the 68000 never owns the
+//!   bus.
 //! * **Prompt release**: once BUSREQ is cleared the 68000 never reads "granted".
 //! * **Reset edge**: a reset release is latched exactly on the asserted →
 //!   released edge, and the Z80 cannot run again until that latch is consumed.
@@ -147,7 +150,17 @@ impl Z80Arbiter {
     /// `/BUSACK` is asserted at `tick`: the 68000 owns the Z80 bus.
     #[must_use]
     pub const fn bus_granted(&self, tick: u64) -> bool {
-        self.busreq && (self.reset || tick >= self.busack_tick)
+        self.busreq && !self.reset && tick >= self.busack_tick
+    }
+
+    /// The 68000 reaches Z80 space (`0xA00000..=0xA0FFFF`): it requested the
+    /// bus and the Z80 is out of reset.
+    ///
+    /// This does not wait for BUSACK. Some games touch Z80 RAM right after the
+    /// request without polling, and Genesis Plus GX lets them.
+    #[must_use]
+    pub const fn m68k_access_open(&self) -> bool {
+        self.busreq && !self.reset
     }
 
     /// Bit 0 of a `0xA11100` read at `tick`: `0` = bus granted to the 68000,
@@ -263,10 +276,14 @@ mod tests {
     }
 
     #[test]
-    fn request_during_reset_is_granted_immediately() {
+    fn request_during_reset_is_granted_when_reset_is_released() {
         let mut arb = Z80Arbiter::power_on();
-        arb.write_busreq(true, 10, 10 + 4 * MASTER_PER_Z80);
+        arb.write_busreq(true, 10, 10);
+        assert!(!arb.bus_granted(10));
+        assert!(!arb.m68k_access_open());
+        arb.write_reset(false);
         assert!(arb.bus_granted(10));
+        assert!(arb.m68k_access_open());
     }
 
     #[test]
@@ -367,7 +384,10 @@ mod tests {
                         if request && !was_requested {
                             prop_assert!(arb.busack_tick() >= now);
                             prop_assert!(arb.busack_tick() <= now + BUSACK_MAX_LATENCY_TICKS);
-                            prop_assert!(arb.bus_granted(now + BUSACK_MAX_LATENCY_TICKS));
+                            prop_assert_eq!(
+                                arb.bus_granted(now + BUSACK_MAX_LATENCY_TICKS),
+                                !arb.in_reset()
+                            );
                         }
                         if request && was_requested {
                             prop_assert_eq!(arb.busack_tick(), old_ack);
@@ -395,6 +415,7 @@ mod tests {
                 }
                 for t in [now, now + probe, now.saturating_sub(probe)] {
                     prop_assert!(!(arb.bus_granted(t) && arb.z80_may_run(t)));
+                    prop_assert!(!arb.bus_granted(t) || arb.m68k_access_open());
                     // Granted is monotone in time while no writes happen.
                     if arb.bus_granted(t) {
                         prop_assert!(arb.bus_granted(t + probe));

@@ -15,9 +15,12 @@ pub enum BusRegion {
     Z80Area,
     /// I/O registers (0xA10000..=0xA1001F). Controllers, region, TMSS.
     IoRegisters,
-    /// Control registers (0xA11100..=0xA11201). Z80 bus request/reset.
+    /// Control registers (0xA11100..=0xA112FF). Z80 bus request (0xA111xx) and
+    /// reset (0xA112xx); A1-A7 are not decoded.
     ControlRegisters,
-    /// VDP ports (0xC00000..=0xC0001F). Data, control, HV counter.
+    /// VDP ports: data, control, HV counter and PSG. The 32 bytes at 0xC00000
+    /// repeat wherever [`VDP_DECODE_MASK`] matches (0xC0xxxx, 0xC8xxxx,
+    /// 0xD0xxxx and 0xD8xxxx).
     Vdp,
     /// 68K work RAM. 64KB at 0xFF0000, mirrored every 64KB across
     /// 0xE00000..=0xFFFFFF (the RAM ignores address lines A16-A20).
@@ -31,6 +34,10 @@ pub const ADDRESS_MASK: u32 = 0x00FF_FFFF;
 
 /// Size of 68000 work RAM, and the period of its mirroring.
 pub const WORK_RAM_SIZE: usize = 0x1_0000;
+
+/// Address lines the VDP port decode looks at, besides A0-A4 which pick the
+/// port: they must read as `0xC00000`. A8-A15, A19 and A20 are ignored.
+pub const VDP_DECODE_MASK: u32 = 0x00E7_00E0;
 
 /// Maps a 24-bit 68000 address to its corresponding [`BusRegion`].
 ///
@@ -60,9 +67,9 @@ pub const fn map_region(addr: u32) -> BusRegion {
         BusRegion::Z80Area
     } else if a >= 0xA1_0000 && a <= 0xA1_001F {
         BusRegion::IoRegisters
-    } else if a >= 0xA1_1100 && a <= 0xA1_1201 {
+    } else if a >= 0xA1_1100 && a <= 0xA1_12FF {
         BusRegion::ControlRegisters
-    } else if a >= 0xC0_0000 && a <= 0xC0_001F {
+    } else if a & VDP_DECODE_MASK == 0xC0_0000 {
         BusRegion::Vdp
     } else if a >= 0xE0_0000 {
         BusRegion::WorkRam
@@ -92,10 +99,12 @@ pub const fn work_ram_offset(addr: u32) -> usize {
 pub enum Z80WindowTarget {
     /// Z80 RAM byte at this offset (8KB at `0x0000`, mirrored at `0x2000`).
     Ram(u16),
-    /// YM2612 address latch of this port (`0x4000` port 0, `0x4002` port 1).
+    /// YM2612 address port of this bank (`0x4000` bank 0, `0x4002` bank 1). The
+    /// chip repeats every 4 bytes through `0x5FFF`.
     YmAddress(u8),
-    /// YM2612 data register of this port (`0x4001` port 0, `0x4003` port 1).
-    YmData(u8),
+    /// YM2612 data port (odd addresses). Both data ports write the register the
+    /// last address write selected, bank included.
+    YmData,
     /// Sound-ROM bank shift register (`0x6000..=0x60FF`); see
     /// [`shift_z80_bank_bit`].
     BankRegister,
@@ -103,9 +112,10 @@ pub enum Z80WindowTarget {
     /// the PSG is emulated).
     Psg,
     /// The Z80's banked window into 68000 space (`0x8000..=0xFFFF`). Only the
-    /// Z80 can use it; a 68000 access through `0xA08000` does nothing.
+    /// Z80 can use it: the 68000 does not drive the Z80's A15, so it decodes
+    /// `0xA08000..=0xA0FFFF` as `0xA00000..=0xA07FFF` (see [`m68k_z80_addr`]).
     BankedWindow,
-    /// Nothing is decoded here (`0x4004..=0x5FFF`, `0x6100..=0x7EFF`).
+    /// Nothing is decoded here (`0x6100..=0x7EFF`).
     Unused,
 }
 
@@ -126,14 +136,14 @@ pub const fn z80_window_target(z80_addr: u16) -> Z80WindowTarget {
     // An if-chain rather than range patterns so `verus/bus.rs` can mirror it.
     if z80_addr <= 0x3FFF {
         Z80WindowTarget::Ram(z80_addr & 0x1FFF)
-    } else if z80_addr == 0x4000 {
-        Z80WindowTarget::YmAddress(0)
-    } else if z80_addr == 0x4001 {
-        Z80WindowTarget::YmData(0)
-    } else if z80_addr == 0x4002 {
-        Z80WindowTarget::YmAddress(1)
-    } else if z80_addr == 0x4003 {
-        Z80WindowTarget::YmData(1)
+    } else if z80_addr <= 0x5FFF {
+        if z80_addr & 1 == 1 {
+            Z80WindowTarget::YmData
+        } else if z80_addr & 2 == 0 {
+            Z80WindowTarget::YmAddress(0)
+        } else {
+            Z80WindowTarget::YmAddress(1)
+        }
     } else if z80_addr >= 0x6000 && z80_addr <= 0x60FF {
         Z80WindowTarget::BankRegister
     } else if z80_addr >= 0x7F00 && z80_addr <= 0x7FFF {
@@ -159,11 +169,16 @@ pub fn shift_z80_bank_bit(bank: u32, val: u8) -> u32 {
     (((bank & 0xFF_8000) >> 1) | ((u32::from(val) & 1) << 23)) & 0xFF_8000
 }
 
+/// The Z80 address a 68000 access to [`BusRegion::Z80Area`] reaches: A0-A14.
+#[must_use]
+pub const fn m68k_z80_addr(addr: u32) -> u16 {
+    (addr & 0x7FFF) as u16
+}
+
 /// The byte a 68000 *word* write puts on the Z80's 8-bit data bus.
 ///
 /// The Z80 area is 8 bits wide: a word write reaches its device with the
-/// even-address (high) byte, as in Genesis Plus GX. Used for the bank register
-/// and PSG, which take one byte per access.
+/// even-address (high) byte, as in Genesis Plus GX.
 #[must_use]
 pub const fn z80_window_word_byte(val: u16) -> u8 {
     (val >> 8) as u8
@@ -202,6 +217,13 @@ mod tests {
     }
 
     #[test]
+    fn vdp_ports_are_mirrored() {
+        for addr in [0xC0_0104, 0xC0_FF04, 0xC8_0004, 0xD0_0004, 0xD8_1204] {
+            assert_eq!(map_region(addr), BusRegion::Vdp, "{addr:#08X}");
+        }
+    }
+
+    #[test]
     fn io_region() {
         assert_eq!(map_region(0xA10000), BusRegion::IoRegisters);
         assert_eq!(map_region(0xA1001F), BusRegion::IoRegisters);
@@ -210,7 +232,8 @@ mod tests {
     #[test]
     fn unmapped_returns_unmapped() {
         assert_eq!(map_region(0x800000), BusRegion::Unmapped);
-        assert_eq!(map_region(0xD00000), BusRegion::Unmapped);
+        assert_eq!(map_region(0xC10000), BusRegion::Unmapped);
+        assert_eq!(map_region(0xC00020), BusRegion::Unmapped);
         assert_eq!(map_region(0xDFFFFF), BusRegion::Unmapped);
     }
 
@@ -230,8 +253,8 @@ mod tests {
         assert_eq!(map_region(0xA1_0020), BusRegion::Unmapped);
         assert_eq!(map_region(0xA1_10FF), BusRegion::Unmapped);
         assert_eq!(map_region(0xA1_1100), BusRegion::ControlRegisters);
-        assert_eq!(map_region(0xA1_1201), BusRegion::ControlRegisters);
-        assert_eq!(map_region(0xA1_1202), BusRegion::Unmapped);
+        assert_eq!(map_region(0xA1_12FF), BusRegion::ControlRegisters);
+        assert_eq!(map_region(0xA1_1300), BusRegion::Unmapped);
         assert_eq!(map_region(0xC0_001F), BusRegion::Vdp);
         assert_eq!(map_region(0xC0_0020), BusRegion::Unmapped);
     }
@@ -250,11 +273,11 @@ mod tests {
         assert_eq!(z80_window_target(0x1FFF), Z80WindowTarget::Ram(0x1FFF));
         assert_eq!(z80_window_target(0x3FFF), Z80WindowTarget::Ram(0x1FFF));
         assert_eq!(z80_window_target(0x4000), Z80WindowTarget::YmAddress(0));
-        assert_eq!(z80_window_target(0x4001), Z80WindowTarget::YmData(0));
+        assert_eq!(z80_window_target(0x4001), Z80WindowTarget::YmData);
         assert_eq!(z80_window_target(0x4002), Z80WindowTarget::YmAddress(1));
-        assert_eq!(z80_window_target(0x4003), Z80WindowTarget::YmData(1));
-        assert_eq!(z80_window_target(0x4004), Z80WindowTarget::Unused);
-        assert_eq!(z80_window_target(0x5FFF), Z80WindowTarget::Unused);
+        assert_eq!(z80_window_target(0x4003), Z80WindowTarget::YmData);
+        assert_eq!(z80_window_target(0x4004), Z80WindowTarget::YmAddress(0));
+        assert_eq!(z80_window_target(0x5FFF), Z80WindowTarget::YmData);
         assert_eq!(z80_window_target(0x6000), Z80WindowTarget::BankRegister);
         assert_eq!(z80_window_target(0x60FF), Z80WindowTarget::BankRegister);
         assert_eq!(z80_window_target(0x6100), Z80WindowTarget::Unused);
@@ -287,14 +310,11 @@ mod tests {
     fn z80_reference(a: u16) -> Z80WindowTarget {
         match a {
             0x0000..=0x3FFF => Z80WindowTarget::Ram(a % 0x2000),
-            0x4000..=0x4003 => {
-                let port = u8::from(a >= 0x4002);
-                if a.is_multiple_of(2) {
-                    Z80WindowTarget::YmAddress(port)
-                } else {
-                    Z80WindowTarget::YmData(port)
-                }
-            }
+            0x4000..=0x5FFF => match a % 4 {
+                0 => Z80WindowTarget::YmAddress(0),
+                2 => Z80WindowTarget::YmAddress(1),
+                _ => Z80WindowTarget::YmData,
+            },
             0x6000..=0x60FF => Z80WindowTarget::BankRegister,
             0x7F00..=0x7FFF => Z80WindowTarget::Psg,
             0x8000..=0xFFFF => Z80WindowTarget::BankedWindow,
@@ -314,7 +334,7 @@ mod tests {
         (0x40_0000, 0x7F_FFFF, BusRegion::CartridgeExtended),
         (0xA0_0000, 0xA0_FFFF, BusRegion::Z80Area),
         (0xA1_0000, 0xA1_001F, BusRegion::IoRegisters),
-        (0xA1_1100, 0xA1_1201, BusRegion::ControlRegisters),
+        (0xA1_1100, 0xA1_12FF, BusRegion::ControlRegisters),
         (0xC0_0000, 0xC0_001F, BusRegion::Vdp),
         (0xE0_0000, 0xFF_FFFF, BusRegion::WorkRam),
     ];
@@ -339,6 +359,10 @@ mod tests {
         #[test]
         fn map_region_matches_reference_table(addr in interesting_addr()) {
             let a = addr & ADDRESS_MASK;
+            // Fold the VDP mirrors onto the ports the table lists.
+            let bank = a >> 16;
+            let mirror = [0xC0, 0xC8, 0xD0, 0xD8].contains(&bank) && a & 0xE0 == 0;
+            let a = if mirror { 0xC0_0000 | (a & 0x1F) } else { a };
             let hits: Vec<BusRegion> = MAP
                 .iter()
                 .filter(|&&(lo, hi, _)| (lo..=hi).contains(&a))

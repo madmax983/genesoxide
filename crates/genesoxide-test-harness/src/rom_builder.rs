@@ -47,6 +47,8 @@ pub const VDP_DATA_PORT: u32 = 0x00C0_0000;
 /// bit 0 = 0 once the bus is granted to the 68000, or 1 while the Z80 still
 /// owns it. This is the register SGDK polls at boot.
 pub const Z80_BUSREQ_PORT: u32 = 0x00A1_1100;
+/// Z80 /RESET register. Writing `0x0100` takes the Z80 out of reset.
+pub const Z80_RESET_PORT: u32 = 0x00A1_1200;
 
 /// Initial supervisor stack pointer written to the reset vector.
 pub const INITIAL_SP: u32 = 0x00FF_0000;
@@ -226,7 +228,8 @@ impl RomBuilder {
     /// Emits the SGDK-style Z80 BUSREQ handshake into the main code stream.
     ///
     /// This mirrors what SGDK's `Z80_requestBus()` / `Z80_releaseBus()` do at
-    /// boot: it requests the Z80 bus, spins until the request is granted, then
+    /// boot: it takes the Z80 out of reset (a Z80 held in reset never grants its
+    /// bus, and it powers on in reset), requests the Z80 bus, spins until the request is granted, then
     /// releases the bus and spins until the release is observed. The status is
     /// the high byte's bit 0 of a word read at [`Z80_BUSREQ_PORT`] (word mask
     /// 0x0100): 0 = granted to the 68000, 1 = Z80 owns the bus.
@@ -239,7 +242,11 @@ impl RomBuilder {
     pub fn z80_busreq_poll(&mut self) -> &mut Self {
         let port_hi = (Z80_BUSREQ_PORT >> 16) as u16;
         let port_lo = (Z80_BUSREQ_PORT & 0xFFFF) as u16;
+        let reset_hi = (Z80_RESET_PORT >> 16) as u16;
+        let reset_lo = (Z80_RESET_PORT & 0xFFFF) as u16;
         self.emit(&[
+            // MOVE.W #$0100, (Z80_RESET_PORT).L       ; take the Z80 out of reset
+            0x33FC, 0x0100, reset_hi, reset_lo,
             // MOVE.W #$0100, (Z80_BUSREQ_PORT).L      ; request the Z80 bus
             0x33FC, 0x0100, port_hi, port_lo,
             // grant-wait loop (spins while bit 8 set = not yet granted):

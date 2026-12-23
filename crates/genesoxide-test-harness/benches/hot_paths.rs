@@ -89,8 +89,8 @@ fn vdp_render(c: &mut Criterion) {
 fn ym2612(c: &mut Criterion) {
     let mut ym = Ym2612::new();
     let mut write = |part: u8, reg: u8, value: u8| {
-        ym.write_address(part * 2, reg);
-        ym.write_data(part * 2, value);
+        ym.write_address(part, reg);
+        ym.write_data(value);
     };
     for part in 0..2 {
         for ch in 0..3 {
