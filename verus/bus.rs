@@ -144,7 +144,7 @@ pub proof fn lemma_work_ram_mirrors_alias(addr: u32)
 pub enum Z80WindowTarget {
     Ram(u16),
     YmAddress(u8),
-    YmData(u8),
+    YmData,
     BankRegister,
     Psg,
     BankedWindow,
@@ -156,23 +156,21 @@ pub fn z80_window_target(z80_addr: u16) -> (r: Z80WindowTarget)
         // Each target holds exactly its own range: the targets are disjoint
         // and cover the 64KB Z80 space.
         (r matches Z80WindowTarget::Ram(_)) <==> z80_addr <= 0x3FFF,
-        (r matches Z80WindowTarget::YmAddress(_)) <==> (z80_addr == 0x4000 || z80_addr == 0x4002),
-        (r matches Z80WindowTarget::YmData(_)) <==> (z80_addr == 0x4001 || z80_addr == 0x4003),
+        // The YM2612 repeats every 4 bytes: even addresses are address ports,
+        // odd ones the data port.
+        (r matches Z80WindowTarget::YmAddress(_)) <==> (0x4000 <= z80_addr <= 0x5FFF && z80_addr
+            & 1u16 == 0),
+        (r matches Z80WindowTarget::YmData) <==> (0x4000 <= z80_addr <= 0x5FFF && z80_addr & 1u16
+            == 1),
         (r matches Z80WindowTarget::BankRegister) <==> (0x6000 <= z80_addr <= 0x60FF),
         (r matches Z80WindowTarget::Psg) <==> (0x7F00 <= z80_addr <= 0x7FFF),
         (r matches Z80WindowTarget::BankedWindow) <==> 0x8000 <= z80_addr,
-        (r matches Z80WindowTarget::Unused) <==> ((0x4004 <= z80_addr <= 0x5FFF) || (0x6100
-            <= z80_addr <= 0x7EFF)),
+        (r matches Z80WindowTarget::Unused) <==> (0x6100 <= z80_addr <= 0x7EFF),
         // Z80 RAM is 8KB, mirrored once at 0x2000: the offset is in bounds and
         // both copies reach the same byte.
         r matches Z80WindowTarget::Ram(o) ==> o < 0x2000 && o == z80_addr & 0x1FFFu16,
-        // YM2612 port 0 is 0x4000/0x4001, port 1 is 0x4002/0x4003.
-        r matches Z80WindowTarget::YmAddress(p) ==> p == (if z80_addr == 0x4000 {
-            0u8
-        } else {
-            1u8
-        }),
-        r matches Z80WindowTarget::YmData(p) ==> p == (if z80_addr == 0x4001 {
+        // Address bit 1 selects the register bank.
+        r matches Z80WindowTarget::YmAddress(p) ==> p == (if z80_addr & 2u16 == 0 {
             0u8
         } else {
             1u8
@@ -181,14 +179,15 @@ pub fn z80_window_target(z80_addr: u16) -> (r: Z80WindowTarget)
     if z80_addr <= 0x3FFF {
         assert(z80_addr & 0x1FFFu16 < 0x2000u16) by (bit_vector);
         Z80WindowTarget::Ram(z80_addr & 0x1FFF)
-    } else if z80_addr == 0x4000 {
-        Z80WindowTarget::YmAddress(0)
-    } else if z80_addr == 0x4001 {
-        Z80WindowTarget::YmData(0)
-    } else if z80_addr == 0x4002 {
-        Z80WindowTarget::YmAddress(1)
-    } else if z80_addr == 0x4003 {
-        Z80WindowTarget::YmData(1)
+    } else if z80_addr <= 0x5FFF {
+        assert(z80_addr & 1u16 == 0 || z80_addr & 1u16 == 1) by (bit_vector);
+        if z80_addr & 1 == 1 {
+            Z80WindowTarget::YmData
+        } else if z80_addr & 2 == 0 {
+            Z80WindowTarget::YmAddress(0)
+        } else {
+            Z80WindowTarget::YmAddress(1)
+        }
     } else if z80_addr >= 0x6000 && z80_addr <= 0x60FF {
         Z80WindowTarget::BankRegister
     } else if z80_addr >= 0x7F00 && z80_addr <= 0x7FFF {

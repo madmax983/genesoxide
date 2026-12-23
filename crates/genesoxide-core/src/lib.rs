@@ -39,6 +39,7 @@ pub mod vdp_plane;
 pub mod vdp_sprite;
 pub mod vdp_timing;
 pub mod ym2612;
+pub mod ym2612_timer;
 pub mod z80;
 pub mod z80_arbiter;
 

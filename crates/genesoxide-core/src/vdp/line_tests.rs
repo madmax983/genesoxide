@@ -239,7 +239,7 @@ fn sprite_dots(vdp: &Vdp, y: u16, double: bool) -> Vec<Option<Dot>> {
                 } else {
                     sprite_row
                 };
-                let name = attr + tile_x / 8 * h + tile_y / cell;
+                let name = attr.wrapping_add(tile_x / 8 * h + tile_y / cell);
                 let plain = (attr & 0xE000) | (name & 0x07FF);
                 let shown = tile_dot(vdp, plain, tile_x % 8, tile_y % cell, double);
                 let slot = &mut line[usize::from(sx)];

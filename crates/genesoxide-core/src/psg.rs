@@ -68,15 +68,18 @@ pub struct Psg {
     latch_channel: u8,
     /// Whether the latched register is volume (`true`) or tone/noise (`false`).
     latch_is_volume: bool,
-    /// PSG divides its input clock by 16.
-    clock_divider: u8,
+    /// Master ticks until the next PSG clock, at the time of a snapshot. `None`
+    /// in the running chip (the core keeps the clock itself) and in states
+    /// saved before this was recorded.
+    #[serde(default)]
+    clock_due: Option<u64>,
 }
 
 impl Psg {
     /// Create a new PSG in its power-on state.
     ///
     /// All channels are silenced (volume = 15), the LFSR is seeded to 0x8000,
-    /// and all counters/periods are zeroed.
+    /// all counters/periods are zeroed, and channel 1's volume is latched.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -89,10 +92,38 @@ impl Psg {
             noise_rate: 0,
             noise_counter: 0,
             noise_polarity: false,
-            latch_channel: 0,
-            latch_is_volume: false,
-            clock_divider: 0,
+            latch_channel: 1,
+            latch_is_volume: true,
+            clock_due: None,
         }
+    }
+
+    /// This chip's registers with the running generators (counters, polarity,
+    /// LFSR) of `sounding`, for a snapshot: the core's bus-side copy takes the
+    /// writes and the other one makes the sound. `clock_due` is the time to
+    /// that one's next clock.
+    #[must_use]
+    pub const fn with_generators_of(&self, sounding: &Self, clock_due: u64) -> Self {
+        Self {
+            tone_period: self.tone_period,
+            volume: self.volume,
+            noise_mode: self.noise_mode,
+            noise_rate: self.noise_rate,
+            latch_channel: self.latch_channel,
+            latch_is_volume: self.latch_is_volume,
+            tone_counter: sounding.tone_counter,
+            tone_polarity: sounding.tone_polarity,
+            noise_shift: sounding.noise_shift,
+            noise_counter: sounding.noise_counter,
+            noise_polarity: sounding.noise_polarity,
+            clock_due: Some(clock_due),
+        }
+    }
+
+    /// Takes the master ticks from the snapshot to the next PSG clock out of a
+    /// restored chip.
+    pub const fn take_clock_due(&mut self) -> Option<u64> {
+        self.clock_due.take()
     }
 
     /// Write a register byte to the PSG.
@@ -113,10 +144,7 @@ impl Psg {
             if self.latch_is_volume {
                 self.volume[self.latch_channel as usize] = data;
             } else if self.latch_channel == 3 {
-                // Noise control register
-                self.noise_rate = data & 0x03;
-                self.noise_mode = data & 0x04 != 0;
-                self.noise_shift = 0x8000;
+                self.write_noise_control(data);
             } else {
                 // Tone: write low 4 bits of period
                 let ch = self.latch_channel as usize;
@@ -129,10 +157,7 @@ impl Psg {
             if self.latch_is_volume {
                 self.volume[self.latch_channel as usize] = data & 0x0F;
             } else if self.latch_channel == 3 {
-                // Noise control (same as latch)
-                self.noise_rate = data & 0x03;
-                self.noise_mode = data & 0x04 != 0;
-                self.noise_shift = 0x8000;
+                self.write_noise_control(data);
             } else {
                 // Tone: write high 6 bits of period (bits 9-4)
                 let ch = self.latch_channel as usize;
@@ -141,85 +166,83 @@ impl Psg {
         }
     }
 
-    /// Advance the PSG by one clock cycle.
-    ///
-    /// Should be called at the PSG clock rate (master / 16, ~223 kHz).
-    /// Each tick decrements internal counters; when they expire the output
-    /// polarity toggles (tone channels) or the LFSR shifts (noise channel).
-    pub fn clock_tick(&mut self) {
-        // ── Tone channels ────────────────────────────────────────────
-        for ch in 0..3 {
-            if self.tone_period[ch] == 0 {
-                // Period 0: output is always +1, no toggling.
-                self.tone_polarity[ch] = true;
-                continue;
-            }
-
-            if self.tone_counter[ch] == 0 {
-                self.tone_counter[ch] = self.tone_period[ch];
-                self.tone_polarity[ch] = !self.tone_polarity[ch];
-            } else {
-                self.tone_counter[ch] -= 1;
-            }
-        }
-
-        // ── Noise channel ────────────────────────────────────────────
-        let noise_period = if self.noise_rate < 3 {
+    /// The period the noise counter reloads: a fixed rate, or tone channel 2's.
+    const fn noise_period(&self) -> u16 {
+        if self.noise_rate < 3 {
             NOISE_PERIOD_TABLE[self.noise_rate as usize]
         } else {
-            self.tone_period[2]
-        };
-
-        if self.noise_counter == 0 {
-            self.noise_counter = if noise_period == 0 { 1 } else { noise_period };
-
-            // Track the internal toggle for state parity, but clock the LFSR on
-            // EVERY counter expiry — on real SN76489 hardware the shift register
-            // advances each time the noise counter reloads (once per half-period
-            // of the driving tone), not only on the high->low toggle transition.
-            self.noise_polarity = !self.noise_polarity;
-
-            let feedback = if self.noise_mode {
-                // White noise: input bit = bit 0 XOR bit 3
-                (self.noise_shift & 1) ^ ((self.noise_shift >> 3) & 1)
-            } else {
-                // Periodic noise: input bit = bit 0
-                self.noise_shift & 1
-            };
-            self.noise_shift = (self.noise_shift >> 1) | (feedback << 15);
-        } else {
-            self.noise_counter -= 1;
+            effective_period(self.tone_period[2])
         }
     }
 
-    /// Return the current mixed audio sample as a normalized float.
+    /// Noise control register: rate and mode. Any write reseeds the LFSR, and
+    /// rate 3 takes up tone channel 2's place in its period.
+    const fn write_noise_control(&mut self, data: u8) {
+        self.noise_rate = data & 0x03;
+        self.noise_mode = data & 0x04 != 0;
+        self.noise_shift = 0x8000;
+        if self.noise_rate == 3 {
+            self.noise_counter = self.tone_counter[2];
+        }
+    }
+
+    /// Advance the PSG by one clock cycle.
     ///
-    /// Sums all 4 channels (3 tone + 1 noise), applying per-channel volume
-    /// attenuation, then divides by 4 to keep the result in roughly [-1, +1].
+    /// Should be called at the PSG clock rate (master / 240, ~223 kHz). Every
+    /// generator toggles once per period; the LFSR shifts on the noise
+    /// generator's rising edges only, so once per two periods.
+    pub const fn clock_tick(&mut self) {
+        let mut ch = 0;
+        while ch < 3 {
+            if self.tone_counter[ch] == 0 {
+                self.tone_counter[ch] = effective_period(self.tone_period[ch]);
+                self.tone_polarity[ch] = !self.tone_polarity[ch];
+            }
+            self.tone_counter[ch] -= 1;
+            ch += 1;
+        }
+
+        if self.noise_counter == 0 {
+            self.noise_counter = self.noise_period();
+            self.noise_polarity = !self.noise_polarity;
+            if self.noise_polarity {
+                let feedback = if self.noise_mode {
+                    // White noise: bit 0 XOR bit 3.
+                    (self.noise_shift ^ (self.noise_shift >> 3)) & 1
+                } else {
+                    self.noise_shift & 1
+                };
+                self.noise_shift = (self.noise_shift >> 1) | (feedback << 15);
+            }
+        }
+        self.noise_counter -= 1;
+    }
+
+    /// Return the current mixed audio sample.
+    ///
+    /// Each channel is either off (0) or at its volume, as on the chip, so the
+    /// output is never negative and a silent PSG gives 0. A channel at full
+    /// volume swings by 0.5, and all four together by 2.0; the output stage
+    /// removes the DC. Being unipolar is what makes sample playback work: a
+    /// tone too fast to hear leaves its volume register as the waveform.
     #[must_use]
     pub fn sample(&self) -> f32 {
         let mut output = 0.0_f32;
-
         for ch in 0..3 {
-            if self.volume[ch] < 15 {
-                let level = VOLUME_TABLE[self.volume[ch] as usize];
-                output += if self.tone_polarity[ch] {
-                    level
-                } else {
-                    -level
-                };
+            if self.tone_polarity[ch] {
+                output += VOLUME_TABLE[self.volume[ch] as usize];
             }
         }
-
-        // Noise channel: output based on bit 0 of LFSR.
-        if self.volume[3] < 15 {
-            let level = VOLUME_TABLE[self.volume[3] as usize];
-            let noise_bit = self.noise_shift & 1 != 0;
-            output += if noise_bit { level } else { -level };
+        if self.noise_shift & 1 != 0 {
+            output += VOLUME_TABLE[self.volume[3] as usize];
         }
-
-        output / 4.0
+        output / 2.0
     }
+}
+
+/// A tone period of 0 behaves as 1 on the Genesis's integrated PSG.
+const fn effective_period(period: u16) -> u16 {
+    if period == 0 { 1 } else { period }
 }
 
 impl Default for Psg {
@@ -233,6 +256,8 @@ impl Default for Psg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
+    use proptest::prelude::*;
 
     #[test]
     fn volume_table_endpoints() {
@@ -324,43 +349,105 @@ mod tests {
         assert_ne!(psg.noise_shift, 0, "LFSR should not be zero");
     }
 
-    #[test]
-    fn noise_lfsr_shifts_every_counter_reload() {
-        // Regression for the half-rate noise bug: the LFSR must advance on EVERY
-        // noise-counter expiry, not only on the high->low toggle transition.
-        //
-        // Rate 0 -> reload period 0x10 (16). One expiry occurs every 17 ticks
-        // (1 reload tick + 16 decrement ticks), so 4352 ticks yields exactly
-        // 256 counter expiries -> 256 LFSR shifts.
-        //
-        //   Pre-fix (buggy, half-rate): 128 shifts.
-        //   Post-fix (correct):         256 shifts.
-        //
-        // Use periodic mode seeded at 0x8000: the single set bit walks the
-        // register and the value strictly changes on every shift, so counting
-        // register transitions counts shifts.
-        let mut psg = Psg::new();
-
-        // 0xE0 = ch3 tone/noise, data 0b0000 => rate 0, periodic mode.
-        psg.write(0xE0);
-        assert!(!psg.noise_mode);
-        assert_eq!(psg.noise_rate, 0);
-        assert_eq!(psg.noise_shift, 0x8000);
-
-        let mut shifts = 0u32;
-        let mut prev = psg.noise_shift;
-        for _ in 0..4352 {
+    /// Clocks between the first `edges` changes of `level`.
+    fn change_intervals(psg: &mut Psg, edges: usize, level: impl Fn(&Psg) -> u16) -> Vec<u32> {
+        let mut intervals = Vec::new();
+        let mut last = level(psg);
+        let mut since = 0;
+        while intervals.len() < edges {
             psg.clock_tick();
-            if psg.noise_shift != prev {
-                shifts += 1;
-                prev = psg.noise_shift;
+            since += 1;
+            let now = level(psg);
+            if now != last {
+                intervals.push(since);
+                last = now;
+                since = 0;
             }
         }
+        // The first interval starts mid-period.
+        intervals.split_off(1)
+    }
 
-        assert_eq!(
-            shifts, 256,
-            "LFSR must shift once per counter reload (256), not the half-rate 128"
-        );
+    fn write_tone(psg: &mut Psg, ch: u8, period: u16) {
+        psg.write(0x80 | (ch << 5) | (period & 0x0F) as u8);
+        psg.write((period >> 4) as u8);
+    }
+
+    /// The pitch is clock / (2 * period) exactly: one extra clock per
+    /// half-period would put high notes audibly flat (10% at period 10).
+    #[test]
+    fn tone_toggles_once_per_period() {
+        for period in [1u16, 2, 10, 254, 1023] {
+            let mut psg = Psg::new();
+            write_tone(&mut psg, 0, period);
+            let got = change_intervals(&mut psg, 6, |p| u16::from(p.tone_polarity[0]));
+            assert_eq!(got, vec![u32::from(period); 5], "period {period}");
+        }
+    }
+
+    #[test]
+    fn period_zero_acts_as_one() {
+        let mut psg = Psg::new();
+        write_tone(&mut psg, 0, 0);
+        let got = change_intervals(&mut psg, 6, |p| u16::from(p.tone_polarity[0]));
+        assert_eq!(got, vec![1; 5]);
+    }
+
+    /// Datasheet: the noise shift rates are N/512, N/1024 and N/2048 of the
+    /// input clock, i.e. every 32, 64 and 128 of these (N/16) clocks.
+    #[test]
+    fn noise_lfsr_shift_rates_match_the_datasheet() {
+        for (rate, clocks) in [(0u8, 32u32), (1, 64), (2, 128)] {
+            let mut psg = Psg::new();
+            psg.write(0xE0 | rate); // periodic: every shift changes the LFSR
+            let got = change_intervals(&mut psg, 6, |p| p.noise_shift);
+            assert_eq!(got, vec![clocks; 5], "rate {rate}");
+        }
+        // Rate 3 follows tone channel 2.
+        let mut psg = Psg::new();
+        write_tone(&mut psg, 2, 50);
+        psg.write(0xE3);
+        let got = change_intervals(&mut psg, 6, |p| p.noise_shift);
+        assert_eq!(got, vec![100; 5]);
+    }
+
+    /// Drivers play samples by writing volumes to a channel whose tone is far
+    /// above hearing. A symmetric square wave would average to silence.
+    #[test]
+    fn inaudible_tone_plays_its_volume_register() {
+        let average = |volume: u8| {
+            let mut psg = Psg::new();
+            write_tone(&mut psg, 0, 0);
+            psg.write(0x90 | volume);
+            (0..100)
+                .map(|_| {
+                    psg.clock_tick();
+                    psg.sample()
+                })
+                .sum::<f32>()
+                / 100.0
+        };
+        assert!((average(0) - 0.25).abs() < 1e-5);
+        assert!((average(3) - 0.25 * VOLUME_TABLE[3]).abs() < 1e-5);
+        assert!(average(15).abs() < f32::EPSILON);
+    }
+
+    proptest! {
+        /// No sequence of writes and clocks leaves a generator stuck: each
+        /// counter stays below the longest period and the output in range.
+        #[test]
+        fn counters_and_output_stay_in_range(ops in prop::collection::vec((any::<u8>(), 0u8..40), 1..200)) {
+            let mut psg = Psg::new();
+            for (byte, clocks) in ops {
+                psg.write(byte);
+                for _ in 0..clocks {
+                    psg.clock_tick();
+                    prop_assert!(psg.tone_counter.iter().all(|&c| c < 1024));
+                    prop_assert!(psg.noise_counter < 1024);
+                    prop_assert!((0.0..=2.0).contains(&psg.sample()));
+                }
+            }
+        }
     }
 
     #[test]

@@ -3258,6 +3258,34 @@ The user’s complaint was probably real, but the next fix was not another stere
 
 When the fancy analog theories start breeding, check the stupid gain knob again. If a small gain cut improves both clipping and the broad oracle, that is a real fix, not a defeat.
 
+### 84. The chips themselves were wrong underneath the tuning
+
+**Date:** 2026-12-22
+
+**Hypothesis**
+
+Part of the remaining gap comes from the YM2612 and PSG models, not the output chain.
+
+**Change**
+
+Both chips follow Genesis Plus GX (`docs/adr/0022-ym2612-and-psg-parity.md`): PSG pitch, noise
+rate and unipolar output, YM2612 envelopes, LFO, operator order and DAC. The output chain gained a
+13.7 Hz high-pass and is otherwise unchanged.
+
+**Evidence**
+
+- PSG tones were flat by one clock per half-period, and noise ran at twice the datasheet rate
+- random register streams now equal `ymfm` sample for sample
+- the GHZ captures are not in the repository, so the scores below were not measured again
+
+**Conclusion**
+
+The metrics below describe the old chips.
+
+**Carry-forward lesson**
+
+Measure a new baseline before the next retune. Earlier dead ends may have been compensating for chip errors.
+
 ## Current Default Output Chain
 
 Current default Genesis post-mix chain, in order:
@@ -3278,6 +3306,7 @@ Current default Genesis post-mix chain, in order:
 14. side-only peaking EQ `2.6 kHz / Q 0.90 / 0.0 dB`
 15. YM per-channel side memory amounts: `[0.20, 0.0, 0.0, 0.60, 0.0, 0.0]`
 16. YM per-channel side decay: `[0.01, 0.0, 0.0, 0.02, 0.02, 0.0] ms`
+17. `post_high_pass_hz = 13.7` (DC block, entry 84)
 
 ## Current Metrics Snapshot
 
