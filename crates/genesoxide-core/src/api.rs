@@ -7202,13 +7202,13 @@ mod tests {
 
     /// Reports snapshot size, capture cost, and naive-vs-delta memory.
     /// Run with `cargo test -p genesoxide-core rewind_measurements -- --nocapture`.
-    /// Measures the format-1 `bincode` size, so it needs the `std` feature.
-    #[cfg(feature = "std")]
     #[test]
     fn rewind_measurements() {
         const WINDOW_FRAMES: u64 = 1800;
         let rom = vec![0u8; 0x8000];
         let mut core = GenesisCore::new();
+        // Rewind is off by default without the `std` feature.
+        core.execute(Command::SetRewindConfig(CoreOptions::desktop().rewind));
         core.execute(Command::LoadRom(rom));
 
         // Warm up to a representative state.
@@ -7218,7 +7218,7 @@ mod tests {
 
         let snap = core.snapshot();
         let json_bytes = serde_json::to_vec(&snap).unwrap().len();
-        let bin_bytes = bincode::serialize(&snap).unwrap().len();
+        let bin_bytes = core.save_state().unwrap().len();
 
         // Time snapshot capture.
         let iters = 200;
@@ -7239,7 +7239,7 @@ mod tests {
 
         eprintln!("=== rewind measurements (synthetic 0x8000 ROM) ===");
         eprintln!(
-            "snapshot serialized size: {bin_bytes} bytes (bincode), {json_bytes} bytes (serde_json)"
+            "snapshot serialized size: {bin_bytes} bytes (save state), {json_bytes} bytes (serde_json)"
         );
         eprintln!("snapshot capture time: {per_capture:?} per snapshot");
         eprintln!(

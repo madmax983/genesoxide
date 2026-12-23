@@ -1,6 +1,8 @@
 # ADR 0014: `no_std` core and the ESP32-S3 port
 
-- Status: Accepted (step 1 of the port: the core builds without `std`)
+- Status: Accepted (step 1 of the port: the core builds without `std`).
+  Format 1 save states and `bincode` were dropped on 2026-12-22 (ADR 0012,
+  amendment), so decision 3 no longer applies
 - Date: 2026-12-11
 
 ## Context

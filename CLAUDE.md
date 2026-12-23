@@ -7,7 +7,7 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 - **genesoxide-core**: Pure emulation library. No I/O, no windowing. Owns all hardware state.
   - `no_std` + `alloc` unless the default `std` feature is on (target: ESP32-S3). Use
     `crate::prelude::*` for `Vec`/`Box`/`String`/`format!`, `core::` paths, and `crate::math`
-    (libm, every build) for float functions. Format-1 (bincode) save states need `std`.
+    (libm, every build) for float functions.
     CI: `cargo xtask no-std` (thumbv7em build/clippy + tests without `std`) and
     `cargo xtask xtensa` (ESP32-S3 build, esp toolchain from `cargo xtask xtensa-install`).
     See `docs/adr/0014-no-std-core-and-esp32-s3.md`.
@@ -103,8 +103,8 @@ audio is generated, not silent.
   ROM-CRC-tagged, checksummed container (`save_state.rs`). Loads are all-or-nothing and reset
   the rewind timeline. Format 2 (current) is CBOR with field names: a new snapshot field with a
   correct `#[serde(default)]` needs no bump. A rename or type change bumps `FORMAT_VERSION` and
-  appends a `MIGRATIONS` step (edits the CBOR `Value` tree). Format 1 (bincode) is read through
-  today's type; the first layout change breaks it (fixture test fails), see ADR 0012. Fixtures in
+  appends a `MIGRATIONS` step (edits the CBOR `Value` tree). Format 1 (bincode) is refused
+  since `MIN_FORMAT_VERSION` = 2 (ADR 0012, amendment). Fixtures in
   `crates/genesoxide-core/tests/fixtures/save-states/` are never regenerated. Desktop: F5 save,
   F7 load, F6 next slot (`<rom>.ss0`-`.ss9`). See `docs/adr/0010-save-state-files.md` and
   `docs/adr/0012-save-state-upgrades.md`.
