@@ -32,12 +32,13 @@ Sega Genesis / Mega Drive emulator in Rust. Part of the oxide emulator family.
 
 - Motorola 68000 CPU @ 7.67 MHz (24-bit address space)
 - VDP (YM7101): tiles, sprites, scroll planes, DMA
-- Controller I/O (3-button and 6-button pads)
+- Controller I/O (3/6-button pads, Team Player, 4-Way Play, Mega Mouse, J-Cart pads)
+- Cartridge boards: Sega bank mapper, unlicensed protection/bank boards, SRAM, serial EEPROM
 - 64KB work RAM, 64KB VRAM, 128B CRAM, 80B VSRAM
 
 ## Not Yet Implemented
 
-- Mappers beyond the standard ≤4MB layout and the SSF2 (Sega) bank mapper
+- SVP, Sega CD, 32X, light guns, flash saves (full list in ADR 0020)
 
 The Z80 CPU (audio driver), YM2612 FM synth, and SN76489 PSG are all implemented;
 audio is generated, not silent.
@@ -93,8 +94,10 @@ audio is generated, not silent.
   `verus/vdp_layers.rs` (layer priority and shadow/highlight), `verus/vdp_plane.rs` (nametable reads
   stay inside 8 KB, window = either split), `verus/vdp_sprite.rs` (table address, pixel budget and
   X = 0 masking),
-  `verus/cart_sram.rs` (cartridge SRAM: an enabled SRAM is always backed, and lazy header-less
-  allocation behaves exactly like an eager buffer),
+  `verus/cart_sram.rs` (backup RAM: indexes in bounds, a write is read back and disturbs nothing
+  else, a short lazily grown buffer is invisible), `verus/cartridge.rs` (bank arithmetic: mirrors,
+  512 KB windows), `verus/controller_io.rs` (6-button poll order, edge counter, which side drives
+  each data bit),
   `verus/frame_stats.rs` (firmware frame-time statistics: counters describe the recorded times,
   min ≤ mean ≤ max, real-time percentage ≥ 100 exactly at full speed),
   `verus/save_state.rs` (save-state header round-trip; header/body/shape checks accept exactly
@@ -106,6 +109,14 @@ audio is generated, not silent.
   H counter reloads on the frame's last line (first H-int on line N = reg 0x0A). `TAS` does not
   write back on the console bus. 68000 word accesses to Z80 RAM move one byte. The 68000 loses 2
   cycles per 126 to refresh. See `docs/adr/0019-cpu-bus-and-interrupt-parity.md`.
+- Cartridge (`cartridge/`): one `Cartridge` owns ROM, SRAM, EEPROM and the board, and serves
+  `0x000000..=0x9FFFFF` and `/TIME` (`0xA130xx`). 64 KB page table + `special` bit mask: call
+  `refresh` after changing a page. New boards: a row in `database.rs` keyed by (header checksum,
+  computed checksum), behaviour as a `BoardKind`. See
+  `docs/adr/0020-cartridge-boards-and-controllers.md`.
+- Controllers (`io/`): `Controllers` owns the I/O chip and devices. Button commands take a *player*
+  number (port 1's pads, then port 2's, then the J-Cart's), not a port. Pad type follows the ROM
+  header unless `SetPadType` chooses one.
 - VDP control port: `vdp_command::CommandLatch` follows Genesis Plus GX (first word applies
   CD1-CD0/A13-A0 at once, A15-A14 latch, register writes update code/address, status read
   clears pending). The VDP keeps no other command state. See `docs/adr/0005-vdp-command-latch.md`.
@@ -162,7 +173,7 @@ audio is generated, not silent.
   power cycles and resets. Header-less SRAM is allocated only when the game enables/writes it or a
   save loads. Rewind defaults on only with `std`. `tests/startup_heap.rs` holds the device path
   under a 192 KB peak heap. See `docs/adr/0017-device-heap-budget.md`.
-- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `vdp_timing`, `vdp_plane`, `vdp_sprite`, the line renderer, `cart_sram`, `save_state`, `ym2612_timer`, `psg` and the firmware's `stats` have
+- Proptests: `z80_arbiter`, `open_bus`, `bus`, `cpu::decode`, `cpu::alu`, `vdp_command`, `vdp_interrupt`, `vdp_interlace`, `vdp_dma`, `vdp_color`, `vdp_pattern`, `vdp_timing`, `vdp_plane`, `vdp_sprite`, the line renderer, `cartridge`, `cartridge::sram`, `io`, `save_state`, `ym2612_timer`, `psg` and the firmware's `stats` have
   property tests of their invariants. `cpu/prop_tests.rs` and `z80/prop_tests.rs` run real opcodes on random
   registers against independent integer models (arith/logic/shift/rotate/BCD/mul/div, multi-precision chains,
   DAA). The 68000 add/subtract flags live in `cpu/alu.rs` only; the executor's `flags_*` wrappers just write the

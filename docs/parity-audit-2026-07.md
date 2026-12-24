@@ -231,6 +231,12 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F35 | VDP and Z80 control mirrors, VDP byte access, undriven status bits | **FIXED (2026-12-22)** | Decode proved in `verus/bus.rs`; ADR 0019. |
 | F36 | Z80 banked window reads work RAM and cannot reach the VDP | **FIXED (2026-12-22)** | Work RAM and the control area read 0xFF, the VDP ports answer, and accesses wait for a 68000-stalling DMA; ADR 0019. |
 | F37 | No 68000 RAM-refresh delay | **FIXED (2026-12-22)** | 2 cycles every 126, as in GPGX; ADR 0019. |
+| F38 | Header flags `0xF8` read as even-lane SRAM: most retail battery saves dropped | **FIXED (2026-12-22)** | `rom::SramLayout::from_header`, `cartridge/sram.rs` + `verus/cart_sram.rs`; ADR 0020. |
+| F39 | 6-button extras one step early in the poll; I/O direction register ignored | **FIXED (2026-12-22)** | Completes F19's 6-button fix. `io/pad.rs`, `verus/controller_io.rs`; ADR 0020. |
+| F40 | Only the flat and Sega mappers; no unlicensed boards or protection registers | **FIXED (2026-12-22)** | `cartridge/` with a checksum-keyed board table, `verus/cartridge.rs`; boards left out are listed in ADR 0020. |
+| F41 | Serial EEPROM word writes made false clock edges; missing titles; no J-Cart pads | **FIXED (2026-12-22)** | `cartridge/eeprom.rs`; ADR 0020. |
+| F42 | No multitaps or mouse; pad type ignores the header | **FIXED (2026-12-22)** | Team Player, 4-Way Play, Mega Mouse; ADR 0020. |
+| F43 | SMD, byte-swapped and MDX dumps unreadable; region from the header letters only | **FIXED (2026-12-22)** | `rom::normalize_dump`, `region.rs`; ADR 0020. |
 | F44 | Lines drawn after the 68000 ran them; H-blank, FIFO and beam position not tied to the line | **FIXED (2026-12-22)** | Drawn at the line start and corrected by later writes, real access slots. `vdp_timing.rs` + `verus/vdp_timing.rs`; ADR 0021. |
 | F45 | DMA rounded up to whole lines; fill and copy stop the 68000 | **FIXED (2026-12-22)** | Exact slot rates split per line, only a 68000 transfer stops the CPU. `vdp/dma.rs` + `verus/vdp_dma.rs`; ADR 0021. |
 | F46 | Sprite priority, shadow/highlight and operators decided against planes first | **FIXED (2026-12-22)** | Sprites resolved among themselves, brightness from tile priority bits. `vdp_layers.rs` + `verus/vdp_layers.rs`; ADR 0021. |

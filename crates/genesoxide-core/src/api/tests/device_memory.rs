@@ -154,10 +154,10 @@ fn header_less_sram_is_allocated_only_when_the_game_uses_it() {
     core.execute(Command::StepFrame);
     assert_eq!(core.sram(), [0u8; 0], "a game that never enables it");
 
-    // Enabling through 0xA130F1 maps a zeroed 32 KB buffer, as before.
+    // Mapping it through 0xA130F1 shows erased RAM but needs no buffer yet.
     core.write_byte_bus(0x00A1_30F1, 1);
-    assert_eq!(core.sram().len(), 0x8000);
-    assert_eq!(core.read_byte(0x20_0001), 0);
+    assert_eq!(core.sram(), [0u8; 0]);
+    assert_eq!(core.read_byte(0x20_0001), 0xFF);
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn header_less_sram_is_allocated_by_a_first_write() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(program_rom()));
     core.write_byte_bus(0x20_0010, 0x5A);
-    assert_eq!(core.sram().len(), 0x8000);
+    assert_eq!(core.sram().len(), 0x2000);
     assert_eq!(core.read_byte(0x20_0010), 0x5A);
     assert!(core.sram_worth_saving());
 }
@@ -175,8 +175,9 @@ fn loading_a_save_file_allocates_header_less_sram() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(program_rom()));
     core.load_sram(&[1, 2, 3]);
-    assert_eq!(core.sram().len(), 0x8000);
-    assert_eq!(&core.sram()[..4], &[1, 2, 3, 0]);
+    assert_eq!(core.sram(), [1, 2, 3]);
+    core.write_byte_bus(0x20_0010, 0x5A);
+    assert_eq!(&core.sram()[..4], &[1, 2, 3, 0xFF]);
     // An empty save file leaves a fresh cart unallocated.
     let mut fresh = GenesisCore::new();
     fresh.execute(Command::LoadRom(program_rom()));

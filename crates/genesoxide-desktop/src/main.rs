@@ -7,12 +7,18 @@
 //! genesoxide info sonic.bin
 //! ```
 //!
-//! Keys while running: arrows = D-pad, Z/X/C = A/B/C, A/S/D = X/Y/Z,
-//! Left Shift = Mode, Enter = Start, P = pause, F or `.` = step a frame while
-//! paused, `,` = step back, hold Backspace = rewind, F5 = save state to the
-//! current slot, F7 = load it, F6 = next slot (0-9), Escape = quit.
+//! Player 1 keys: arrows = D-pad, Z/X/C = A/B/C, A/S/D = X/Y/Z, Left Shift =
+//! Mode, Enter = Start. Player 2: I/J/K/L = D-pad, V/B/N = A/B/C, G/H/Y =
+//! X/Y/Z, T = Mode, U = Start. Gamepads play as player 1, 2, 3... in the order
+//! they are first used. `port1` / `port2` in the config plug in multitaps or
+//! the mouse.
+//!
+//! Other keys: P = pause, F or `.` = step a frame while paused, `,` = step
+//! back, hold Backspace = rewind, F5 = save state to the current slot, F7 =
+//! load it, F6 = next slot (0-9), Escape = quit.
 
 mod audio;
+mod input;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,15 +27,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use genesoxide_config::{GenesisConfig, RegionSetting};
+use genesoxide_core::rom::{decode_mdx, normalize_dump};
 use genesoxide_core::{Command, FRAME_HEIGHT, FRAME_WIDTH, GenesisCore, Region};
-use gilrs::{Button as PadButton, EventType, Gilrs};
+use gilrs::{EventType, Gilrs};
+use input::{GamepadSeats, MouseMotion, MouseSeat};
 use pixels::{Pixels, SurfaceTexture};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 #[derive(Parser)]
 #[command(name = "genesoxide", about = "Sega Genesis emulator")]
@@ -226,11 +234,21 @@ fn flush_eeprom(core: &GenesisCore, eep_path: &Path) {
     }
 }
 
+/// Reads a ROM file and undoes copier formats. Only the `.mdx` extension tells
+/// that format apart.
+fn read_rom(path: &Path) -> Result<Vec<u8>> {
+    let data = fs::read(path).with_context(|| format!("Failed to read ROM: {}", path.display()))?;
+    let is_mdx = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mdx"));
+    let data = if is_mdx { decode_mdx(&data) } else { data };
+    Ok(normalize_dump(data))
+}
+
 fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
     let config = GenesisConfig::load(config_path).unwrap_or_default();
     let rom_path = config.resolve_rom(rom_name);
-    let rom_data = fs::read(&rom_path)
-        .with_context(|| format!("Failed to read ROM: {}", rom_path.display()))?;
+    let rom_data = read_rom(&rom_path)?;
 
     let mut core = GenesisCore::new();
 
@@ -280,16 +298,7 @@ fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
         delta_spike_threshold: config.rewind.delta_spike_threshold,
     }));
 
-    // Select each port's pad type from config so the core decodes 6-button
-    // extras (X/Y/Z/Mode) only for ports configured for a 6-button pad.
-    core.execute(Command::SetPadType {
-        port: 0,
-        six_button: config.desktop.pad1_six_button,
-    });
-    core.execute(Command::SetPadType {
-        port: 1,
-        six_button: config.desktop.pad2_six_button,
-    });
+    let mouse = input::connect_devices(&mut core, &config.desktop);
 
     if let Some(header) = core.rom_header() {
         eprintln!("Loaded: {}", header.title_overseas);
@@ -339,6 +348,9 @@ fn cmd_run(rom_name: &str, scale: u32, config_path: &Path) -> Result<()> {
         state_slot: 0,
         frames_since_flush: 0,
         gilrs,
+        seats: GamepadSeats::default(),
+        mouse,
+        mouse_motion: MouseMotion::default(),
         last_dims: (FRAME_WIDTH as u32, FRAME_HEIGHT as u32),
     };
 
@@ -383,6 +395,12 @@ struct App {
     frames_since_flush: u32,
     /// Gamepad input context (`None` when unavailable).
     gilrs: Option<Gilrs>,
+    /// Which gamepad plays as which player.
+    seats: GamepadSeats,
+    /// Where the emulated mouse is plugged in, if it is.
+    mouse: Option<MouseSeat>,
+    /// Host mouse movement not yet reported.
+    mouse_motion: MouseMotion,
     /// Last framebuffer dimensions the Pixels buffer was sized to. Used to
     /// detect an H32<->H40 mode switch at a frame boundary and resize the
     /// Pixels texture buffer to match the core's native-width framebuffer.
@@ -394,30 +412,26 @@ impl App {
     fn state_path(&self) -> PathBuf {
         state_path_for(&self.rom_path, self.saves_dir.as_deref(), self.state_slot)
     }
-}
 
-/// Maps a gilrs gamepad button to a Genesis controller button.
-///
-/// Face buttons South/East/West/North and the two shoulders map to the six
-/// Genesis face buttons A/B/C/X/Y/Z; Start→Start, Select→Mode, and the D-pad to
-/// directions. Returns `None` for buttons with no Genesis equivalent.
-const fn pad_button_to_genesis(button: PadButton) -> Option<genesoxide_core::Button> {
-    use genesoxide_core::Button as G;
-    Some(match button {
-        PadButton::South => G::A,
-        PadButton::East => G::B,
-        PadButton::West => G::C,
-        PadButton::North => G::X,
-        PadButton::LeftTrigger | PadButton::LeftTrigger2 => G::Y,
-        PadButton::RightTrigger | PadButton::RightTrigger2 => G::Z,
-        PadButton::Start => G::Start,
-        PadButton::Select | PadButton::Mode => G::Mode,
-        PadButton::DPadUp => G::Up,
-        PadButton::DPadDown => G::Down,
-        PadButton::DPadLeft => G::Left,
-        PadButton::DPadRight => G::Right,
-        _ => return None,
-    })
+    /// Keeps the host cursor inside the window, hidden, while the game has the
+    /// mouse; lets go when the window loses focus.
+    fn capture_mouse(&self, capture: bool) {
+        let (Some(window), Some(_)) = (&self.window, self.mouse) else {
+            return;
+        };
+        if capture {
+            // Platforms support one mode or the other.
+            let grabbed = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = grabbed {
+                eprintln!("Warning: cannot capture the mouse: {e}");
+            }
+        } else if let Err(e) = window.set_cursor_grab(CursorGrabMode::None) {
+            eprintln!("Warning: cannot release the mouse: {e}");
+        }
+        window.set_cursor_visible(!capture);
+    }
 }
 
 impl ApplicationHandler for App {
@@ -469,32 +483,22 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let pressed = event.state.is_pressed();
-                    let button = match key {
-                        KeyCode::ArrowUp => Some(genesoxide_core::Button::Up),
-                        KeyCode::ArrowDown => Some(genesoxide_core::Button::Down),
-                        KeyCode::ArrowLeft => Some(genesoxide_core::Button::Left),
-                        KeyCode::ArrowRight => Some(genesoxide_core::Button::Right),
-                        KeyCode::KeyZ => Some(genesoxide_core::Button::A),
-                        KeyCode::KeyX => Some(genesoxide_core::Button::B),
-                        KeyCode::KeyC => Some(genesoxide_core::Button::C),
-                        // 6-button extras: A/S/D row above Z/X/C, Shift = Mode.
-                        KeyCode::KeyA => Some(genesoxide_core::Button::X),
-                        KeyCode::KeyS => Some(genesoxide_core::Button::Y),
-                        KeyCode::KeyD => Some(genesoxide_core::Button::Z),
-                        KeyCode::ShiftLeft => Some(genesoxide_core::Button::Mode),
-                        KeyCode::Enter => Some(genesoxide_core::Button::Start),
+                    if let Some((player, button)) = input::key_to_button(key) {
+                        self.core
+                            .execute(input::button_command(player, button, pressed));
+                        return;
+                    }
+                    match key {
                         KeyCode::Escape => {
                             flush_sram(&self.core, &self.srm_path);
                             self.core.clear_sram_dirty();
                             flush_eeprom(&self.core, &self.eep_path);
                             self.core.clear_eeprom_dirty();
                             event_loop.exit();
-                            None
                         }
                         // Backspace: hold-to-rewind.
                         KeyCode::Backspace => {
                             self.rewind_held = pressed;
-                            None
                         }
                         // P: toggle pause (only on key press).
                         KeyCode::KeyP => {
@@ -506,7 +510,6 @@ impl ApplicationHandler for App {
                                     Command::Resume
                                 });
                             }
-                            None
                         }
                         // '.' or F: single-frame step forward while paused.
                         KeyCode::Period | KeyCode::KeyF => {
@@ -517,7 +520,6 @@ impl ApplicationHandler for App {
                                 self.core.execute(Command::StepFrame);
                                 self.core.execute(Command::Pause);
                             }
-                            None
                         }
                         // F5: save state to the current slot.
                         KeyCode::F5 => {
@@ -528,7 +530,6 @@ impl ApplicationHandler for App {
                                     Err(e) => eprintln!("Warning: {e:#}"),
                                 }
                             }
-                            None
                         }
                         // F7: load state from the current slot.
                         KeyCode::F7 => {
@@ -539,7 +540,6 @@ impl ApplicationHandler for App {
                                     Err(e) => eprintln!("Warning: {e:#}"),
                                 }
                             }
-                            None
                         }
                         // F6: select the next save-state slot.
                         KeyCode::F6 => {
@@ -547,32 +547,25 @@ impl ApplicationHandler for App {
                                 self.state_slot = next_state_slot(self.state_slot);
                                 eprintln!("Save-state slot {}", self.state_slot);
                             }
-                            None
                         }
                         // ',' : single-frame step backward.
-                        KeyCode::Comma => {
-                            if pressed {
-                                self.core.execute(Command::StepBack);
-                            }
-                            None
+                        KeyCode::Comma if pressed => {
+                            self.core.execute(Command::StepBack);
                         }
-                        _ => None,
-                    };
-
-                    if let Some(btn) = button {
-                        let cmd = if pressed {
-                            Command::PressButton {
-                                port: 0,
-                                button: btn,
-                            }
-                        } else {
-                            Command::ReleaseButton {
-                                port: 0,
-                                button: btn,
-                            }
-                        };
-                        self.core.execute(cmd);
+                        _ => {}
                     }
+                }
+            }
+            WindowEvent::Focused(focused) => self.capture_mouse(focused),
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(seat) = self.mouse
+                    && let Some(button) = input::mouse_button_to_genesis(button)
+                {
+                    self.core.execute(input::button_command(
+                        seat.player,
+                        button,
+                        state.is_pressed(),
+                    ));
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -651,28 +644,48 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        let (Some(seat), DeviceEvent::MouseMotion { delta }) = (self.mouse, event) else {
+            return;
+        };
+        let (dx, dy) = self.mouse_motion.add(delta.0, delta.1);
+        if (dx, dy) != (0, 0) {
+            self.core.execute(Command::MoveMouse {
+                port: seat.port,
+                dx,
+                dy,
+            });
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // Drain gamepad events and feed them to controller port 0.
+        // Drain gamepad events and feed them to the players holding the pads.
         if let Some(gilrs) = &mut self.gilrs {
             while let Some(event) = gilrs.next_event() {
+                let id = usize::from(event.id);
                 let (button, pressed) = match event.event {
                     EventType::ButtonPressed(b, _) => (b, true),
                     EventType::ButtonReleased(b, _) => (b, false),
+                    EventType::Disconnected => {
+                        if let Some(player) = self.seats.unseat(id) {
+                            self.core.execute(Command::SetControllerState {
+                                port: player,
+                                buttons: 0,
+                            });
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
-                if let Some(btn) = pad_button_to_genesis(button) {
-                    let cmd = if pressed {
-                        Command::PressButton {
-                            port: 0,
-                            button: btn,
-                        }
-                    } else {
-                        Command::ReleaseButton {
-                            port: 0,
-                            button: btn,
-                        }
-                    };
-                    self.core.execute(cmd);
+                if let Some(button) = input::pad_button_to_genesis(button) {
+                    let player = self.seats.player(id);
+                    self.core
+                        .execute(input::button_command(player, button, pressed));
                 }
             }
         }
@@ -690,9 +703,8 @@ impl ApplicationHandler for App {
     }
 }
 
-fn cmd_info(rom_path: &PathBuf) -> Result<()> {
-    let data =
-        fs::read(rom_path).with_context(|| format!("Failed to read: {}", rom_path.display()))?;
+fn cmd_info(rom_path: &Path) -> Result<()> {
+    let data = read_rom(rom_path)?;
     let header = genesoxide_core::rom::parse_header(&data).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     println!("System:    {}", header.system_type);
@@ -701,6 +713,7 @@ fn cmd_info(rom_path: &PathBuf) -> Result<()> {
     println!("Serial:    {}", header.serial);
     println!("Copyright: {}", header.copyright);
     println!("Region:    {}", header.region);
+    println!("Devices:   {}", header.devices.trim());
     println!(
         "ROM:       0x{:06X}-0x{:06X} ({:.1} KB)",
         header.rom_start,
@@ -720,9 +733,8 @@ fn cmd_info(rom_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_verify(rom_path: &PathBuf) -> Result<()> {
-    let data =
-        fs::read(rom_path).with_context(|| format!("Failed to read: {}", rom_path.display()))?;
+fn cmd_verify(rom_path: &Path) -> Result<()> {
+    let data = read_rom(rom_path)?;
 
     if genesoxide_core::rom::verify_checksum(&data) {
         println!("OK: checksum valid");
@@ -739,8 +751,7 @@ fn cmd_dump_audio(
     sample_rate: u32,
     skip: u32,
 ) -> Result<()> {
-    let rom_data = fs::read(rom_path)
-        .with_context(|| format!("Failed to read ROM: {}", rom_path.display()))?;
+    let rom_data = read_rom(rom_path)?;
 
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom_data));
@@ -823,6 +834,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("genesoxide-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn mdx_and_byte_swapped_files_read_as_the_plain_rom() {
+        let mut plain = rom(0x11);
+        plain[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        let dir = scratch_dir("formats");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut mdx = vec![0; 4];
+        mdx.extend(plain.iter().map(|b| b ^ 0x40));
+        mdx.push(0);
+        fs::write(dir.join("game.MDX"), mdx).unwrap();
+        assert_eq!(read_rom(&dir.join("game.MDX")).unwrap(), plain);
+
+        let mut swapped = plain.clone();
+        for word in swapped.as_chunks_mut::<2>().0 {
+            word.swap(0, 1);
+        }
+        fs::write(dir.join("game.v64"), swapped).unwrap();
+        assert_eq!(read_rom(&dir.join("game.v64")).unwrap(), plain);
+
+        assert!(read_rom(&dir.join("missing.bin")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

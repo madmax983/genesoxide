@@ -23,6 +23,22 @@ pub enum SramLayout {
     OddOnly,
 }
 
+impl SramLayout {
+    /// Decodes the flags byte of the header's `RA` descriptor (`%1x1yz000`):
+    /// `yz` = `11` means odd addresses only, `10` even only, anything else both.
+    /// An odd `start` always means the odd lane, whatever the flags say.
+    #[must_use]
+    pub const fn from_header(flags: u8, start: u32) -> Self {
+        if start & 1 == 1 || flags & 0x18 == 0x18 {
+            Self::OddOnly
+        } else if flags & 0x18 == 0x10 {
+            Self::EvenOnly
+        } else {
+            Self::Both
+        }
+    }
+}
+
 /// Parsed Genesis ROM header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RomHeader {
@@ -48,6 +64,11 @@ pub struct RomHeader {
     pub checksum: u16,
     /// Region codes string (e.g., "JUE").
     pub region: String,
+    /// Raw region field (`0x1F0`), as [`crate::region`] reads it.
+    pub country: [u8; 16],
+    /// Device codes the game supports (`0x190`): `J` 3-button pad, `6`
+    /// 6-button pad, `M` mouse, `4` Team Player, ...
+    pub devices: String,
     /// True if the header declares battery-backed cartridge SRAM
     /// (the 'RA' marker at 0x1B0 with the backup-RAM type pattern at 0x1B2).
     pub has_sram: bool,
@@ -138,26 +159,23 @@ pub fn parse_header(data: &[u8]) -> Result<RomHeader, RomError> {
     // Cartridge backup-RAM (SRAM) descriptor at 0x1B0-0x1BB.
     //   0x1B0: 'RA' marker (0x5241 big-endian) when external RAM is present.
     //   0x1B2: type/flags byte. Bits 6-5 == 0b10 (the 0xA0 nibble pattern)
-    //          indicates backup RAM is present. Bit 3 = even-byte-only,
-    //          bit 4 = odd-byte-only; neither set => word/both.
+    //          indicates backup RAM is present. The lane bits are decoded by
+    //          `SramLayout::from_header`.
     //   0x1B3: reserved flags byte (parsed but unused here).
     //   0x1B4: SRAM start address (u32 big-endian).
     //   0x1B8: SRAM end address (u32 big-endian).
     let sram_marker = read_u16_be(data, 0x1B0);
     let sram_type = data[0x1B2];
     // The canonical "backup RAM present" type value is 0xA0 (bits 7 and 5 set,
-    // the "0xA0 nibble pattern"); odd/even layout bits live in bits 3/4.
+    // the "0xA0 nibble pattern").
     let backup_present = (sram_type & 0xA0) == 0xA0;
     let has_sram = sram_marker == 0x5241 && backup_present;
-    let sram_layout = if sram_type & 0x08 != 0 {
-        SramLayout::EvenOnly
-    } else if sram_type & 0x10 != 0 {
-        SramLayout::OddOnly
-    } else {
-        SramLayout::Both
-    };
     let sram_start = read_u32_be(data, 0x1B4);
+    let sram_layout = SramLayout::from_header(sram_type, sram_start);
     let sram_end = read_u32_be(data, 0x1B8);
+
+    let mut country = [0; 16];
+    country.copy_from_slice(&data[0x1F0..0x200]);
 
     Ok(RomHeader {
         system_type,
@@ -171,12 +189,85 @@ pub fn parse_header(data: &[u8]) -> Result<RomHeader, RomError> {
         ram_start: read_u32_be(data, 0x1A8),
         ram_end: read_u32_be(data, 0x1AC),
         region: read_ascii(data, 0x1F0, 3),
+        country,
+        devices: read_ascii(data, 0x190, 14),
         has_sram,
         sram_start,
         sram_end,
         sram_type,
         sram_layout,
     })
+}
+
+/// Bytes in an SMD block: 8 KB of odd bytes, then 8 KB of even ones.
+const SMD_BLOCK: usize = 0x4000;
+/// Header a Super Magic Drive puts before the ROM.
+const SMD_HEADER: usize = 512;
+
+/// Turns a ROM file into the image the cartridge holds.
+///
+/// Recognises byte-swapped dumps by their header and Super Magic Drive files
+/// (`.smd`: a 512-byte header, then interleaved 16 KB blocks) by their size. A
+/// plain dump is returned as it is.
+///
+/// # Examples
+///
+/// ```
+/// use genesoxide_core::rom::normalize_dump;
+///
+/// let mut rom = vec![0u8; 1024];
+/// rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+/// let mut swapped = rom.clone();
+/// swapped.chunks_exact_mut(2).for_each(|w| w.swap(0, 1));
+/// assert_eq!(normalize_dump(swapped), rom);
+/// ```
+#[must_use]
+pub fn normalize_dump(mut data: Vec<u8>) -> Vec<u8> {
+    let has_at =
+        |offset: usize, marker: &[u8]| data.get(offset..).is_some_and(|d| d.starts_with(marker));
+    // Some multi-game dumps carry a header only in their second half megabyte.
+    let swapped = [0x100, 0x8_0100]
+        .iter()
+        .any(|&o| has_at(o, b"ESAGM GE ARDVI E") || has_at(o, b"ESAGG NESESI"));
+    if swapped {
+        for word in data.as_chunks_mut::<2>().0 {
+            word.swap(0, 1);
+        }
+        return data;
+    }
+    let has_smd_header = data.len() >= SMD_HEADER + SMD_BLOCK
+        && data.len() % 1024 == SMD_HEADER
+        && !has_at(0x100, b"SEGA");
+    if has_smd_header {
+        data.drain(..SMD_HEADER);
+        let mut block = vec![0; SMD_BLOCK];
+        for chunk in data.as_chunks_mut::<SMD_BLOCK>().0 {
+            block.copy_from_slice(chunk);
+            let (odd, even) = block.split_at(SMD_BLOCK / 2);
+            for (word, (&hi, &lo)) in chunk
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(even.iter().zip(odd))
+            {
+                word[0] = hi;
+                word[1] = lo;
+            }
+        }
+    }
+    data
+}
+
+/// Decodes an MDX file: four bytes, the ROM with bit 6 of every byte flipped,
+/// and a final byte. The format has no marker, so only its file extension
+/// tells it apart.
+#[must_use]
+pub fn decode_mdx(data: &[u8]) -> Vec<u8> {
+    data.get(4..data.len().saturating_sub(1))
+        .unwrap_or_default()
+        .iter()
+        .map(|b| b ^ 0x40)
+        .collect()
 }
 
 /// Computes the ROM checksum (sum of all u16 words from 0x200 onward).
@@ -261,6 +352,31 @@ mod tests {
     }
 
     #[test]
+    fn smd_dump_is_deinterleaved() {
+        let mut rom: Vec<u8> = (0..0x8000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        let mut smd = vec![0u8; 512];
+        for block in rom.chunks(0x4000) {
+            smd.extend(block.iter().skip(1).step_by(2));
+            smd.extend(block.iter().step_by(2));
+        }
+        assert_eq!(normalize_dump(smd), rom);
+        assert_eq!(normalize_dump(rom.clone()), rom, "plain dump is untouched");
+    }
+
+    #[test]
+    fn small_header_less_rom_is_not_mistaken_for_smd() {
+        let rom = vec![0x4E; 512];
+        assert_eq!(normalize_dump(rom.clone()), rom);
+    }
+
+    #[test]
+    fn mdx_dump_is_decoded() {
+        assert_eq!(decode_mdx(&[1, 2, 3, 4, 0x40, 0x0F, 9]), [0x00, 0x4F]);
+        assert_eq!(decode_mdx(&[1, 2]), [0u8; 0]);
+    }
+
+    #[test]
     fn no_sram_marker_means_no_sram() {
         let rom = make_minimal_rom();
         let header = parse_header(&rom).unwrap();
@@ -282,8 +398,8 @@ mod tests {
     #[test]
     fn sram_layout_even_only() {
         let mut rom = make_minimal_rom();
-        // 0xA8 = 0xA0 | bit3 (even-only).
-        write_sram_descriptor(&mut rom, 0xA8, 0x200000, 0x20FFFF);
+        // 0xF0: lane bits 10.
+        write_sram_descriptor(&mut rom, 0xF0, 0x200000, 0x20FFFF);
         let header = parse_header(&rom).unwrap();
         assert!(header.has_sram);
         assert_eq!(header.sram_layout, SramLayout::EvenOnly);
@@ -292,8 +408,8 @@ mod tests {
     #[test]
     fn sram_layout_odd_only() {
         let mut rom = make_minimal_rom();
-        // 0xB0 = 0xA0 | bit4 (odd-only).
-        write_sram_descriptor(&mut rom, 0xB0, 0x200001, 0x20FFFF);
+        // 0xF8: lane bits 11, as in nearly every retail header.
+        write_sram_descriptor(&mut rom, 0xF8, 0x200001, 0x20FFFF);
         let header = parse_header(&rom).unwrap();
         assert!(header.has_sram);
         assert_eq!(header.sram_layout, SramLayout::OddOnly);
