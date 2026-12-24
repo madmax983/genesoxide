@@ -14,7 +14,10 @@
 //!   is exactly the word address the hardware leaves in registers 0x15/0x16,
 //!   the start plus the length register value modulo 0x10000;
 //! * fill/copy byte addressing: `addr ^ 1` is in VRAM, in the same word as
-//!   `addr`, and undoes itself.
+//!   `addr`, and undoes itself;
+//! * splitting a transfer over lines: a part never moves more than is left or
+//!   than the access slots in its time allow, ends within the line, and a
+//!   whole line always moves at least 8 units, so every transfer ends.
 //!
 //! The runtime module's unit and property tests check the same properties
 //! against the production code. Keep the two in step: change these specs
@@ -377,6 +380,115 @@ pub fn check_dma_end(reg13: u8, reg14: u8, reg15: u8, reg16: u8, reg17: u8)
         theorem_end_registers_match_transfer(reg13, reg14, reg15, reg16, reg17, start, len);
         assert(word_of(steps(start, reg17, len as nat)) == word16(e15, e16));
     }
+}
+
+// ── Access slots and line parts ──────────────────────────────────────────────
+pub const LINE_TICKS: i32 = 3420;
+
+pub enum SlotUse {
+    MemoryToVram,
+    MemoryToColorOrScroll,
+    Fill,
+    Copy,
+}
+
+pub fn slots_per_line(h40: bool, blank: bool, access: SlotUse) -> (r: i32)
+    ensures
+        8 <= r <= 204,
+        // A line without a picture always moves more.
+        blank <==> r > 18,
+{
+    let slots = match (h40, blank) {
+        (false, false) => 16,
+        (true, false) => 18,
+        (false, true) => 166,
+        (true, true) => 204,
+    };
+    match access {
+        SlotUse::MemoryToVram | SlotUse::Copy => slots / 2,
+        // One more slot is lost next to each refresh slot.
+        SlotUse::MemoryToColorOrScroll if blank => {
+            if h40 {
+                198
+            } else {
+                161
+            }
+        },
+        SlotUse::MemoryToColorOrScroll | SlotUse::Fill => slots,
+    }
+}
+
+pub fn line_part(remaining: u32, ticks: i32, slots: i32) -> (r: (u32, i32))
+    requires
+        ticks <= LINE_TICKS,
+        8 <= slots <= 204,
+    ensures
+        r.0 <= remaining,
+        0 <= r.1,
+        r.1 <= if ticks > 0 {
+            ticks as int
+        } else {
+            0
+        },
+        // No faster than the slots.
+        ticks > 0 ==> r.0 * LINE_TICKS <= ticks * slots,
+        // A part that leaves something for the next line used all its time.
+        ticks > 0 && r.0 < remaining ==> r.1 == ticks,
+        // A whole line always makes progress.
+        ticks == LINE_TICKS ==> r.0 == remaining || r.0 == slots,
+{
+    if ticks <= 0 {
+        return (0, 0);
+    }
+    assert(0 < ticks * slots <= 3420 * 204) by (nonlinear_arith)
+        requires
+            0 < ticks <= 3420,
+            8 <= slots <= 204,
+    ;
+    assert(ticks == 3420 ==> ticks * slots / 3420 == slots) by (nonlinear_arith);
+    let fits = (ticks * slots / LINE_TICKS) as u32;
+    assert(fits * 3420 <= ticks * slots);
+    if remaining < fits {
+        assert(remaining * 3420 / slots as int <= ticks) by (nonlinear_arith)
+            requires
+                0 <= remaining,
+                remaining * 3420 <= ticks * slots,
+                slots >= 8,
+        ;
+        assert(0 <= remaining * 3420 / slots as int) by (nonlinear_arith)
+            requires
+                0 <= remaining,
+                slots >= 8,
+        ;
+        (remaining, remaining as i32 * LINE_TICKS / slots)
+    } else {
+        (fits, ticks)
+    }
+}
+
+/// Lines a transfer still needs when it gets whole lines from now on: the
+/// loop the core runs, one part per line, ends.
+pub fn check_transfer_ends(length: u32, slots: i32) -> (lines: u32)
+    requires
+        length <= 0x1_0000,
+        8 <= slots <= 204,
+    ensures
+        lines <= length,
+{
+    let mut remaining = length;
+    let mut lines: u32 = 0;
+    while remaining > 0
+        invariant
+            8 <= slots <= 204,
+            lines + remaining <= length,
+            length <= 0x1_0000,
+        decreases remaining,
+    {
+        let (units, _) = line_part(remaining, LINE_TICKS, slots);
+        remaining -= units;
+        lines += 1;
+    }
+    lines
 }
 
 fn main() {

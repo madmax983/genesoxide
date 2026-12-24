@@ -231,6 +231,12 @@ Statuses mirror the STATUS tag now on each finding header above. Evidence column
 | F35 | VDP and Z80 control mirrors, VDP byte access, undriven status bits | **FIXED (2026-12-22)** | Decode proved in `verus/bus.rs`; ADR 0019. |
 | F36 | Z80 banked window reads work RAM and cannot reach the VDP | **FIXED (2026-12-22)** | Work RAM and the control area read 0xFF, the VDP ports answer, and accesses wait for a 68000-stalling DMA; ADR 0019. |
 | F37 | No 68000 RAM-refresh delay | **FIXED (2026-12-22)** | 2 cycles every 126, as in GPGX; ADR 0019. |
+| F44 | Lines drawn after the 68000 ran them; H-blank, FIFO and beam position not tied to the line | **FIXED (2026-12-22)** | Drawn at the line start and corrected by later writes, real access slots. `vdp_timing.rs` + `verus/vdp_timing.rs`; ADR 0021. |
+| F45 | DMA rounded up to whole lines; fill and copy stop the 68000 | **FIXED (2026-12-22)** | Exact slot rates split per line, only a 68000 transfer stops the CPU. `vdp/dma.rs` + `verus/vdp_dma.rs`; ADR 0021. |
+| F46 | Sprite priority, shadow/highlight and operators decided against planes first | **FIXED (2026-12-22)** | Sprites resolved among themselves, brightness from tile priority bits. `vdp_layers.rs` + `verus/vdp_layers.rs`; ADR 0021. |
+| F47 | Sprite pixel limit, X = 0 masking, overflow flag, table cache | **FIXED (2026-12-22)** | `vdp_sprite.rs` + `verus/vdp_sprite.rs`; ADR 0021. |
+| F48 | Window split combined with AND; nametable wrap, prohibited sizes, 2-cell V-scroll columns | **FIXED (2026-12-22)** | `vdp_plane.rs` + `verus/vdp_plane.rs`; ADR 0021. |
+| F49 | V-blank bit with the display off, HV latch, FIFO bits in CRAM/VSRAM reads, Mode 5 register lock, colour level bit | **FIXED (2026-12-22)** | `vdp.rs`, `vdp/line_tests.rs`; ADR 0021. |
 | F50 | YM2612 status always reads 0: no timer flags, no busy flag | **FIXED (2026-12-22)** | Bus-side timers in closed form, proved in `verus/ym2612_timer.rs`; `api/tests/sound_chips.rs`; ADR 0022. |
 | F51 | Z80 /RESET and console reset do not reset the YM2612 | **FIXED (2026-12-22)** | Reset on both edges, through the timed trace; ADR 0022. |
 | F52 | YM2612 word writes, mirrors and address latch | **FIXED (2026-12-22)** | High byte only, 0x4000-0x5FFF, one latch; `verus/bus.rs`; ADR 0022. |
@@ -262,7 +268,7 @@ Coverage that DID run: core 306 (307 after the REG-1 rewind test), config 8, `vi
 
 1. **Restore audit confidence / make F1 testable** — vendor headless probe ROMs into the repo (an SGDK/gentest black-screen probe + a headless Sonic boot ROM) and fetch the m68k + z80 SingleStepTests corpora in CI, so the green suite stops being partly hollow and F1 becomes verifiable.
 2. ~~**F27 quick-win** — route PSG (0x7F11) and Z80 bank (0x6000) writes through the 68000→Z80 window.~~ Done (bytes PR #19, words 2026-12-08).
-3. **True mid-line / sub-instruction raster splits** — HINT beam-crossing delivery (completes F13).
+3. ~~**True mid-line / sub-instruction raster splits** — HINT beam-crossing delivery (completes F13).~~ Done 2026-12-22 (F44, ADR 0021).
 4. ~~**Z80/68000 bus arbitration** — sub-scanline BUSREQ/BUSACK granularity + acquisition latency (F18/F29).~~ Done 2026-12-07.
 5. **Sprite overflow (0x20) + collision (0x40) status bits** and a per-line pixel-dot budget (completes F4/F9).
 6. **X=0 sprite masking** (F5).

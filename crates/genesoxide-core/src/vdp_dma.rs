@@ -21,10 +21,16 @@
 //!   which is index `addr ^ 1` of this emulator's big-endian VRAM. A copy also
 //!   reads its source at `source ^ 1` (`vdp_dma_fill`, `vdp_dma_copy`).
 //!
+//! * Transfers run at the rate of the external access slots
+//!   ([`slots_per_line`]) and are split at the end of each line
+//!   ([`line_part`], `vdp_dma_update`).
+//!
 //! The Verus proof of these functions is `verus/vdp_dma.rs`. It shows, among
 //! other things, that the source registers written at the end are exactly
 //! where the stepped source stopped. Keep the two in step: change the specs
 //! there first, then this code.
+
+use crate::vdp_timing::LINE_TICKS;
 
 /// Units a DMA moves for length registers 0x13 (low) and 0x14 (high).
 ///
@@ -65,6 +71,62 @@ pub const fn vram_byte(addr: u16) -> usize {
     (addr ^ 1) as usize
 }
 
+/// What a transfer uses its external access slots for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotUse {
+    /// 68000 bus to VRAM: two slots per word (VRAM is a byte wide).
+    MemoryToVram,
+    /// 68000 bus to CRAM or VSRAM: one slot per word.
+    MemoryToColorOrScroll,
+    /// VRAM fill: one slot per byte.
+    Fill,
+    /// VRAM copy: a read and a write slot per byte.
+    Copy,
+}
+
+/// Units a transfer moves per scanline: words from the 68000 bus, bytes for a
+/// fill or copy. `blank` is vertical blanking or a disabled display.
+#[must_use]
+pub const fn slots_per_line(h40: bool, blank: bool, access: SlotUse) -> i32 {
+    let slots = match (h40, blank) {
+        (false, false) => 16,
+        (true, false) => 18,
+        (false, true) => 166,
+        (true, true) => 204,
+    };
+    match access {
+        SlotUse::MemoryToVram | SlotUse::Copy => slots / 2,
+        // One more slot is lost next to each refresh slot.
+        SlotUse::MemoryToColorOrScroll if blank => {
+            if h40 {
+                198
+            } else {
+                161
+            }
+        }
+        SlotUse::MemoryToColorOrScroll | SlotUse::Fill => slots,
+    }
+}
+
+/// The part of a transfer that fits in the rest of a line: its units, and the
+/// master ticks it takes.
+///
+/// `remaining` units are left, `ticks` is the rest of the line, and `slots` the
+/// units per whole line. A transfer that does not end in this line takes all
+/// of `ticks`.
+#[must_use]
+pub const fn line_part(remaining: u32, ticks: i32, slots: i32) -> (u32, i32) {
+    if ticks <= 0 {
+        return (0, 0);
+    }
+    let fits = (ticks * slots / LINE_TICKS) as u32;
+    if remaining < fits {
+        (remaining, remaining as i32 * LINE_TICKS / slots)
+    } else {
+        (fits, ticks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +148,16 @@ mod tests {
         assert_eq!(next_source_68k(last, 0x01), 0x02_0000);
         // Bit 7 of register 0x17 is the DMA mode, not an address bit.
         assert_eq!(source_68k(0, 0, 0xFF), 0x7F << 17);
+    }
+
+    #[test]
+    fn slot_rates() {
+        use SlotUse::{Copy, Fill, MemoryToColorOrScroll as Color, MemoryToVram as Vram};
+        let rates = |h40, blank| [Vram, Color, Fill, Copy].map(|a| slots_per_line(h40, blank, a));
+        assert_eq!(rates(false, false), [8, 16, 16, 8]);
+        assert_eq!(rates(true, false), [9, 18, 18, 9]);
+        assert_eq!(rates(false, true), [83, 161, 166, 83]);
+        assert_eq!(rates(true, true), [102, 198, 204, 102]);
     }
 
     #[test]
@@ -118,6 +190,35 @@ mod tests {
             }
             let (e15, e16) = source_regs_after(r15, r16, r13, r14);
             prop_assert_eq!(source, source_68k(e15, e16, r17));
+        }
+
+        /// A transfer run line by line moves every unit, a full line at a time
+        /// after the first part, and only its last part ends early.
+        #[test]
+        fn parts_add_up_to_the_transfer(
+            total in 1u32..=0x1_0000,
+            start in 0..LINE_TICKS,
+            h40: bool,
+            blank: bool,
+            access in prop_oneof![
+                Just(SlotUse::MemoryToVram), Just(SlotUse::MemoryToColorOrScroll),
+                Just(SlotUse::Fill), Just(SlotUse::Copy),
+            ],
+        ) {
+            let slots = slots_per_line(h40, blank, access);
+            let mut remaining = total;
+            let mut at = start;
+            while remaining > 0 {
+                let (units, ticks) = line_part(remaining, LINE_TICKS - at, slots);
+                prop_assert!(units <= remaining);
+                prop_assert!(ticks <= LINE_TICKS - at);
+                remaining -= units;
+                if remaining > 0 {
+                    prop_assert_eq!(ticks, LINE_TICKS - at);
+                    prop_assert!(at > 0 || units == slots as u32);
+                }
+                at = 0;
+            }
         }
 
         #[test]

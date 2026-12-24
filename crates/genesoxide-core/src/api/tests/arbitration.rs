@@ -227,7 +227,7 @@ fn m68k_z80_area_access_costs_a_wait_state() {
         core.execute(Command::LoadRom(rom_with_program(prog)));
         core.z80_arbiter = Z80Arbiter::from_parts(true, false, 0, false);
         let before = core.cpu.cycles;
-        core.step_cpu_at(0, 0);
+        core.step_cpu_at(0, 0, 0);
         core.cpu.cycles - before
     }
     // MOVE.B ($A00000).L,D0 vs MOVE.B ($FF0000).L,D0

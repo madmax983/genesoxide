@@ -80,6 +80,7 @@ fn build_f1_boot_rom() -> Vec<u8> {
 
     // (4) VDP register setup.
     b.set_register(0x00, 0x04); // Mode 1: no H-int
+    b.set_register(0x01, 0x04); // Mode 2: mode 5, which registers past 10 need
     b.set_register(0x02, 0x30); // Plane A nametable = 0xC000
     b.set_register(0x03, 0x28); // Window nametable   = 0xA000
     b.set_register(0x04, 0x07); // Plane B nametable   = 0xE000
