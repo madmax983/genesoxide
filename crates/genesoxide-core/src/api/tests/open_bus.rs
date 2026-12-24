@@ -17,7 +17,7 @@ fn d0_after_first_instruction(prog: &[u8]) -> u32 {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom_with_program(prog)));
     core.cpu.d[0] = 0xDEAD_BEEF;
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     core.cpu.d[0]
 }
 
@@ -87,7 +87,7 @@ fn busack_granted_clears_only_the_status_bit() {
     ))));
     // Bus requested and granted.
     core.z80_arbiter = Z80Arbiter::from_parts(true, false, 0, false);
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0] & 0xFFFF, 0xFEFF);
 }
 
@@ -99,7 +99,7 @@ fn open_bus_follows_code_running_from_work_ram() {
     let prog = load_abs_then(MOVE_W_ABS_D0, 0x80_0000, NEXT);
     core.work_ram[0x100..0x100 + prog.len()].copy_from_slice(&prog);
     core.cpu.pc = 0x00FF_0100;
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0] & 0xFFFF, u32::from(NEXT));
 }
 
@@ -118,7 +118,7 @@ fn mapped_reads_are_unchanged() {
     ))));
     core.work_ram[0x10] = 0x12;
     core.work_ram[0x11] = 0x34;
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0] & 0xFFFF, 0x1234);
 }
 
@@ -143,6 +143,6 @@ fn work_ram_mirror_is_driven_not_open_bus() {
     ))));
     core.work_ram[0x10] = 0xAB;
     core.work_ram[0x11] = 0xCD;
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0] & 0xFFFF, 0xABCD);
 }

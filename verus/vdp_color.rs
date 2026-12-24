@@ -14,9 +14,7 @@
 //!   strictly brighter; shadow is the dark half (below 128), highlight the
 //!   bright half (128 and up), and shadow <= normal <= highlight per level;
 //! * RGB565 (the spine for the scanline output): the three fields are exactly
-//!   the top 5, 6 and 5 bits of the 8-bit channels the RGBA output uses;
-//! * the shadow/highlight operator rule: a highlight operator is one
-//!   saturating step brighter, a shadow operator one step darker.
+//!   the top 5, 6 and 5 bits of the 8-bit channels the RGBA output uses.
 //!
 //! The runtime module's unit and property tests check the same properties
 //! against the production code, and exhaustively check the compile-time
@@ -34,9 +32,6 @@ pub const PIXEL_MAX: u16 = 0x05FF;
 pub const NORMAL: u8 = 0;
 pub const SHADOW: u8 = 1;
 pub const HIGHLIGHT: u8 = 2;
-pub const OP_NONE: u8 = 0;
-pub const OP_SHADOW: u8 = 1;
-pub const OP_HIGHLIGHT: u8 = 2;
 pub const TABLE_LEN: usize = 2048;
 
 // ── Specs, in the hardware's own terms ───────────────────────────────────────
@@ -58,38 +53,6 @@ pub open spec fn pixel_spec(c: u16, i: u16) -> u16 {
 /// The CRAM colour of pixel word `p`.
 pub open spec fn color_spec(p: u16) -> u16 {
     ((p & 0x007u16) << 1u16) | ((p & 0x038u16) << 2u16) | ((p & 0x1C0u16) << 3u16)
-}
-
-/// Brightness rank of an intensity: shadow 0, normal 1, highlight 2.
-pub open spec fn rank(i: u8) -> int {
-    if i == SHADOW {
-        0
-    } else if i == NORMAL {
-        1
-    } else {
-        2
-    }
-}
-
-/// The step an operator applies to the rank.
-pub open spec fn delta(op: u8) -> int {
-    if op == OP_HIGHLIGHT {
-        1
-    } else if op == OP_SHADOW {
-        -1
-    } else {
-        0
-    }
-}
-
-pub open spec fn clamp(x: int) -> int {
-    if x < 0 {
-        0
-    } else if x > 2 {
-        2
-    } else {
-        x
-    }
 }
 
 /// Normal-intensity 8-bit value of 3-bit level `l`.
@@ -171,45 +134,6 @@ pub fn with_intensity(p: u16, intensity: u8) -> (r: u16)
     }
     assert(color_spec(p) & 0x0EEEu16 == color_spec(p)) by (bit_vector);
     r
-}
-
-pub fn base_intensity(high_priority: bool) -> (i: u8)
-    ensures
-        rank(i) == if high_priority { 1int } else { 0int },
-{
-    if high_priority {
-        NORMAL
-    } else {
-        SHADOW
-    }
-}
-
-pub fn apply_operator(base: u8, op: u8) -> (r: u8)
-    requires
-        base <= 2,
-    ensures
-        r <= 2,
-        rank(r) == clamp(rank(base) + delta(op)),
-{
-    if op == OP_HIGHLIGHT {
-        if base == SHADOW {
-            NORMAL
-        } else if base == NORMAL || base == HIGHLIGHT {
-            HIGHLIGHT
-        } else {
-            base
-        }
-    } else if op == OP_SHADOW {
-        if base == HIGHLIGHT {
-            NORMAL
-        } else if base == NORMAL || base == SHADOW {
-            SHADOW
-        } else {
-            base
-        }
-    } else {
-        base
-    }
 }
 
 pub fn level8(level: u8, intensity: u8) -> (v: u8)

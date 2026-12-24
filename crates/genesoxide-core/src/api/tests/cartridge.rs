@@ -78,7 +78,7 @@ fn z80_window_and_dma_read_the_selected_bank() {
     }
     bus.write_word(0xC0_0004, 0x4000);
     bus.write_word(0xC0_0004, 0x0080);
-    core.execute_vdp_dma();
+    core.execute_vdp_dma(0);
     assert_eq!(&core.vdp.snapshot().vram[..2], &[8, 8]);
 }
 

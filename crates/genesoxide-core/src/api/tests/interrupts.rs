@@ -33,7 +33,7 @@ fn count(core: &GenesisCore, at: usize) -> u16 {
 }
 
 fn set_reg(core: &mut GenesisCore, reg: u16, value: u16) {
-    core.vdp.write_control(0x8000 | (reg << 8) | value, None);
+    core.vdp.write_control(0x8000 | (reg << 8) | value, 0);
 }
 
 /// `BRA.S *`.
@@ -46,7 +46,7 @@ fn vint_missed_while_disabled_is_taken_when_enabled() {
     set_reg(&mut core, 0x0A, 0xFF);
     core.execute(Command::StepFrame);
     assert_eq!(count(&core, VINT_COUNT), 0);
-    assert_ne!(core.vdp.status_bits() & 0x80, 0);
+    assert_ne!(core.vdp.status_bits(0) & 0x80, 0);
 
     // Enabled at the start of a frame: the old event is taken at once, and the
     // frame's own V-int later.
@@ -82,18 +82,18 @@ fn enabling_write_lets_one_more_instruction_run() {
     let mut core = load(&prog);
     core.cpu.sr = crate::cpu::StatusRegister::new(0x2000);
     core.vdp.set_vint_pending();
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert!(core.irq_delay);
     assert_eq!(core.vdp.interrupt_level(), 6);
     let snap = core.snapshot();
     assert!(snap.irq_delay, "a save state keeps the delay");
 
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert!(!core.irq_delay);
-    assert!(core.take_interrupt(0, 0));
+    assert!(core.take_interrupt(0, 0, 0));
     assert_eq!((core.cpu.d[0], core.cpu.d[1]), (1, 0));
     assert_eq!(core.cpu.pc, 0x300);
-    assert!(!core.take_interrupt(0, 0), "acknowledged");
+    assert!(!core.take_interrupt(0, 0, 0), "acknowledged");
 }
 
 #[test]
@@ -105,9 +105,12 @@ fn vint_comes_first_and_the_hint_follows() {
     core.vdp.begin_scanline(0);
     core.vdp.clock_h_interrupt(0);
     core.vdp.set_vint_pending();
-    assert!(core.take_interrupt(0, 0));
+    assert!(core.take_interrupt(0, 0, 0));
     assert_eq!(core.cpu.pc, 0x300);
-    assert!(!core.take_interrupt(0, 0), "level 4 is masked by the V-int");
+    assert!(
+        !core.take_interrupt(0, 0, 0),
+        "level 4 is masked by the V-int"
+    );
     assert_eq!(core.vdp.interrupt_level(), 4);
 }
 
@@ -135,7 +138,10 @@ fn vblank_flag_is_visible_before_the_vint() {
 }
 
 #[test]
-fn hint_handler_changes_the_line_after_the_programmed_one() {
+fn hint_handler_changes_the_programmed_line_from_its_h_blank() {
+    // The interrupt comes as the line's H-blank starts, before the beam draws
+    // it, so a short handler still changes all of the programmed line.
+    //
     // The handler turns the backdrop from colour 0 to colour 1:
     // MOVE.W #$8701,($C00004).L ; RTE
     let mut rom = counting_rom(&SPIN);
@@ -146,9 +152,9 @@ fn hint_handler_changes_the_line_after_the_programmed_one() {
     core.cpu.sr = crate::cpu::StatusRegister::new(0x2700);
     set_reg(&mut core, 0x0A, 100);
     set_reg(&mut core, 0, 0x14);
-    core.vdp.write_control(0xC002, None);
-    core.vdp.write_control(0x0000, None);
-    core.vdp.write_data(0x000E, None);
+    core.vdp.write_control(0xC002, 0);
+    core.vdp.write_control(0x0000, 0);
+    core.vdp.write_data(0x000E, 0);
     // Let one frame go by so the counter is armed, then drop its stale H-int.
     core.execute(Command::StepFrame);
     core.vdp.clear_h_interrupt();
@@ -157,7 +163,7 @@ fn hint_handler_changes_the_line_after_the_programmed_one() {
     let width = core.framebuffer_dimensions().0 as usize;
     let red = |line: usize| core.framebuffer_rgba()[line * width * 4];
     let first = (0..224).find(|&l| red(l) != 0);
-    assert_eq!(first, Some(101));
+    assert_eq!(first, Some(100));
 }
 
 #[test]
@@ -181,7 +187,7 @@ fn refresh_costs_two_cycles_in_every_126() {
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
     for _ in 0..3_200 {
-        core.step_cpu_at(0, 0);
+        core.step_cpu_at(0, 0, 0);
     }
     // One period is the 2-cycle delay and 31 NOPs.
     let refreshes = 3_200u64.div_ceil(31);

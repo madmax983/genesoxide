@@ -5,21 +5,20 @@ use super::*;
 
 /// VDP registers for a CRAM write at address 0 with auto-increment 2.
 fn point_vdp_at_cram(vdp: &mut Vdp) {
-    vdp.write_control(0x8F02, None);
-    vdp.write_control(0xC000, None);
-    vdp.write_control(0x0000, None);
+    vdp.write_control(0x8F02, 0);
+    vdp.write_control(0xC000, 0);
+    vdp.write_control(0x0000, 0);
 }
 
 #[test]
 fn byte_reads_reach_the_vdp_status_and_hv_counter() {
     // Regression: `BTST #3,$C00005` and `MOVE.B $C00008,D0` read 0.
     let mut core = GenesisCore::new();
-    core.vdp.begin_scanline(100);
-    core.vdp.set_vblank(true);
+    core.vdp.begin_scanline(230);
     let tick = 1_000;
     let hv = core.vdp.read_hv_counter(tick);
     assert_ne!(hv & 0xFF, 0);
-    let mut bus = core_bus_with_master_tick(&mut core, tick);
+    let mut bus = core_bus_with_master_tick(&mut core, u64::from(tick));
     assert_eq!(bus.read_byte(0xC0_0005) & 0x08, 0x08);
     assert_eq!(bus.read_byte(0xC0_0007) & 0x08, 0x08);
     assert_eq!(bus.read_byte(0xC0_0008), (hv >> 8) as u8);
@@ -41,7 +40,7 @@ fn byte_writes_reach_the_vdp_on_both_halves() {
 #[test]
 fn vdp_ports_answer_at_their_mirrors() {
     let mut core = GenesisCore::new();
-    core.vdp.set_vblank(true);
+    core.vdp.begin_scanline(224);
     let mut bus = core_bus_with_master_tick(&mut core, 0);
     bus.write_word(0xD8_1204, 0x8A55);
     assert_eq!(bus.read_word(0xC8_0004) & 0x08, 0x08);
@@ -128,7 +127,7 @@ fn bus_control_registers_decode_only_even_bytes() {
 #[test]
 fn z80_reaches_the_vdp_ports() {
     let mut core = GenesisCore::new();
-    core.vdp.set_vblank(true);
+    core.vdp.begin_scanline(224);
     for bank in [None, Some(0xC0_0000)] {
         point_vdp_at_cram(&mut core.vdp);
         let base = bank.map_or(0x7F00, |b| {
@@ -148,7 +147,7 @@ fn z80_reaches_the_vdp_ports() {
         core.psg_timed_write_trace.clear();
         assert_eq!(core.vdp.snapshot().cram[0], 0x0404);
         core.vdp.power_cycle();
-        core.vdp.set_vblank(true);
+        core.vdp.begin_scanline(224);
     }
 }
 
@@ -192,11 +191,11 @@ fn tas_does_not_write_memory_back() {
     rom[0x200..0x208].copy_from_slice(&[0x4A, 0xF9, 0x00, 0xFF, 0x00, 0x00, 0x4A, 0xC0]);
     let mut core = GenesisCore::new();
     core.execute(Command::LoadRom(rom));
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.work_ram[0], 0);
     assert!(core.cpu.sr.flag(crate::cpu::StatusRegister::Z));
     // TAS D0 is not a bus cycle and still sets bit 7.
-    core.step_cpu_at(0, 0);
+    core.step_cpu_at(0, 0, 0);
     assert_eq!(core.cpu.d[0], 0x80);
 }
 
